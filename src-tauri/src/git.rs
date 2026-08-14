@@ -1,0 +1,753 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+
+use git2::{BranchType, Repository, Status};
+use serde::Serialize;
+
+// =====================================================================
+// M1：徽标读取
+// =====================================================================
+
+#[derive(Serialize, Clone, Debug)]
+pub struct GitInfo {
+    pub is_git: bool,
+    pub branch: Option<String>,
+    pub dirty_count: usize,
+}
+
+/// 读取仓库当前分支与脏文件数（项目卡片徽标）。
+pub fn git_info(path: &str) -> GitInfo {
+    let repo = match Repository::discover(path) {
+        Ok(repo) => repo,
+        Err(_) => {
+            return GitInfo {
+                is_git: false,
+                branch: None,
+                dirty_count: 0,
+            }
+        }
+    };
+
+    let branch = repo
+        .head()
+        .ok()
+        .and_then(|head| head.shorthand().map(|s| s.to_string()));
+
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true);
+    let dirty_count = match repo.statuses(Some(&mut opts)) {
+        Ok(statuses) => statuses.len(),
+        Err(_) => 0,
+    };
+
+    GitInfo {
+        is_git: true,
+        branch,
+        dirty_count,
+    }
+}
+
+// =====================================================================
+// M3：git2 读操作（status / 文件历史版本 / log / branches / 落后统计）
+// =====================================================================
+
+fn open(path: &str) -> Result<Repository, String> {
+    Repository::discover(path).map_err(|e| format!("不是 Git 仓库：{e}"))
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct GitFileStatus {
+    pub path: String,
+    pub staged: bool,
+    pub worktree: bool,
+    pub kind: String, // added | modified | deleted | renamed | conflict | typechange
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct GitStatus {
+    pub is_git: bool,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub conflicts: usize,
+    pub files: Vec<GitFileStatus>,
+}
+
+/// 当前分支的上游（本地分支配置的 upstream；无则兜底 origin/<branch>）
+fn upstream_of(repo: &Repository, branch_name: &str) -> Option<(String, git2::Oid)> {
+    if let Ok(branch) = repo.find_branch(branch_name, BranchType::Local) {
+        if let Ok(up) = branch.upstream() {
+            let name = up.name().ok().flatten().map(|s| s.to_string());
+            if let Some(oid) = up.get().target() {
+                return Some((name.unwrap_or_default(), oid));
+            }
+        }
+    }
+    if let Ok(r) = repo.find_reference(&format!("refs/remotes/origin/{branch_name}")) {
+        if let Some(oid) = r.target() {
+            return Some((format!("origin/{branch_name}"), oid));
+        }
+    }
+    None
+}
+
+pub fn git_status(path: &str) -> Result<GitStatus, String> {
+    let repo = open(path)?;
+    let head = repo.head().ok();
+    let branch = head.as_ref().and_then(|h| h.shorthand().map(|s| s.to_string()));
+
+    let (upstream, ahead, behind) = match (&head, branch.clone()) {
+        (Some(h), Some(branch_name)) => match upstream_of(&repo, &branch_name) {
+            Some((name, remote_oid)) => match h.peel_to_commit() {
+                Ok(local) => {
+                    let (a, b) = repo
+                        .graph_ahead_behind(local.id(), remote_oid)
+                        .unwrap_or((0, 0));
+                    (Some(name), a, b)
+                }
+                Err(_) => (Some(name), 0, 0),
+            },
+            None => (None, 0, 0),
+        },
+        _ => (None, 0, 0),
+    };
+
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true);
+    let statuses = repo.statuses(Some(&mut opts)).map_err(|e| e.to_string())?;
+
+    let mut files = Vec::new();
+    let mut conflicts = 0;
+    for s in statuses.iter() {
+        let st = s.status();
+        let kind = if st.contains(Status::CONFLICTED) {
+            "conflict"
+        } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
+            "added"
+        } else if st.intersects(Status::WT_MODIFIED | Status::INDEX_MODIFIED) {
+            "modified"
+        } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
+            "deleted"
+        } else if st.intersects(Status::WT_RENAMED | Status::INDEX_RENAMED) {
+            "renamed"
+        } else if st.intersects(Status::WT_TYPECHANGE | Status::INDEX_TYPECHANGE) {
+            "typechange"
+        } else {
+            "modified"
+        };
+        if kind == "conflict" {
+            conflicts += 1;
+        }
+        let staged = st.intersects(
+            Status::INDEX_NEW
+                | Status::INDEX_MODIFIED
+                | Status::INDEX_DELETED
+                | Status::INDEX_RENAMED
+                | Status::INDEX_TYPECHANGE,
+        );
+        let worktree = st.intersects(
+            Status::WT_NEW
+                | Status::WT_MODIFIED
+                | Status::WT_DELETED
+                | Status::WT_RENAMED
+                | Status::WT_TYPECHANGE,
+        );
+        if let Some(p) = s.path() {
+            files.push(GitFileStatus {
+                path: p.to_string(),
+                staged,
+                worktree,
+                kind: kind.to_string(),
+            });
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    Ok(GitStatus {
+        is_git: true,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        conflicts,
+        files,
+    })
+}
+
+/// 文件树着色用：path（相对仓库根）→ 状态字母（A/M/D/C）。非 git 仓库返回空表。
+pub fn status_map(root: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(repo) = Repository::discover(root) else {
+        return map;
+    };
+    let Some(workdir) = repo.workdir() else {
+        return map;
+    };
+    // 项目根即仓库根时路径才一一对应（M1 约定项目即仓库根）
+    if workdir.to_string_lossy() != Path::new(root).to_string_lossy() {
+        return map;
+    }
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true);
+    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
+        return map;
+    };
+    for s in statuses.iter() {
+        let Some(p) = s.path() else { continue };
+        let st = s.status();
+        let ch = if st.contains(Status::CONFLICTED) {
+            'C'
+        } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
+            'A'
+        } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
+            'D'
+        } else {
+            'M'
+        };
+        map.insert(p.to_string(), ch.to_string());
+    }
+    map
+}
+
+/// 文件在 HEAD 中的内容（diff 的 original 侧；新文件返回 None）
+pub fn file_at_head(path: &str, file: &str) -> Option<String> {
+    let repo = Repository::discover(path).ok()?;
+    let head = repo.head().ok()?;
+    let tree = head.peel_to_tree().ok()?;
+    let entry = tree.get_path(Path::new(file)).ok()?;
+    let blob = repo.find_blob(entry.id()).ok()?;
+    if blob.is_binary() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(blob.content()).into_owned())
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct GitLogEntry {
+    pub short_id: String,
+    pub message: String,
+    pub author: String,
+    pub time: i64,
+}
+
+pub fn git_log(path: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
+    let repo = open(path)?;
+    let mut revwalk = repo.revwalk().map_err(|e| e.to_string())?;
+    revwalk.push_head().map_err(|e| e.to_string())?;
+    revwalk
+        .set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for oid in revwalk.take(limit) {
+        let Ok(oid) = oid else { continue };
+        let Ok(commit) = repo.find_commit(oid) else { continue };
+        let author = commit.author();
+        out.push(GitLogEntry {
+            short_id: oid.to_string().chars().take(7).collect(),
+            message: commit.message().unwrap_or("").trim().to_string(),
+            author: author.name().unwrap_or("").to_string(),
+            time: author.when().seconds(),
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct BranchInfo {
+    pub name: String,
+    pub current: bool,
+}
+
+pub fn git_branches(path: &str) -> Result<Vec<BranchInfo>, String> {
+    let repo = open(path)?;
+    let head = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().map(|s| s.to_string()));
+    let mut out = Vec::new();
+    let branches = repo
+        .branches(Some(BranchType::Local))
+        .map_err(|e| e.to_string())?;
+    for b in branches {
+        let (branch, _) = b.map_err(|e| e.to_string())?;
+        if let Some(name) = branch.name().ok().flatten() {
+            out.push(BranchInfo {
+                name: name.to_string(),
+                current: Some(name) == head.as_deref(),
+            });
+        }
+    }
+    out.sort_by(|a, b| b.current.cmp(&a.current).then(a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// 落后统计（M4 poller 用）：返回 (当前分支, 落后数, 上游名, 远程 oid)
+pub fn behind_count(path: &str) -> Result<(Option<String>, usize, Option<String>, Option<String>), String> {
+    let repo = open(path)?;
+    let head = repo.head().map_err(|e| e.to_string())?;
+    let Some(branch) = head.shorthand().map(|s| s.to_string()) else {
+        return Ok((None, 0, None, None));
+    };
+    let Some((up_name, remote_oid)) = upstream_of(&repo, &branch) else {
+        return Ok((Some(branch), 0, None, None));
+    };
+    let local = head.peel_to_commit().map_err(|e| e.to_string())?;
+    let (_, behind) = repo
+        .graph_ahead_behind(local.id(), remote_oid)
+        .map_err(|e| e.to_string())?;
+    Ok((Some(branch), behind, Some(up_name), Some(remote_oid.to_string())))
+}
+
+// =====================================================================
+// 写操作与网络操作（系统 git CLI，复用 keychain/SSH 凭据）
+// =====================================================================
+
+fn git_cli(path: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("无法执行 git：{e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
+pub fn git_stage(path: &str, files: &[String]) -> Result<String, String> {
+    let mut args = vec!["add", "--"];
+    args.extend(files.iter().map(|s| s.as_str()));
+    git_cli(path, &args)
+}
+
+pub fn git_unstage(path: &str, files: &[String]) -> Result<String, String> {
+    let mut args = vec!["reset", "HEAD", "--"];
+    args.extend(files.iter().map(|s| s.as_str()));
+    git_cli(path, &args)
+}
+
+pub fn git_commit(path: &str, message: &str) -> Result<String, String> {
+    git_cli(path, &["commit", "-m", message])
+}
+
+pub fn git_push(path: &str) -> Result<String, String> {
+    git_cli(path, &["push"])
+}
+
+pub fn git_pull(path: &str) -> Result<String, String> {
+    git_cli(path, &["pull"])
+}
+
+pub fn git_switch(path: &str, branch: &str) -> Result<String, String> {
+    git_cli(path, &["switch", branch])
+}
+
+/// 新建分支并切换过去（git switch -c）
+pub fn git_create_branch(path: &str, name: &str) -> Result<String, String> {
+    git_cli(path, &["switch", "-c", name])
+}
+
+/// 删除分支（git branch -d，未合并时安全失败）
+pub fn git_delete_branch(path: &str, name: &str) -> Result<String, String> {
+    git_cli(path, &["branch", "-d", name])
+}
+
+/// 撤销最近一次提交（soft reset，更改保留在暂存区）
+pub fn git_undo_commit(path: &str) -> Result<String, String> {
+    git_cli(path, &["reset", "--soft", "HEAD~1"])
+}
+
+pub fn git_fetch(path: &str) -> Result<String, String> {
+    git_cli(path, &["fetch", "--all", "--prune"])
+}
+
+// =====================================================================
+// 远程仓库管理（列表用 git2 读，增删改用 git CLI）
+// =====================================================================
+
+#[derive(Serialize, Clone, Debug)]
+pub struct GitRemote {
+    pub name: String,
+    pub url: String,
+    pub push_url: String,
+}
+
+/// 列出仓库配置的全部远程及其 fetch/push 地址
+pub fn git_remotes(path: &str) -> Result<Vec<GitRemote>, String> {
+    let repo = open(path)?;
+    let names = repo.remotes().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for name in names.iter().flatten() {
+        let Ok(remote) = repo.find_remote(name) else {
+            continue;
+        };
+        let url = remote.url().unwrap_or("").to_string();
+        let push_url = remote.pushurl().unwrap_or(&url).to_string();
+        out.push(GitRemote {
+            name: name.to_string(),
+            url,
+            push_url,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+pub fn git_add_remote(path: &str, name: &str, url: &str) -> Result<String, String> {
+    git_cli(path, &["remote", "add", name, url])
+}
+
+pub fn git_remove_remote(path: &str, name: &str) -> Result<String, String> {
+    git_cli(path, &["remote", "remove", name])
+}
+
+pub fn git_set_remote_url(path: &str, name: &str, url: &str) -> Result<String, String> {
+    git_cli(path, &["remote", "set-url", name, url])
+}
+
+/// 推送当前分支并设置上游（git push -u origin HEAD，首次推送用）
+pub fn git_push_upstream(path: &str) -> Result<String, String> {
+    git_cli(path, &["push", "-u", "origin", "HEAD"])
+}
+
+/// 重命名分支（git branch -m old new）
+pub fn git_rename_branch(path: &str, old: &str, new: &str) -> Result<String, String> {
+    git_cli(path, &["branch", "-m", old, new])
+}
+
+/// 已暂存变更的 diff（AI 提交信息素材），截断防止超长
+pub fn git_diff_staged(path: &str) -> Result<String, String> {
+    let diff = git_cli(path, &["diff", "--cached", "--no-ext-diff"])?;
+    Ok(if diff.chars().count() > 12000 {
+        diff.chars().take(12000).collect()
+    } else {
+        diff
+    })
+}
+
+/// 放弃工作区修改（git restore -- files）
+pub fn git_discard(path: &str, files: &[String]) -> Result<String, String> {
+    let mut args = vec!["restore", "--"];
+    args.extend(files.iter().map(|s| s.as_str()));
+    git_cli(path, &args)
+}
+
+// =====================================================================
+// Tauri 命令包装（全部 spawn_blocking，避免阻塞 UI）
+// =====================================================================
+
+#[tauri::command]
+pub async fn git_status_cmd(path: String) -> Result<GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || git_status(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_file_at_head_cmd(path: String, file: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(file_at_head(&path, &file)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_log_cmd(path: String, limit: Option<usize>) -> Result<Vec<GitLogEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_log(&path, limit.unwrap_or(30)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_branches_cmd(path: String) -> Result<Vec<BranchInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_branches(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_stage_cmd(path: String, files: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_stage(&path, &files))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_unstage_cmd(path: String, files: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_unstage(&path, &files))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_commit_cmd(path: String, message: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_commit(&path, &message))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_push_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_push(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_pull_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_pull(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_switch_branch_cmd(path: String, name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_switch(&path, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_create_branch_cmd(path: String, name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_create_branch(&path, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_delete_branch_cmd(path: String, name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_delete_branch(&path, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_undo_commit_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_undo_commit(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_fetch_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_fetch(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_discard_cmd(path: String, files: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_discard(&path, &files))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_remotes_cmd(path: String) -> Result<Vec<GitRemote>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_remotes(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_add_remote_cmd(path: String, name: String, url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_add_remote(&path, &name, &url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_remove_remote_cmd(path: String, name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_remove_remote(&path, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_set_remote_url_cmd(path: String, name: String, url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_set_remote_url(&path, &name, &url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_push_upstream_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_push_upstream(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_rename_branch_cmd(path: String, old: String, new: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_rename_branch(&path, &old, &new))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn temp_repo() -> (String, git2::Repository) {
+        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("ark-git-test-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = Repository::init(&dir).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "ark-test").unwrap();
+        cfg.set_str("user.email", "ark@test.local").unwrap();
+        drop(cfg);
+        (dir.to_str().unwrap().to_string(), repo)
+    }
+
+    #[test]
+    fn git_read_ops_roundtrip() {
+        let (dir, repo) = temp_repo();
+        // 初始提交
+        std::fs::write(repo.workdir().unwrap().join("a.txt"), "hello").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("t", "t@t").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+
+        let st = git_status(&dir).unwrap();
+        assert!(st.is_git);
+        assert!(st.files.is_empty(), "初始提交后应无变更");
+        let log = git_log(&dir, 5).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].message, "init");
+        let branches = git_branches(&dir).unwrap();
+        assert_eq!(branches.len(), 1);
+        assert!(branches[0].current);
+        let head = file_at_head(&dir, "a.txt");
+        assert_eq!(head.as_deref(), Some("hello"));
+        assert!(file_at_head(&dir, "nope.txt").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_cli_write_ops_roundtrip() {
+        let (dir, repo) = temp_repo();
+        let p = repo.workdir().unwrap();
+        std::fs::write(p.join("a.txt"), "v1").unwrap();
+
+        // 暂存 → 提交 → 干净
+        git_stage(&dir, &["a.txt".to_string()]).unwrap();
+        let st = git_status(&dir).unwrap();
+        assert!(st.files.iter().any(|f| f.path == "a.txt" && f.staged));
+        git_commit(&dir, "cli commit").unwrap();
+        assert!(git_status(&dir).unwrap().files.is_empty());
+
+        // 修改 → 未暂存；unstage 对未暂存文件无影响
+        std::fs::write(p.join("a.txt"), "v2").unwrap();
+        let st = git_status(&dir).unwrap();
+        assert!(st.files.iter().any(|f| f.path == "a.txt" && f.worktree));
+
+        // 新增未暂存 → unstage（reset HEAD --）不改变
+        std::fs::write(p.join("b.txt"), "x").unwrap();
+        git_unstage(&dir, &["a.txt".to_string(), "b.txt".to_string()]).unwrap();
+        let st = git_status(&dir).unwrap();
+        assert!(st.files.len() >= 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_remote_ops_roundtrip() {
+        let (dir, repo) = temp_repo();
+        let p = repo.workdir().unwrap();
+        std::fs::write(p.join("a.txt"), "v1").unwrap();
+        git_stage(&dir, &["a.txt".to_string()]).unwrap();
+        git_commit(&dir, "init").unwrap();
+
+        assert!(git_remotes(&dir).unwrap().is_empty());
+        git_add_remote(&dir, "origin", "https://example.com/repo.git").unwrap();
+        let remotes = git_remotes(&dir).unwrap();
+        assert_eq!(remotes.len(), 1);
+        assert_eq!(remotes[0].name, "origin");
+        assert_eq!(remotes[0].url, "https://example.com/repo.git");
+        assert_eq!(remotes[0].push_url, remotes[0].url);
+
+        git_set_remote_url(&dir, "origin", "https://example.com/other.git").unwrap();
+        let remotes = git_remotes(&dir).unwrap();
+        assert_eq!(remotes[0].url, "https://example.com/other.git");
+
+        git_remove_remote(&dir, "origin").unwrap();
+        assert!(git_remotes(&dir).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 推送 -u 到本地 bare 仓库：应建立 origin/<branch> 跟踪引用并设置上游
+    #[test]
+    fn git_push_upstream_sets_tracking() {
+        let (dir, repo) = temp_repo();
+        let p = repo.workdir().unwrap();
+        std::fs::write(p.join("a.txt"), "v1").unwrap();
+        git_stage(&dir, &["a.txt".to_string()]).unwrap();
+        git_commit(&dir, "init").unwrap();
+        let branch = git_branches(&dir).unwrap().into_iter().next().unwrap().name;
+
+        let bare = std::env::temp_dir().join(format!(
+            "ark-git-bare-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&bare);
+        let out = Command::new("git")
+            .arg("init")
+            .arg("--bare")
+            .arg(&bare)
+            .output()
+            .expect("git init --bare 失败");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        git_add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        git_push_upstream(&dir).unwrap();
+
+        // 跟踪引用与上游配置都应建立
+        let repo = Repository::discover(&dir).unwrap();
+        assert!(repo
+            .find_reference(&format!("refs/remotes/origin/{branch}"))
+            .is_ok());
+        let up = repo.find_branch(&branch, BranchType::Local).unwrap().upstream();
+        assert!(up.is_ok(), "push -u 应设置上游分支");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn git_rename_branch_roundtrip() {
+        let (dir, repo) = temp_repo();
+        let p = repo.workdir().unwrap();
+        std::fs::write(p.join("a.txt"), "v1").unwrap();
+        git_stage(&dir, &["a.txt".to_string()]).unwrap();
+        git_commit(&dir, "init").unwrap();
+        let old = git_branches(&dir).unwrap().into_iter().next().unwrap().name;
+
+        git_rename_branch(&dir, &old, "feature/x").unwrap();
+        let names: Vec<String> = git_branches(&dir).unwrap().into_iter().map(|b| b.name).collect();
+        assert_eq!(names, vec!["feature/x".to_string()]);
+        assert!(git_branches(&dir).unwrap()[0].current);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

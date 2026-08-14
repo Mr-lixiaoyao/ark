@@ -1,0 +1,145 @@
+mod ai;
+mod files;
+mod git;
+mod logger;
+mod poller;
+mod projects;
+mod settings;
+mod storage;
+mod terminal;
+mod watcher;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::Connection;
+use tauri::{AppHandle, Emitter, Manager};
+
+pub struct AppState {
+    pub db: Arc<Mutex<Connection>>,
+    pub handle: AppHandle,
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        // 单实例：重复启动时聚焦已有窗口
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            let conn = storage::init(&data_dir.join("ark.db"))?;
+            let db = Arc::new(Mutex::new(conn));
+            let handle = app.handle().clone();
+            app.manage(AppState {
+                db: db.clone(),
+                handle: handle.clone(),
+            });
+            app.manage(logger::init_logger(&data_dir));
+            logger::log(&app.state::<logger::LoggerState>(), "info", "app", "Ark 启动");
+            app.manage(terminal::TerminalState {
+                handle: handle.clone(),
+                next_id: std::sync::Mutex::new(1),
+                sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            });
+
+            // 文件变化监听：watcher 回调 -> 通道 -> 后台任务 300ms 批量 emit 到前端
+            let (fs_tx, fs_rx) = std::sync::mpsc::channel::<String>();
+            app.manage(watcher::WatcherState {
+                tx: fs_tx,
+                watcher: std::sync::Mutex::new(None),
+            });
+            tauri::async_runtime::spawn(async move {
+                let mut pending: Vec<String> = Vec::new();
+                loop {
+                    match fs_rx.recv_timeout(Duration::from_millis(300)) {
+                        Ok(p) => pending.push(p),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if !pending.is_empty() {
+                                let _ = handle.emit("fs://changed", pending.clone());
+                                pending.clear();
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+
+            // 远程更新轮询：启动立即一轮，之后按 settings 间隔（默认 10 分钟）
+            let poll_db = db.clone();
+            let poll_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut first = true;
+                loop {
+                    if first {
+                        first = false;
+                    } else {
+                        let secs = poller::poll_interval_secs(
+                            &poll_db.lock().map_err(|_| ()).unwrap_or_else(|_| unreachable!()),
+                        );
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                    }
+                    let _ = poller::poll_once(poll_db.clone(), poll_handle.clone()).await;
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            projects::list_projects,
+            projects::add_project,
+            projects::remove_project,
+            projects::touch_project,
+            projects::get_git_info,
+            files::list_dir,
+            files::search_files,
+            files::read_file,
+            files::write_file,
+            files::create_file,
+            files::create_dir,
+            files::rename_path,
+            files::delete_path,
+            git::git_status_cmd,
+            git::git_file_at_head_cmd,
+            git::git_log_cmd,
+            git::git_branches_cmd,
+            git::git_stage_cmd,
+            git::git_unstage_cmd,
+            git::git_commit_cmd,
+            git::git_push_cmd,
+            git::git_pull_cmd,
+            git::git_switch_branch_cmd,
+            git::git_create_branch_cmd,
+            git::git_delete_branch_cmd,
+            git::git_undo_commit_cmd,
+            git::git_fetch_cmd,
+            git::git_discard_cmd,
+            git::git_remotes_cmd,
+            git::git_add_remote_cmd,
+            git::git_remove_remote_cmd,
+            git::git_set_remote_url_cmd,
+            git::git_push_upstream_cmd,
+            git::git_rename_branch_cmd,
+            watcher::watch_project,
+            terminal::terminal_open,
+            terminal::terminal_input,
+            terminal::terminal_resize,
+            terminal::terminal_close,
+            ai::generate_commit_message,
+            logger::log_add,
+            logger::log_get,
+            logger::log_clear,
+            poller::check_remotes_now,
+            settings::get_setting,
+            settings::set_setting,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

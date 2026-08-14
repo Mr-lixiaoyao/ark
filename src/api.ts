@@ -1,0 +1,139 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface GitInfo {
+  is_git: boolean;
+  branch: string | null;
+  dirty_count: number;
+}
+
+export interface ProjectInfo extends GitInfo {
+  id: number;
+  path: string;
+  name: string;
+  added_at: string;
+  last_opened: string | null;
+  exists: boolean;
+}
+
+export interface TreeNode {
+  name: string;
+  path: string;
+  kind: "dir" | "file" | "info";
+  status?: string;
+}
+
+export interface FileContent {
+  binary: boolean;
+  content: string;
+}
+
+export interface GitFileStatus {
+  path: string;
+  staged: boolean;
+  worktree: boolean;
+  kind: string;
+}
+
+export interface GitStatus {
+  is_git: boolean;
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  conflicts: number;
+  files: GitFileStatus[];
+}
+
+export interface GitLogEntry {
+  short_id: string;
+  message: string;
+  author: string;
+  time: number;
+}
+
+export interface BranchInfo {
+  name: string;
+  current: boolean;
+}
+
+export interface GitRemote {
+  name: string;
+  url: string;
+  push_url: string;
+}
+
+export interface RemoteUpdate {
+  project_id: number;
+  name: string;
+  branch: string;
+  behind: number;
+}
+
+export const listProjects = () => invoke<ProjectInfo[]>("list_projects");
+export const addProject = (path: string) => invoke<ProjectInfo>("add_project", { path });
+export const removeProject = (id: number) => invoke<void>("remove_project", { id });
+export const touchProject = (id: number) => invoke<void>("touch_project", { id });
+export const getGitInfo = (path: string) => invoke<GitInfo>("get_git_info", { path });
+export const listDir = (path: string, force?: boolean) =>
+  invoke<TreeNode[]>("list_dir", { path, force: force ?? false });
+export const searchFiles = (path: string, query: string, limit?: number) =>
+  invoke<TreeNode[]>("search_files", { path, query, limit });
+export const readFile = (path: string) => invoke<FileContent>("read_file", { path });
+export const writeFile = (path: string, content: string) => invoke<void>("write_file", { path, content });
+export const createFile = (parent: string, name: string) => invoke<void>("create_file", { parent, name });
+export const createDir = (parent: string, name: string) => invoke<void>("create_dir", { parent, name });
+export const renamePath = (path: string, newName: string) => invoke<void>("rename_path", { path, newName });
+export const deletePath = (path: string) => invoke<void>("delete_path", { path });
+export const watchProject = (path: string) => invoke<void>("watch_project", { path });
+
+export const gitStatus = (path: string) => invoke<GitStatus>("git_status_cmd", { path });
+export const gitFileAtHead = (path: string, file: string) =>
+  invoke<string | null>("git_file_at_head_cmd", { path, file });
+export const gitLog = (path: string, limit?: number) =>
+  invoke<GitLogEntry[]>("git_log_cmd", { path, limit });
+export const gitBranches = (path: string) => invoke<BranchInfo[]>("git_branches_cmd", { path });
+export const gitStage = (path: string, files: string[]) => invoke<string>("git_stage_cmd", { path, files });
+export const gitUnstage = (path: string, files: string[]) =>
+  invoke<string>("git_unstage_cmd", { path, files });
+export const gitCommit = (path: string, message: string) =>
+  invoke<string>("git_commit_cmd", { path, message });
+export const gitPush = (path: string) => invoke<string>("git_push_cmd", { path });
+export const gitPull = (path: string) => invoke<string>("git_pull_cmd", { path });
+export const gitSwitchBranch = (path: string, name: string) =>
+  invoke<string>("git_switch_branch_cmd", { path, name });
+export const gitCreateBranch = (path: string, name: string) =>
+  invoke<string>("git_create_branch_cmd", { path, name });
+export const gitDeleteBranch = (path: string, name: string) =>
+  invoke<string>("git_delete_branch_cmd", { path, name });
+export const gitUndoCommit = (path: string) => invoke<string>("git_undo_commit_cmd", { path });
+export const gitFetch = (path: string) => invoke<string>("git_fetch_cmd", { path });
+export const gitDiscard = (path: string, files: string[]) =>
+  invoke<string>("git_discard_cmd", { path, files });
+export const gitRemotes = (path: string) => invoke<GitRemote[]>("git_remotes_cmd", { path });
+export const gitAddRemote = (path: string, name: string, url: string) =>
+  invoke<string>("git_add_remote_cmd", { path, name, url });
+export const gitRemoveRemote = (path: string, name: string) =>
+  invoke<string>("git_remove_remote_cmd", { path, name });
+export const gitSetRemoteUrl = (path: string, name: string, url: string) =>
+  invoke<string>("git_set_remote_url_cmd", { path, name, url });
+export const gitPushUpstream = (path: string) => invoke<string>("git_push_upstream_cmd", { path });
+export const gitRenameBranch = (path: string, old: string, next: string) =>
+  invoke<string>("git_rename_branch_cmd", { path, old, next });
+export const checkRemotesNow = () => invoke<RemoteUpdate[]>("check_remotes_now");
+export const getSetting = (key: string) => invoke<string | null>("get_setting", { key });
+export const setSetting = (key: string, value: string) => invoke<void>("set_setting", { key, value });
+
+export const terminalOpen = (path: string, rows?: number, cols?: number) =>
+  invoke<number>("terminal_open", { path, rows, cols });
+export const terminalInput = (id: number, data: string) => invoke<void>("terminal_input", { id, data });
+export const terminalResize = (id: number, rows: number, cols: number) =>
+  invoke<void>("terminal_resize", { id, rows, cols });
+export const terminalClose = (id: number) => invoke<void>("terminal_close", { id });
+
+export const generateCommitMessage = (path: string) =>
+  invoke<string>("generate_commit_message", { path });
+
+export const logAdd = (level: string, source: string, message: string) =>
+  invoke<void>("log_add", { level, source, message });
+export const logGet = () => invoke<string>("log_get");
+export const logClear = () => invoke<void>("log_clear");

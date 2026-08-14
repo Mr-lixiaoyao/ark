@@ -1,0 +1,236 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
+import { terminalClose, terminalInput, terminalOpen, terminalResize } from "../api";
+import { useT } from "../i18n";
+
+export interface SessionInfo {
+  id: number;
+  dir: string;
+}
+
+/** 暴露给面板栏的终端操作（VS Code 式工具条） */
+export interface TermToolbar {
+  sessions: SessionInfo[];
+  activeId: number | null;
+  newTerminal: () => void;
+  newTerminalInDir: (dir: string) => void;
+  select: (id: number) => void;
+  kill: (id: number) => void;
+  killActive: () => void;
+  killAll: () => void;
+  split: () => void;
+}
+
+interface Props {
+  /** 新建终端（＋按钮）时使用的默认目录（当前项目根） */
+  defaultDir: string | null;
+  /** 右键"在终端中打开"信号：每次变化开一个新会话 */
+  openSignal: { dir: string; n: number } | null;
+  /** 终端视图当前是否可见（面板未收起且处于终端 tab）；由隐藏变可见且无会话时自动创建 */
+  visible: boolean;
+  /** 会话/活动变化时向面板栏同步工具条状态 */
+  onToolbar?: (tb: TermToolbar) => void;
+}
+
+interface TermHandle {
+  term: Terminal;
+  fit: FitAddon;
+}
+
+export function baseName(dir: string): string {
+  const trimmed = dir.replace(/\/+$/, "");
+  const parts = trimmed.split("/");
+  return parts[parts.length - 1] || trimmed || "/";
+}
+
+export function TerminalPane({ defaultDir, openSignal, visible, onToolbar }: Props) {
+  const t = useT();
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [activeId, setActiveId] = useState<number | null>(null);
+  /** 拆分对：[原会话, 新会话]，仅当活动会话属于该对时并排显示 */
+  const [splitPair, setSplitPair] = useState<[number, number] | null>(null);
+
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const handlesRef = useRef<Map<number, TermHandle>>(new Map());
+  const defaultDirRef = useRef(defaultDir);
+  defaultDirRef.current = defaultDir;
+  const hostRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+
+  /// 新建一个会话（先建 PTY 拿到 id，再挂 xterm），返回新会话 id
+  const openSession = useCallback(async (dir: string): Promise<number | null> => {
+    let id: number;
+    try {
+      id = await terminalOpen(dir, 24, 80);
+    } catch {
+      return null;
+    }
+    setSessions((prev) => [...prev, { id, dir }]);
+    setActiveId(id);
+    return id;
+  }, []);
+
+  /// 关闭会话：杀 PTY + 销毁 xterm
+  const closeSession = useCallback((id: number) => {
+    void terminalClose(id);
+    handlesRef.current.get(id)?.term.dispose();
+    handlesRef.current.delete(id);
+    hostRefs.current.delete(id);
+    setSplitPair((prev) => (prev && (prev[0] === id || prev[1] === id) ? null : prev));
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== id);
+      if (activeIdRef.current === id) {
+        setActiveId(remaining.length > 0 ? remaining[remaining.length - 1].id : null);
+      }
+      return remaining;
+    });
+  }, []);
+
+  // ===== 工具条动作（供面板栏调用） =====
+  const newTerminal = useCallback(() => {
+    const dir = defaultDirRef.current;
+    if (dir) void openSession(dir);
+  }, [openSession]);
+
+  const newTerminalInDir = useCallback(
+    (dir: string) => {
+      void openSession(dir);
+    },
+    [openSession],
+  );
+
+  /// 切换会话；切到拆分对之外的会话时退出拆分视图
+  const select = useCallback((id: number) => {
+    setActiveId(id);
+    setSplitPair((prev) => (prev && prev[0] !== id && prev[1] !== id ? null : prev));
+  }, []);
+
+  const kill = useCallback((id: number) => closeSession(id), [closeSession]);
+
+  const killActive = useCallback(() => {
+    const id = activeIdRef.current;
+    if (id != null) closeSession(id);
+  }, [closeSession]);
+
+  const killAll = useCallback(() => {
+    for (const s of sessionsRef.current) closeSession(s.id);
+  }, [closeSession]);
+
+  /// 拆分终端：在活动会话同目录开新会话，并与其并排显示
+  const split = useCallback(async () => {
+    const prevId = activeIdRef.current;
+    const base = sessionsRef.current.find((s) => s.id === prevId);
+    const dir = base?.dir ?? defaultDirRef.current;
+    if (!dir) return;
+    const id = await openSession(dir);
+    if (id != null && prevId != null) setSplitPair([prevId, id]);
+  }, [openSession]);
+
+  /// 向面板栏同步工具条状态
+  const actionsRef = useRef({ newTerminal, newTerminalInDir, select, kill, killActive, killAll, split });
+  actionsRef.current = { newTerminal, newTerminalInDir, select, kill, killActive, killAll, split };
+  useEffect(() => {
+    onToolbar?.({ sessions, activeId, ...actionsRef.current });
+  }, [sessions, activeId, onToolbar]);
+
+  /// 右键信号变化：在新目录开会话
+  useEffect(() => {
+    if (openSignal) void openSession(openSignal.dir);
+  }, [openSignal, openSession]);
+
+  /// 终端视图变为可见且没有任何会话时，自动在当前项目根创建一个终端
+  const prevVisible = useRef(visible);
+  useEffect(() => {
+    const was = prevVisible.current;
+    prevVisible.current = visible;
+    if (!was && visible && sessionsRef.current.length === 0 && defaultDirRef.current) {
+      void openSession(defaultDirRef.current);
+    }
+  }, [visible, openSession]);
+
+  /// 全局输出监听（按 id 分发）+ 卸载清理
+  useEffect(() => {
+    const unlisten = listen<{ id: number; data: string }>("terminal://output", (e) => {
+      handlesRef.current.get(e.payload.id)?.term.write(e.payload.data);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+      for (const [id, h] of handlesRef.current) {
+        h.term.dispose();
+        void terminalClose(id);
+      }
+      handlesRef.current.clear();
+    };
+  }, []);
+
+  /// 会话宿主挂载：创建 xterm 并绑定
+  const attachHost = useCallback(
+    (id: number) => (node: HTMLDivElement | null) => {
+      if (!node || handlesRef.current.has(id)) return;
+      hostRefs.current.set(id, node);
+      const term = new Terminal({
+        fontFamily: "Menlo, Monaco, 'Courier New', monospace",
+        fontSize: 13,
+        cursorBlink: true,
+        theme: { background: "#17171c" },
+      });
+      const fit = new FitAddon();
+      term.loadAddon(fit);
+      term.open(node);
+      try {
+        fit.fit();
+      } catch {
+        /* 容器暂不可见 */
+      }
+      term.onData((d) => void terminalInput(id, d));
+      handlesRef.current.set(id, { term, fit });
+
+      const ro = new ResizeObserver(() => {
+        try {
+          fit.fit();
+          void terminalResize(id, term.rows, term.cols);
+        } catch {
+          /* 忽略隐藏时的 fit 失败 */
+        }
+      });
+      ro.observe(node);
+      // ResizeObserver 挂在全局（会话关闭时由 closeSession 清理 term，RO 随 node 移除而失效）
+      (node as unknown as { __ro?: ResizeObserver }).__ro = ro;
+    },
+    [],
+  );
+
+  const pairValid =
+    splitPair !== null &&
+    sessions.some((s) => s.id === splitPair[0]) &&
+    sessions.some((s) => s.id === splitPair[1]);
+  const pairActive = pairValid && activeId !== null && (activeId === splitPair![0] || activeId === splitPair![1]);
+  const isShown = (id: number) => (pairActive ? id === splitPair![0] || id === splitPair![1] : id === activeId);
+
+  return (
+    <div className="terminal-wrap">
+      <div className={`term-hosts ${pairActive ? "split" : ""}`}>
+        {sessions.map((s) => (
+          <div
+            key={s.id}
+            className={`term-host ${isShown(s.id) ? "active" : ""} ${s.id === activeId ? "focused" : ""}`}
+            onMouseDown={() => {
+              if (s.id !== activeIdRef.current) setActiveId(s.id);
+            }}
+            ref={attachHost(s.id)}
+          />
+        ))}
+        {sessions.length === 0 && (
+          <div className="terminal-hint">
+            {t("term.hint")}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

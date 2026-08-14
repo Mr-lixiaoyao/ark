@@ -1,0 +1,39 @@
+[package]
+name = "ark"
+version = "0.1.0"
+description = "Ark — 本地多项目 Git 管理"
+authors = ["mortal"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "ark_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+ignore = "0.4"
+notify = "7"
+tokio = { version = "1", features = ["time"] }
+# 关闭 ssh/https（M4 网络操作走系统 git CLI），仅保留本地读操作，避免 openssl 依赖
+git2 = { version = "0.19", default-features = false, features = ["vendored-libgit2"] }
+# 内嵌终端（PTY）
+portable-pty = "0.8"
+# AI 提交信息（OpenAI 兼容接口；锁文件已有同版本，增量小）
+reqwest = { version = "0.13", features = ["json"] }
+# 日志时间戳（锁文件已有同版本，无新增依赖）
+chrono = "0.4"
