@@ -67,6 +67,7 @@ dependencies = [
  "git2",
  "ignore",
  "keyring",
+ "libc",
  "notify",
  "portable-pty",
  "reqwest",

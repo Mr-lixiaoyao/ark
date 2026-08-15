@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   generateCommitMessage,
   gitAddRemote,
@@ -25,6 +25,7 @@ import {
   type ProjectInfo,
 } from "../api";
 import { useT } from "../i18n";
+import { withCredentialGuide, withIdentityGuide } from "../gitAuth";
 import type { AskFn } from "./QuickInput";
 import { Chevron } from "./Chevron";
 
@@ -85,6 +86,12 @@ const CheckIcon = () => (
     <path d="M3 8.5 6.5 12 13 4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
+/** 转圈指示器：CSS 无限旋转，配合 .spin-icon */
+const SpinIcon = ({ size = 13 }: { size?: number }) => (
+  <svg className="spin-icon" width={size} height={size} viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M21 12a9 9 0 1 1-9-9" />
+  </svg>
+);
 
 interface Props {
   project: ProjectInfo | null;
@@ -96,6 +103,22 @@ interface Props {
   ask: AskFn;
 }
 
+/** busy key → 进行中文案（与 run()/doXxx 设置的 key 一一对应） */
+const BUSY_KEYS: { key: string; label: string }[] = [
+  { key: "commit", label: "git.committing" },
+  { key: "push", label: "git.busyPush" },
+  { key: "pull", label: "git.busyPull" },
+  { key: "sync", label: "git.busySync" },
+  { key: "fetch", label: "git.busyFetch" },
+  { key: "stage", label: "git.busyStage" },
+  { key: "unstage", label: "git.busyStage" },
+  { key: "discard", label: "git.busyDiscard" },
+  { key: "branch", label: "git.busyBranch" },
+  { key: "undo", label: "git.busyUndo" },
+  { key: "ai", label: "git.busyAi" },
+  { key: "remote", label: "git.busyRemote" },
+];
+
 interface FileRowProps {
   f: { path: string; staged: boolean; worktree: boolean; kind: string };
   busy: boolean;
@@ -104,8 +127,8 @@ interface FileRowProps {
   onDiscard: (file: string) => void;
 }
 
-/** 变更行：路径分目录/文件名两段展示（目录变暗），hover 出现操作按钮 */
-function FileRow({ f, busy, onOpenDiff, onStage, onDiscard }: FileRowProps) {
+/** 变更行：memo 化——提交信息输入/菜单开关等面板级 UI 状态变化不重渲染文件列表 */
+const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard }: FileRowProps) {
   const t = useT();
   const KIND_LABEL: Record<string, string> = {
     added: t("git.kindAdded"),
@@ -124,7 +147,18 @@ function FileRow({ f, busy, onOpenDiff, onStage, onDiscard }: FileRowProps) {
       <span className={`git-file-kind git-kind-${kind}`}>
         {kind === "staged" ? "＋" : f.kind === "deleted" ? "－" : "·"}
       </span>
-      <span className={`gv-file-name git-status-${kind}`} onClick={() => onOpenDiff(f.path)}>
+      <span
+        className={`gv-file-name git-status-${kind}`}
+        role="button"
+        tabIndex={0}
+        onClick={() => onOpenDiff(f.path)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onOpenDiff(f.path);
+          }
+        }}
+      >
         {dir && <span className="gv-file-dir">{dir}</span>}
         {base}
       </span>
@@ -156,10 +190,13 @@ function FileRow({ f, busy, onOpenDiff, onStage, onDiscard }: FileRowProps) {
       </span>
     </div>
   );
-}
+});
 
-export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Props) {
+export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Props) {
   const t = useT();
+  const BUSY_LABEL: Record<string, string> = Object.fromEntries(
+    BUSY_KEYS.map(({ key, label }) => [key, t(label)]),
+  );
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
@@ -230,27 +267,35 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
     }
   }, [projectPath, isGit, loadStatus]);
 
-  const refreshAll = async () => {
+  const refreshAll = useCallback(async () => {
     await loadStatus();
     onGitChanged();
-  };
+  }, [loadStatus, onGitChanged]);
+
+  /// 认证 / 提交身份引导上下文（网络操作失败时弹引导框录入并自动重试）
+  const authCtx = useMemo(
+    () => ({ projectPath: projectPath ?? "", ask, onToast, t }),
+    [projectPath, ask, onToast, t],
+  );
 
   const run = async (key: string, fn: () => Promise<string>, okPrefix: string) => {
     if (!project) return;
     setMenuOpen(false);
     try {
       setBusyBoth(key);
-      const out = await fn();
+      // 认证失败（钥匙串无凭据）时引导录入用户名 + PAT 并自动重试一次
+      const out = await withCredentialGuide(fn, authCtx);
       onToast(out ? `${okPrefix}：${out}` : okPrefix);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      // 成败都刷新：部分完成的流程（如提交成功而推送失败）不能停留在旧状态
+      await refreshAll();
       setBusyBoth(null);
     }
   };
 
-  const doStage = async (file: string, stage: boolean) => {
+  const doStage = useCallback(async (file: string, stage: boolean) => {
     if (!project) return;
     try {
       setBusyBoth(stage ? "stage" : "unstage");
@@ -259,13 +304,13 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       } else {
         await gitUnstage(project.path, [file]);
       }
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
-  };
+  }, [project, refreshAll, onToast]);
 
   const doStageAll = async (stage: boolean) => {
     if (!project || !status) return;
@@ -280,28 +325,31 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       } else {
         await gitUnstage(project.path, files);
       }
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
   };
 
-  const doDiscard = async (files: string[], label: string) => {
+  const doDiscard = useCallback(async (files: string[], label: string) => {
     if (!project || files.length === 0) return;
     if ((await ask({ title: t("git.discardConfirm", { label }) })) === null) return;
     try {
       setBusyBoth("discard");
       const out = await gitDiscard(project.path, files);
       onToast(`${t("git.discarded")}${out ? `：${out}` : `：${label}`}`);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
-  };
+  }, [project, ask, t, refreshAll, onToast]);
+
+  /** FileRow 单文件放弃包装：稳定身份（直接内联会让 FileRow memo 失效） */
+  const discardOne = useCallback((p: string) => void doDiscard([p], `「${p}」`), [doDiscard]);
 
   /** 提交：mode = commit（仅提交）/ push（提交并推送）/ sync（提交并同步 = 拉取 + 推送） */
   const doCommit = async (mode: "commit" | "push" | "sync" = "commit") => {
@@ -327,14 +375,15 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
     }
     try {
       setBusyBoth("commit");
-      const out = await gitCommit(project.path, commitMsg.trim());
+      // 身份缺失时引导补配 user.name/email（仓库级）并自动重试提交
+      const out = await withIdentityGuide(() => gitCommit(project.path, commitMsg.trim()), authCtx);
       setCommitMsg("");
       let suffix = "";
       if (mode !== "commit") {
         const branch = status?.branch;
         const configured = !!status?.upstream_configured;
         if (mode === "sync" && configured) {
-          const pull = await gitPull(project.path);
+          const pull = await withCredentialGuide(() => gitPull(project.path), authCtx);
           suffix += `${t("git.pullDone")}${pull ? `：${pull}` : ""}`;
           if (suffix) suffix += " · ";
         }
@@ -343,21 +392,21 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
           const ok = await ask({ title: t("git.publishPrompt", { branch }), okText: t("git.publish") });
           if (ok === null) {
             onToast(`${t("git.committed")}${out ? `：${out}` : ""}`);
-            await refreshAll();
             return;
           }
-          const push = await gitPushUpstream(project.path);
+          const push = await withCredentialGuide(() => gitPushUpstream(project.path), authCtx);
           suffix += `${t("git.pushUpstreamDone")}${push ? `：${push}` : ""}`;
         } else {
-          const push = await gitPush(project.path);
+          const push = await withCredentialGuide(() => gitPush(project.path), authCtx);
           suffix += `${t("git.pushDone")}${push ? `：${push}` : ""}`;
         }
       }
       onToast(`${t("git.committed")}${out ? `：${out}` : ""}${suffix ? ` — ${suffix}` : ""}`);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      // 成败都刷新：提交成功而推送失败时，旧列表会误显示"仍处于暂存"
+      await refreshAll();
       setBusyBoth(null);
     }
   };
@@ -390,12 +439,12 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
     if (ok === null) return true; // 用户取消，终止操作
     try {
       setBusyBoth(kind);
-      const push = await gitPushUpstream(project.path);
+      const push = await withCredentialGuide(() => gitPushUpstream(project.path), authCtx);
       onToast(`${t("git.pushUpstreamDone")}${push ? ` — ${push}` : ""}`);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
     return true;
@@ -408,13 +457,13 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
     if (await publishBranch("sync")) return;
     try {
       setBusyBoth("sync");
-      const pull = await gitPull(project.path);
-      const push = await gitPush(project.path);
+      const pull = await withCredentialGuide(() => gitPull(project.path), authCtx);
+      const push = await withCredentialGuide(() => gitPush(project.path), authCtx);
       onToast(`${t("status.syncDone")}${pull ? ` — ${t("status.pullPart", { msg: pull })}` : ""}${push ? ` — ${t("status.pushPart", { msg: push })}` : ""}`);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
   };
@@ -437,10 +486,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       setBusyBoth("branch");
       const out = await gitCreateBranch(project.path, name.trim());
       onToast(`${t("git.branchCreated", { name: name.trim() })}${out ? `：${out}` : ""}`);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
   };
@@ -456,10 +505,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       setBusyBoth("branch");
       const out = await gitDeleteBranch(project.path, name.trim());
       onToast(`${t("git.branchDeleted", { name: name.trim() })}${out ? `：${out}` : ""}`);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
   };
@@ -472,10 +521,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       setBusyBoth("undo");
       const out = await gitUndoCommit(project.path);
       onToast(`${t("git.undoDone")}${out ? `：${out}` : ""}`);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
   };
@@ -531,10 +580,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       setBusyBoth("remote");
       const out = await gitAddRemote(project.path, name, url);
       onToast(`${t("git.remoteAdded", { name })}${out ? `：${out}` : ""}`);
-      await Promise.all([reloadRemotes(), refreshAll()]);
     } catch (e) {
       onToast(String(e));
     } finally {
+      await Promise.all([reloadRemotes(), refreshAll()]);
       setBusyBoth(null);
     }
   };
@@ -546,10 +595,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       setBusyBoth("remote");
       const out = await gitRemoveRemote(project.path, name);
       onToast(`${t("git.remoteRemoved", { name })}${out ? `：${out}` : ""}`);
-      await reloadRemotes();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await reloadRemotes();
       setBusyBoth(null);
     }
   };
@@ -566,10 +615,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       setBusyBoth("remote");
       const out = await gitSetRemoteUrl(project.path, name, url.trim());
       onToast(`${t("git.remoteUrlSet", { name })}${out ? `：${out}` : ""}`);
-      await reloadRemotes();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await reloadRemotes();
       setBusyBoth(null);
     }
   };
@@ -591,10 +640,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       setBusyBoth("branch");
       const out = await gitRenameBranch(project.path, old, next);
       onToast(`${t("git.branchRenamed", { name: next })}${out ? `：${out}` : ""}`);
-      await refreshAll();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await refreshAll();
       setBusyBoth(null);
     }
   };
@@ -616,7 +665,12 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       <div className="gv-header">
         <span className="gv-title">{status && status.files.length > 0 ? t("git.count", { n: status.files.length }) : t("git.title")}</span>
         <span className="gv-actions">
-          <button className="icon-btn" title={t("git.refresh")} onClick={() => void refreshAll()} disabled={busy !== null}>
+          <button
+            className={`icon-btn ${loading || busy !== null ? "spinning" : ""}`}
+            title={t("git.refresh")}
+            onClick={() => void refreshAll()}
+            disabled={busy !== null}
+          >
             <RefreshIcon />
           </button>
           <div className="gv-menu-wrap" ref={menuRef}>
@@ -688,6 +742,12 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       </div>
 
       <div className="gv-meta">
+        {busy && (
+          <span className="gv-busy">
+            <SpinIcon size={12} />
+            {BUSY_LABEL[busy] ?? t("git.busyDefault")}
+          </span>
+        )}
         {status && (
           <>
             {status.upstream && (
@@ -718,7 +778,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
               onClick={() => void doGenerate()}
               disabled={busy !== null}
             >
-              <SparkleIcon />
+              {busy === "ai" ? <SpinIcon size={14} /> : <SparkleIcon />}
             </button>
             <div
               className={`gv-commit-split-btn ${busy !== null || !commitMsg.trim() || !canCommit ? "disabled" : ""}`}
@@ -729,7 +789,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                 onClick={() => void doCommit("commit")}
                 disabled={busy !== null || !commitMsg.trim() || !canCommit}
               >
-                <CheckIcon />
+                {busy === "commit" ? <SpinIcon /> : <CheckIcon />}
                 <span>
                   {busy === "commit" ? t("git.committing") : staged.length > 0 ? t("git.commitCount", { n: staged.length }) : t("git.commit")}
                 </span>
@@ -792,8 +852,8 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                     f={f}
                     busy={busy !== null}
                     onOpenDiff={onOpenDiff}
-                    onStage={(p, s) => void doStage(p, s)}
-                    onDiscard={(p) => void doDiscard([p], `「${p}」`)}
+                    onStage={doStage}
+                    onDiscard={discardOne}
                   />
                 ))}
               </>
@@ -833,8 +893,8 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                     f={f}
                     busy={busy !== null}
                     onOpenDiff={onOpenDiff}
-                    onStage={(p, s) => void doStage(p, s)}
-                    onDiscard={(p) => void doDiscard([p], `「${p}」`)}
+                    onStage={doStage}
+                    onDiscard={discardOne}
                   />
                 ))}
               </>
@@ -913,4 +973,4 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       </div>
     </div>
   );
-}
+});

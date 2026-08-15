@@ -138,6 +138,8 @@ pub fn run() {
             git::git_stage_cmd,
             git::git_unstage_cmd,
             git::git_commit_cmd,
+            git::git_set_identity_cmd,
+            git::git_store_credential_cmd,
             git::git_push_cmd,
             git::git_pull_cmd,
             git::git_switch_branch_cmd,

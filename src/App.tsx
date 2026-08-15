@@ -103,17 +103,19 @@ export default function App() {
     async (title: string) => (await ask({ title })) !== null,
     [ask],
   );
-  const resolveAsk = (v: string[] | null) => {
+  const resolveAsk = useCallback((v: string[] | null) => {
     askResolve.current?.(v);
     askResolve.current = null;
     setAskCfg(null);
-  };
+  }, []);
 
   const selected = projects.find((p) => p.id === selectedId) ?? null;
-  const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
 
-  // 当前语言的翻译函数（App 自身的 toast/确认框）
-  const tr = (key: string, vars?: Record<string, string | number>) => t(settings.language, key, vars);
+  // 当前语言的翻译函数（App 自身的 toast/确认框）；useCallback 稳定身份，供下游回调依赖
+  const tr = useCallback(
+    (key: string, vars?: Record<string, string | number>) => t(settings.language, key, vars),
+    [settings.language],
+  );
 
   // 事件回调里取最新值
   const selectedRef = useRef(selected);
@@ -156,7 +158,16 @@ export default function App() {
     async (path: string) => {
       try {
         const info = await getGitInfo(path);
-        setProjects((prev) => prev.map((p) => (p.path === path ? { ...p, ...info } : p)));
+        setProjects((prev) =>
+          prev.map((p) => {
+            if (p.path !== path) return p;
+            // 字段无变化时保留原对象身份：GitPanel/StatusBar 等 memo 子组件才能跳过重渲染
+            if (p.is_git === info.is_git && p.branch === info.branch && p.dirty_count === info.dirty_count) {
+              return p;
+            }
+            return { ...p, ...info };
+          }),
+        );
       } catch {
         // 徽标刷新失败静默
       }
@@ -196,19 +207,19 @@ export default function App() {
     [bumpTree, refreshBadge],
   );
 
-  const navBack = () => {
+  const navBack = useCallback(() => {
     if (navIdx.current <= 0) return;
     navIdx.current -= 1;
     applyNav(navHist.current[navIdx.current]);
     setNavCan({ back: navIdx.current > 0, fwd: true });
-  };
+  }, [applyNav]);
 
-  const navFwd = () => {
+  const navFwd = useCallback(() => {
     if (navIdx.current >= navHist.current.length - 1) return;
     navIdx.current += 1;
     applyNav(navHist.current[navIdx.current]);
     setNavCan({ back: true, fwd: navIdx.current < navHist.current.length - 1 });
-  };
+  }, [applyNav]);
 
   /// 终端工具条状态同步（TerminalPane → 面板栏）
   const handleTermToolbar = useCallback((tb: TermToolbar) => {
@@ -217,14 +228,14 @@ export default function App() {
   }, []);
 
   /// ＋⌄ 菜单：选择目录新建终端
-  const pickTerminalDir = async () => {
+  const pickTerminalDir = useCallback(async () => {
     try {
       const dir = await open({ directory: true, multiple: false, title: tr("term.newInDir") });
       if (dir) termTbRef.current?.newTerminalInDir(dir);
     } catch {
       /* 用户取消 */
     }
-  };
+  }, [tr]);
 
   /// 单击项目：仅选中（总览 + 底部 Git 面板跟随切换），不进入项目
   const selectProject = useCallback(async (p: ProjectInfo) => {
@@ -268,25 +279,29 @@ export default function App() {
   );
 
   /// 侧栏导航：切换视图（侧栏折叠时自动展开）
-  const handleViewChange = (v: View) => {
-    navigateTo(v);
-  };
+  const handleViewChange = useCallback((v: View) => navigateTo(v), [navigateTo]);
 
-  /// 更新设置：合并状态 + 逐项持久化（AI Key 走系统 keychain，其余走 settings 表）
-  const apiKeySaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /// 更新设置：合并状态 + 逐项持久化（AI Key 走系统 keychain，其余走 settings 表）。
+  /// 文本输入类设置（AI Key/URL/模型）防抖 400ms 再落盘：避免逐击键写库/钥匙串
+  /// （钥匙串并发写不保序，会乱序覆盖存下截断值或瞬时清空误删）
+  const settingSaveTimers = useRef<Partial<Record<keyof AppSettings, ReturnType<typeof setTimeout>>>>({});
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
     for (const k of Object.keys(patch) as (keyof AppSettings)[]) {
-      if (k === "aiApiKey") {
-        // 钥匙串写入按次收费且并发不保序：逐击键立即写会导致乱序覆盖（存下截断的
-        // key）或瞬时清空误删。防抖 400ms，只对最终值写一次/删一次。
+      if (k === "aiApiKey" || k === "aiBaseUrl" || k === "aiModel") {
         const v = String(patch[k] ?? "");
-        if (apiKeySaveTimer.current) clearTimeout(apiKeySaveTimer.current);
-        apiKeySaveTimer.current = setTimeout(() => {
-          apiKeySaveTimer.current = null;
-          // 写入失败要显式提示，避免"填了 key 却存不进去"还不知情
-          if (v) void secretSet("ai_api_key", v).catch((e) => showError(`保存 API Key 失败：${e}`));
-          else void secretDelete("ai_api_key").catch((e) => showError(`删除 API Key 失败：${e}`));
+        const old = settingSaveTimers.current[k];
+        if (old) clearTimeout(old);
+        settingSaveTimers.current[k] = setTimeout(() => {
+          delete settingSaveTimers.current[k];
+          if (k === "aiApiKey") {
+            // 写入失败要显式提示，避免"填了 key 却存不进去"还不知情
+            if (v) void secretSet("ai_api_key", v).catch((e) => showError(`保存 API Key 失败：${e}`));
+            else void secretDelete("ai_api_key").catch((e) => showError(`删除 API Key 失败：${e}`));
+          } else {
+            const meta = SETTING_KEYS[k];
+            if (meta) void setSetting(meta.key, v);
+          }
         }, 400);
         continue;
       }
@@ -339,7 +354,7 @@ export default function App() {
     void refreshBadge(proj.path);
   }, [bumpTree, refreshBadge]);
 
-  const handleNewFile = async (dirPath: string) => {
+  const handleNewFile = useCallback(async (dirPath: string) => {
     const vals = await ask({ title: tr("tree.newFileName"), fields: [{ initial: "untitled" }] });
     const name = vals?.[0]?.trim();
     if (!name) return;
@@ -350,9 +365,9 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [ask, tr, showError, afterFsChange]);
 
-  const handleNewDir = async (dirPath: string) => {
+  const handleNewDir = useCallback(async (dirPath: string) => {
     const vals = await ask({ title: tr("tree.newFolderName"), fields: [{ initial: "new-folder" }] });
     const name = vals?.[0]?.trim();
     if (!name) return;
@@ -363,9 +378,9 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [ask, tr, showError, afterFsChange]);
 
-  const handleRename = async (node: TreeNode) => {
+  const handleRename = useCallback(async (node: TreeNode) => {
     const vals = await ask({ title: tr("tree.renameTo"), fields: [{ initial: node.name }] });
     const name = vals?.[0]?.trim();
     if (!name || name === node.name) return;
@@ -382,9 +397,9 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [ask, tr, showError, afterFsChange]);
 
-  const handleDelete = async (node: TreeNode) => {
+  const handleDelete = useCallback(async (node: TreeNode) => {
     const isDir = node.kind === "dir";
     if (!(await askConfirm(tr("tree.deleteConfirm", { kind: tr(isDir ? "tree.dir" : "tree.file"), name: node.name })))) return;
     try {
@@ -399,7 +414,7 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [askConfirm, tr, showError, afterFsChange]);
 
   // 启动：加载项目列表与全部设置，停留在项目总览（首页）
   useEffect(() => {
@@ -501,6 +516,7 @@ export default function App() {
   // 文件变化事件：刷新文件树（节流）+ 外部修改检测
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let reloadSeq = 0; // 外部修改检测序号：事件连发时只认最后一次 readFile 的结果
     void listen<string[]>("fs://changed", (event) => {
       const paths = event.payload;
       // 文件树刷新（500ms 节流）
@@ -515,16 +531,28 @@ export default function App() {
       // 当前打开文件被外部修改（diff tab 使用快照，跳过）
       const activeTabRef = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
       if (activeTabRef?.kind === "file" && paths.includes(activeTabRef.path)) {
+        const seq = ++reloadSeq;
         void (async () => {
           try {
             const fc = await readFile(activeTabRef.path);
-            const tab = tabsRef.current.find((t) => t.tabId === activeTabRef.tabId);
-            if (!tab || tab.kind !== "file" || fc.binary || fc.content === tab.content) return;
-            if (tab.dirty) {
-              setExternalModified(true);
-            } else {
-              setTabs((prev) => prev.map((t) => (t.tabId === tab.tabId ? { ...t, content: fc.content } : t)));
-            }
+            if (seq !== reloadSeq) return; // 过期响应：期间又有新事件，交给最新一次处理
+            if (fc.binary) return;
+            // 判断全部放进 updater：readFile 期间用户可能继续编辑，
+            // 用捕获的 tab.dirty 会误覆盖/误弹提示
+            let needConfirm = false;
+            setTabs((prev) =>
+              prev.map((t) => {
+                if (t.tabId !== activeTabRef.tabId || t.kind !== "file") return t;
+                if (fc.content === t.content) return t;
+                if (t.dirty) {
+                  needConfirm = true;
+                  return t;
+                }
+                // 未编辑过：静默重载（bump token 让编辑器 setValue 新内容）
+                return { ...t, content: fc.content, reloadToken: t.reloadToken + 1 };
+              }),
+            );
+            if (needConfirm) setExternalModified(true);
           } catch {
             /* 文件可能已被删除 */
           }
@@ -581,7 +609,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleAdd = async () => {
+  const handleAdd = useCallback(async () => {
     try {
       const dir = await open({ directory: true, multiple: false, title: tr("proj.chooseTitle") });
       if (!dir) return;
@@ -596,23 +624,23 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [tr, refreshProjects, showError]);
 
-  const handleRemove = async (p: ProjectInfo) => {
+  const handleRemove = useCallback(async (p: ProjectInfo) => {
     if (!(await askConfirm(tr("proj.removeConfirm", { name: p.name })))) return;
     try {
       await removeProject(p.id);
       const list = await refreshProjects();
-      if (selectedId === p.id) {
+      if (selectedRef.current?.id === p.id) {
         const first = list?.filter((x) => x.id !== p.id)[0];
         setSelectedId(first?.id ?? null);
       }
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [askConfirm, tr, refreshProjects, showError]);
 
-  const handleOpenFile = async (node: TreeNode) => {
+  const handleOpenFile = useCallback(async (node: TreeNode) => {
     if (node.kind !== "file") return;
     const existing = tabsRef.current.find((t) => t.kind === "file" && t.path === node.path);
     if (existing) {
@@ -622,7 +650,7 @@ export default function App() {
     const tabId = node.path;
     setTabs((prev) => [
       ...prev,
-      { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false },
+      { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0 },
     ]);
     setActiveTabId(tabId);
     try {
@@ -634,27 +662,37 @@ export default function App() {
       setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
       showError(String(e));
     }
-  };
+  }, [showError]);
 
-  const handleCloseTab = async (tabId: string) => {
+  const handleCloseTab = useCallback(async (tabId: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
     if (tab?.dirty && !(await askConfirm(tr("ed.closeConfirm", { name: tab.name })))) return;
     const remaining = tabsRef.current.filter((t) => t.tabId !== tabId);
     setTabs(remaining);
-    if (activeTabId === tabId) {
+    if (activeTabIdRef.current === tabId) {
       setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
     }
-  };
+  }, [askConfirm, tr]);
 
-  const handleEdit = (tabId: string, content: string) => {
+  /// 编辑脏标志同步（内容非受控：编辑只改编辑器内部状态，保存时才取值，
+  /// 避免每键 setTabs 触发 App 全树重渲染——大文件下明显卡顿）
+  const handleDirty = useCallback((tabId: string, dirty: boolean) => {
     setTabs((prev) =>
-      prev.map((t) => (t.tabId === tabId && t.kind === "file" ? { ...t, content, dirty: true } : t)),
+      prev.map((t) => (t.tabId === tabId && t.kind === "file" && t.dirty !== dirty ? { ...t, dirty } : t)),
     );
     setExternalModified(false);
-  };
+  }, []);
+
+  const handleGitChanged = useCallback(() => {
+    const proj = selectedRef.current;
+    if (!proj) return;
+    void refreshBadge(proj.path);
+    bumpTree();
+  }, [refreshBadge, bumpTree]);
 
   /// 点击 Git 面板变更文件：在主编辑区打开 diff tab（左侧 HEAD 只读，右侧工作区可编辑）
-  const handleOpenDiff = async (file: string) => {
+  const openingDiffRef = useRef<Set<string>>(new Set());
+  const handleOpenDiff = useCallback(async (file: string) => {
     const proj = selectedRef.current;
     if (!proj) return;
     // diff tab 必须存绝对路径：相对路径会导致跨项目 tab 串台、保存时写错位置
@@ -664,6 +702,9 @@ export default function App() {
       setActiveTabId(existing.tabId);
       return;
     }
+    // 并发去重：加载期间重复点击不再发起第二次（tabId 固定，重复添加会产生同 key 冲突）
+    if (openingDiffRef.current.has(absPath)) return;
+    openingDiffRef.current.add(absPath);
     try {
       const [head, current] = await Promise.all([
         gitFileAtHead(proj.path, file),
@@ -682,26 +723,30 @@ export default function App() {
       setActiveTabId(tabId);
     } catch (e) {
       showError(String(e));
+    } finally {
+      openingDiffRef.current.delete(absPath);
     }
-  };
+  }, [showError, tr]);
 
-  /// 保存指定标签（编辑器实例各自绑定自己的 tabId，非活动标签也能正确保存）
-  const handleSave = async (tabId: string) => {
+  /// 保存指定标签（content 由编辑器实例提供，非活动标签也能正确保存）
+  const handleSave = useCallback(async (tabId: string, content: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
     if (!tab || !tab.dirty || tab.kind !== "file") return;
     try {
-      await writeFile(tab.path, tab.content ?? "");
-      setTabs((prev) => prev.map((t) => (t.tabId === tabId ? { ...t, dirty: false } : t)));
+      await writeFile(tab.path, content);
+      // 同步 tab.content 为已保存内容：作为后续 dirty 比较与外部修改检测的基准
+      // （不 bump reloadToken，避免 setValue 重置光标）
+      setTabs((prev) => prev.map((t) => (t.tabId === tabId ? { ...t, dirty: false, content } : t)));
       setExternalModified(false);
       showError(tr("ed.saved", { name: tab.name }));
       if (selectedRef.current) void refreshBadge(selectedRef.current.path);
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [tr, showError, refreshBadge]);
 
   /// diff tab 保存：内容来自编辑器实例，写回文件后关闭 tab
-  const handleSaveDiff = async (tabId: string, content: string) => {
+  const handleSaveDiff = useCallback(async (tabId: string, content: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId && t.kind === "diff");
     if (!tab || !tab.dirty) return;
     try {
@@ -719,29 +764,35 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [tr, showError, refreshBadge, handleGitChanged]);
 
   /// diff tab 编辑：同步 dirty 状态（内容非受控，保存时从编辑器读取）
-  const handleDiffDirtyChange = (tabId: string, dirty: boolean) => {
+  const handleDiffDirtyChange = useCallback((tabId: string, dirty: boolean) => {
     setTabs((prev) =>
       prev.map((t) => (t.tabId === tabId && t.kind === "diff" ? { ...t, dirty } : t)),
     );
-  };
+  }, []);
 
-  const handleReloadExternal = async () => {
-    if (!activeTab || activeTab.kind !== "file") return;
+  const handleReloadExternal = useCallback(async () => {
+    const tab = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
+    if (!tab || tab.kind !== "file") return;
     try {
-      const fc = await readFile(activeTab.path);
+      const fc = await readFile(tab.path);
+      // bump reloadToken 让 FilePane 把新内容 setValue 进编辑器
       setTabs((prev) =>
-        prev.map((t) => (t.tabId === activeTab.tabId ? { ...t, content: fc.content, dirty: false } : t)),
+        prev.map((t) =>
+          t.tabId === tab.tabId && t.kind === "file"
+            ? { ...t, content: fc.content, dirty: false, reloadToken: t.reloadToken + 1 }
+            : t,
+        ),
       );
       setExternalModified(false);
     } catch (e) {
       showError(String(e));
     }
-  };
+  }, [showError]);
 
-  const handleCheckRemotes = async () => {
+  const handleCheckRemotes = useCallback(async () => {
     try {
       const result = await checkRemotesNow();
       const map: Record<number, number> = {};
@@ -758,21 +809,20 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  };
-
-  const handleGitChanged = useCallback(() => {
-    const proj = selectedRef.current;
-    if (!proj) return;
-    void refreshBadge(proj.path);
-    bumpTree();
-  }, [refreshBadge, bumpTree]);
+  }, [tr, showError]);
 
   /// 右键"在终端中打开"：发信号让底部终端新开一个会话
-  const handleOpenTerminal = (dirPath: string) => {
+  const handleOpenTerminal = useCallback((dirPath: string) => {
     setPanelCollapsed(false);
     setPanelTab("terminal");
     setTerminalSignal((prev) => ({ dir: dirPath, n: (prev?.n ?? 0) + 1 }));
-  };
+  }, []);
+
+  const handleReveal = useCallback((n: TreeNode) => void revealItemInDir(n.path), []);
+  const togglePanel = useCallback(() => setPanelCollapsed((c) => !c), []);
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const handleLastSessionClosed = useCallback(() => setPanelCollapsed(true), []);
 
   return (
     <LangProvider lang={settings.language}>
@@ -783,9 +833,9 @@ export default function App() {
         canFwd={navCan.fwd}
         onBack={navBack}
         onFwd={navFwd}
-        onOpenFile={(n) => void handleOpenFile(n)}
+        onOpenFile={handleOpenFile}
         panelOpen={!panelCollapsed}
-        onTogglePanel={() => setPanelCollapsed((c) => !c)}
+        onTogglePanel={togglePanel}
       />
       <div className="main-row">
         <Sidebar
@@ -794,8 +844,8 @@ export default function App() {
           collapsed={!sidebarOpen}
           onViewChange={handleViewChange}
           onToggleCollapse={toggleSidebar}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onCheckRemotes={() => void handleCheckRemotes()}
+          onOpenSettings={openSettings}
+          onCheckRemotes={handleCheckRemotes}
         >
           {view === "projects" || !selected ? (
             <ProjectList
@@ -803,17 +853,17 @@ export default function App() {
               selectedId={selectedId}
               busy={listLoading}
               updates={updates}
-              onSelect={(p) => void selectProject(p)}
-              onOpen={(p) => void openProject(p)}
-              onAdd={() => void handleAdd()}
-              onRemove={(p) => void handleRemove(p)}
+              onSelect={selectProject}
+              onOpen={openProject}
+              onAdd={handleAdd}
+              onRemove={handleRemove}
             />
           ) : view === "git" ? (
             <GitPanel
               project={selected}
               onToast={showError}
               onGitChanged={handleGitChanged}
-              onOpenDiff={(f) => void handleOpenDiff(f)}
+              onOpenDiff={handleOpenDiff}
               ask={ask}
             />
           ) : (
@@ -822,13 +872,13 @@ export default function App() {
               refreshKey={treeVersion}
               projectName={selected.name}
               projectPath={selected.path}
-              onOpenFile={(n) => void handleOpenFile(n)}
-              onRefresh={() => void afterFsChange()}
-              onNewFile={(d) => void handleNewFile(d)}
-              onNewDir={(d) => void handleNewDir(d)}
-              onRename={(n) => void handleRename(n)}
-              onDelete={(n) => void handleDelete(n)}
-              onReveal={(n) => void revealItemInDir(n.path)}
+              onOpenFile={handleOpenFile}
+              onRefresh={afterFsChange}
+              onNewFile={handleNewFile}
+              onNewDir={handleNewDir}
+              onRename={handleRename}
+              onDelete={handleDelete}
+              onReveal={handleReveal}
               onOpenTerminal={handleOpenTerminal}
               onError={showError}
             />
@@ -839,8 +889,8 @@ export default function App() {
             {view === "projects" || !selected ? (
               <ProjectOverview
                 project={selected}
-                onEnter={(p) => void openProject(p)}
-                onAdd={() => void handleAdd()}
+                onEnter={openProject}
+                onAdd={handleAdd}
                 onToast={showError}
                 onGitChanged={handleGitChanged}
                 ask={ask}
@@ -858,11 +908,11 @@ export default function App() {
                   wordWrap={settings.wordWrap}
                   onSelectTab={setActiveTabId}
                   onCloseTab={handleCloseTab}
-                  onEdit={handleEdit}
-                  onSave={(id) => void handleSave(id)}
-                  onSaveDiff={(p, c) => void handleSaveDiff(p, c)}
+                  onDirty={handleDirty}
+                  onSave={handleSave}
+                  onSaveDiff={handleSaveDiff}
                   onDiffDirtyChange={handleDiffDirtyChange}
-                  onReloadExternal={() => void handleReloadExternal()}
+                  onReloadExternal={handleReloadExternal}
                 />
               </Suspense>
             )}
@@ -916,23 +966,37 @@ export default function App() {
                           <span
                             key={s.id}
                             className={`term-chip ${s.id === termTb.activeId ? "active" : ""}`}
+                            role="button"
+                            tabIndex={0}
+                            aria-pressed={s.id === termTb.activeId}
                             title={s.dir}
                             onClick={() => termTb.select(s.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                termTb.select(s.id);
+                              }
+                            }}
                           >
-                            <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+                            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                               <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor" strokeWidth="1.1" />
                               <path d="M4.5 6 7 8.5 4.5 11M8 11h3.5" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round" />
                             </svg>
                             <span className="term-chip-name">{baseName(s.dir)}</span>
                             <span
                               className="term-chip-close"
+                              role="button"
+                              tabIndex={0}
+                              aria-label={tr("term.close")}
                               title={tr("term.close")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 termTb.kill(s.id);
                               }}
                             >
-                              ×
+                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                                <path d="M6 6l12 12M18 6 6 18" />
+                              </svg>
                             </span>
                           </span>
                         ))}
@@ -1059,7 +1123,7 @@ export default function App() {
                   openSignal={terminalSignal}
                   visible={panelTab === "terminal" && !panelCollapsed}
                   onToolbar={handleTermToolbar}
-                  onLastSessionClosed={() => setPanelCollapsed(true)}
+                  onLastSessionClosed={handleLastSessionClosed}
                 />
               </div>
               <div className={`panel-view ${panelTab === "log" ? "" : "hidden"}`}>
@@ -1077,7 +1141,7 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         settings={settings}
-        onClose={() => setSettingsOpen(false)}
+        onClose={closeSettings}
         onChange={updateSettings}
       />
       <QuickInput config={askCfg} onResolve={resolveAsk} />

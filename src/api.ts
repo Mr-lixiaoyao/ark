@@ -100,6 +100,11 @@ export const gitUnstage = (path: string, files: string[]) =>
   invoke<string>("git_unstage_cmd", { path, files });
 export const gitCommit = (path: string, message: string) =>
   invoke<string>("git_commit_cmd", { path, message });
+export const gitSetIdentity = (path: string, name: string, email: string) =>
+  invoke<string>("git_set_identity_cmd", { path, name, email });
+/** 把 HTTPS 远程的用户名+令牌存进系统凭据助手（macOS 钥匙串），之后 push/pull 自动复用 */
+export const gitStoreCredential = (path: string, username: string, password: string) =>
+  invoke<string>("git_store_credential_cmd", { path, username, password });
 export const gitPush = (path: string) => invoke<string>("git_push_cmd", { path });
 export const gitPull = (path: string) => invoke<string>("git_pull_cmd", { path });
 export const gitSwitchBranch = (path: string, name: string) =>

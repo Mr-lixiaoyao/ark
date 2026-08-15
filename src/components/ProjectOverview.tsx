@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { gitLog, gitPull, gitPush, gitPushUpstream, gitStatus, type GitLogEntry, type GitStatus, type ProjectInfo } from "../api";
+import { withCredentialGuide } from "../gitAuth";
 import type { AskFn } from "./QuickInput";
 import { useT } from "../i18n";
 
@@ -60,7 +61,7 @@ interface Props {
   ask: AskFn;
 }
 
-export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged, ask }: Props) {
+export const ProjectOverview = memo(function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged, ask }: Props) {
   const t = useT();
   const KIND_LABEL: Record<string, string> = {
     added: t("git.kindAdded"),
@@ -76,9 +77,11 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged
   /** 进行中的 git 操作（拉取/推送），未选中项目时自动复位 */
   const [op, setOp] = useState<"pull" | "push" | null>(null);
 
-  /// 总览页直接拉取/推送（不必进入项目）；完成后刷新状态、最近提交与徽标
+  /// 总览页直接拉取/推送（不必进入项目）；完成后刷新状态、最近提交与徽标。
+  /// 认证失败时引导录入凭据（存系统钥匙串）并自动重试一次
   const doOp = async (kind: "pull" | "push") => {
     if (!project || !project.is_git || op) return;
+    const ctx = { projectPath: project.path, ask, onToast, t };
     if (kind === "push" && status?.branch && !status.upstream_configured) {
       // 分支尚未发布：VSCode 式引导确认，而不是静默设置默认上游
       const ok = await ask({
@@ -88,26 +91,29 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged
       if (ok === null) return;
       try {
         setOp(kind);
-        const out = await gitPushUpstream(project.path);
+        const out = await withCredentialGuide(() => gitPushUpstream(project.path), ctx);
         onToast(`${t("git.pushUpstreamDone")}${out ? ` — ${out}` : ""}`);
-        await load();
-        onGitChanged?.();
       } catch (e) {
         onToast(String(e));
       } finally {
+        await load();
+        onGitChanged?.();
         setOp(null);
       }
       return;
     }
     try {
       setOp(kind);
-      const out = kind === "pull" ? await gitPull(project.path) : await gitPush(project.path);
+      const out = await withCredentialGuide(
+        kind === "pull" ? () => gitPull(project.path) : () => gitPush(project.path),
+        ctx,
+      );
       onToast(`${kind === "pull" ? t("git.pullDone") : t("git.pushDone")}${out ? ` — ${out}` : ""}`);
-      await load();
-      onGitChanged?.();
     } catch (e) {
       onToast(String(e));
     } finally {
+      await load();
+      onGitChanged?.();
       setOp(null);
     }
   };
@@ -141,10 +147,12 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged
     void load();
   }, [load]);
 
-  // 切换选中项目时复位进行中的操作状态
+  // 切换选中项目时复位进行中的操作状态。
+  // 必须只用 path 做依赖：project 对象身份随徽标定时刷新变化，
+  // 若依赖整个对象会把进行中的 pull/push 误复位，允许用户重复触发并发操作
   useEffect(() => {
     setOp(null);
-  }, [project]);
+  }, [projectPath]);
 
   if (!project) {
     return (
@@ -302,4 +310,4 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged
       </div>
     </div>
   );
-}
+});

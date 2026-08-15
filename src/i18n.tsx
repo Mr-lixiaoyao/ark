@@ -158,6 +158,17 @@ const DICT: Record<string, Entry> = {
   "git.commitPlaceholder": { zh: "消息（⌘Enter 在“{branch}”上提交）", en: "Message (⌘Enter to commit on “{branch}”)" },
   "git.aiGen": { zh: "AI 自动生成提交信息（基于已暂存内容）", en: "Generate commit message with AI (from staged changes)" },
   "git.committing": { zh: "提交中…", en: "Committing…" },
+  "git.busyPush": { zh: "推送中…", en: "Pushing…" },
+  "git.busyPull": { zh: "拉取中…", en: "Pulling…" },
+  "git.busySync": { zh: "同步中…", en: "Syncing…" },
+  "git.busyFetch": { zh: "抓取中…", en: "Fetching…" },
+  "git.busyStage": { zh: "暂存中…", en: "Staging…" },
+  "git.busyDiscard": { zh: "丢弃变更中…", en: "Discarding…" },
+  "git.busyBranch": { zh: "分支操作中…", en: "Working on branch…" },
+  "git.busyUndo": { zh: "撤销中…", en: "Undoing…" },
+  "git.busyAi": { zh: "AI 生成中…", en: "Generating…" },
+  "git.busyRemote": { zh: "更新远程配置…", en: "Updating remotes…" },
+  "git.busyDefault": { zh: "处理中…", en: "Working…" },
   "git.commit": { zh: "提交", en: "Commit" },
   "git.commitCount": { zh: "提交 ({n})", en: "Commit ({n})" },
   "git.commitMore": { zh: "更多提交选项", en: "More commit options" },
@@ -224,6 +235,34 @@ const DICT: Record<string, Entry> = {
   "git.kindRenamed": { zh: "重命名", en: "renamed" },
   "git.kindConflict": { zh: "冲突", en: "conflict" },
   "git.kindTypechange": { zh: "类型变化", en: "typechange" },
+
+  // ===== 远程认证 / 提交身份引导 =====
+  "git.authTitle": { zh: "远程仓库需要认证", en: "Remote authentication required" },
+  "git.authPrompt": {
+    zh: "未找到可用的 Git 凭据（HTTPS）。注意：GitHub 已于 2021 年停用账号密码，密码位必须填访问令牌（PAT）。GitHub 令牌在 Settings → Developer settings → Personal access tokens 创建，classic 令牌需勾选 repo 权限。填好后将保存到系统钥匙串并自动重试。",
+    en: "No usable Git credentials found (HTTPS). Note: GitHub removed password auth in 2021 — the password field must be a Personal Access Token. Create one under Settings → Developer settings → Personal access tokens (classic tokens need the repo scope). It will be saved to the system keychain and the operation retried.",
+  },
+  "git.authScopePrompt": {
+    zh: "令牌已通过认证，但没有此仓库的写权限（403）。请重新创建令牌：GitHub → Settings → Developer settings → Personal access tokens；classic 令牌勾选 repo 权限，fine-grained 令牌在 Repository access 中选中此仓库并给 Contents 读写权限。新令牌将覆盖旧凭据并自动重试。",
+    en: "The token authenticated successfully but has no write access to this repository (403). Create a new token: GitHub → Settings → Developer settings → Personal access tokens; check repo scope for classic tokens, or grant Contents read/write on this repository for fine-grained tokens. The new token replaces the old one and the operation retried.",
+  },
+  "git.authUsername": { zh: "用户名", en: "Username" },
+  "git.authToken": { zh: "访问令牌（PAT）", en: "Access token (PAT)" },
+  "git.authSaveRetry": { zh: "保存并重试", en: "Save & Retry" },
+  "git.authSaved": { zh: "凭据已保存，正在重试…", en: "Credentials saved, retrying…" },
+  "git.authCancelled": {
+    zh: "已取消。也可以把远程改用 SSH 地址，或在终端执行一次 git push 让 git 记住凭据。",
+    en: "Cancelled. Alternatively switch the remote to SSH, or run git push once in a terminal so git remembers the credentials.",
+  },
+  "git.identityTitle": { zh: "配置 Git 用户信息", en: "Set Git identity" },
+  "git.identityPrompt": {
+    zh: "此仓库还没有配置提交者身份（user.name / user.email）。填写后将保存到仓库配置并重试提交：",
+    en: "This repository has no committer identity (user.name / user.email). It will be saved to the repo config and the commit retried:",
+  },
+  "git.identityName": { zh: "姓名", en: "Name" },
+  "git.identityEmail": { zh: "邮箱", en: "Email" },
+  "git.identitySaveRetry": { zh: "保存并重试", en: "Save & Retry" },
+  "git.identitySaved": { zh: "用户信息已保存，正在重试提交…", en: "Identity saved, retrying commit…" },
 
   // ===== 设置 =====
   "set.title": { zh: "设置", en: "Settings" },

@@ -37,6 +37,9 @@ portable-pty = "0.8"
 reqwest = { version = "0.13", features = ["json"] }
 # 日志时间戳（锁文件已有同版本，无新增依赖）
 chrono = "0.4"
+# 超时杀进程组用（git 的 ssh 孙进程持有管道，只杀 git 会导致 reader 永久挂起）
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # keyring v3 不带平台 feature 时会静默用内存 mock 存储（写"成功"但不落盘），
 # 必须按目标平台启用原生后端

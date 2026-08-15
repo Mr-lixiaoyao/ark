@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -82,6 +82,11 @@ pub struct GitStatus {
 
 /// 当前分支的上游（本地分支配置的 upstream；无则兜底 origin/<branch>）
 fn upstream_of(repo: &Repository, branch_name: &str) -> Option<(String, git2::Oid)> {
+    // detached HEAD 时 shorthand() 返回 "HEAD"，本地无同名分支，会错误地兜底命中
+    // refs/remotes/origin/HEAD，拿不相干的 ref 算 ahead/behind 造成误报，直接跳过
+    if branch_name == "HEAD" {
+        return None;
+    }
     if let Ok(branch) = repo.find_branch(branch_name, BranchType::Local) {
         if let Ok(up) = branch.upstream() {
             let name = up.name().ok().flatten().map(|s| s.to_string());
@@ -286,6 +291,10 @@ pub fn git_branches(path: &str) -> Result<Vec<BranchInfo>, String> {
         let branches = repo.branches(Some(bt)).map_err(|e| e.to_string())?;
         for b in branches {
             let (branch, _) = b.map_err(|e| e.to_string())?;
+            // 过滤 origin/HEAD 之类的 symbolic ref：不是真实分支，列出来只是噪声
+            if branch.get().symbolic_target().is_some() {
+                continue;
+            }
             if let Some(name) = branch.name().ok().flatten() {
                 out.push(BranchInfo {
                     name: name.to_string(),
@@ -306,6 +315,16 @@ pub fn behind_count(path: &str) -> Result<(Option<String>, usize, Option<String>
     let Some(branch) = head.shorthand().map(|s| s.to_string()) else {
         return Ok((None, 0, None, None));
     };
+    // 仅统计真正配置了跟踪的分支："有 origin/<branch> ref 但未配 tracking"的
+    // 分支不一定打算跟踪远程，用兜底 ref 算出的落后数发通知纯属误导
+    let configured = repo
+        .find_branch(&branch, BranchType::Local)
+        .ok()
+        .and_then(|b| b.upstream().ok())
+        .is_some();
+    if !configured {
+        return Ok((Some(branch), 0, None, None));
+    }
     let Some((up_name, remote_oid)) = upstream_of(&repo, &branch) else {
         return Ok((Some(branch), 0, None, None));
     };
@@ -320,8 +339,9 @@ pub fn behind_count(path: &str) -> Result<(Option<String>, usize, Option<String>
 // 写操作与网络操作（系统 git CLI，复用 keychain/SSH 凭据）
 // =====================================================================
 
-/// 网络操作超时：push/pull/fetch 可能因 SSH 挂起永久阻塞，超时后强制中止
-const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
+/// 网络操作超时：push/pull/fetch 可能因 SSH 挂起永久阻塞，超时后强制中止。
+/// 600s 过长：轮询 N 个项目串行时最坏 N×10min，取 120s 兼顾慢网络与可用性
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn git_cmd(path: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
@@ -377,6 +397,13 @@ fn git_cli(path: &str, args: &[&str]) -> Result<String, String> {
 fn git_cli_timeout(path: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = git_cmd(path, args);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // git 成为新进程组首领：push/pull/fetch 会 spawn ssh 子进程，超时时必须杀整组，
+    // 只杀 git 的话存活的 ssh 持有管道写端，reader 线程读不到 EOF 导致 join 永久挂起
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("无法执行 git：{e}"))?;
     let stdout = child.stdout.take().expect("stdout 已 piped");
     let stderr = child.stderr.take().expect("stderr 已 piped");
@@ -389,6 +416,11 @@ fn git_cli_timeout(path: &str, args: &[&str], timeout: Duration) -> Result<Strin
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() >= deadline => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::killpg(child.id() as i32, libc::SIGKILL);
+                }
+                #[cfg(not(unix))]
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = out_t.join();
@@ -434,7 +466,139 @@ pub fn git_unstage(path: &str, files: &[String]) -> Result<String, String> {
 }
 
 pub fn git_commit(path: &str, message: &str) -> Result<String, String> {
+    // 提交前校验身份：git 原始报错（"Please tell me who you are"）对用户不友好，
+    // 这里给出可识别的错误，前端据此弹引导框补配 user.name / user.email 后重试
+    if let Ok(repo) = open(path) {
+        if let Ok(cfg) = repo.config() {
+            let name = cfg.get_string("user.name").unwrap_or_default();
+            let email = cfg.get_string("user.email").unwrap_or_default();
+            if name.trim().is_empty() || email.trim().is_empty() {
+                return Err("未配置 Git 用户信息（user.name / user.email），无法提交".to_string());
+            }
+        }
+    }
     git_cli(path, &["commit", "-m", message])
+}
+
+/// 写仓库级提交者身份（提交引导框用）
+pub fn git_set_identity(path: &str, name: &str, email: &str) -> Result<String, String> {
+    if name.trim().is_empty() || email.trim().is_empty() {
+        return Err("姓名和邮箱都不能为空".to_string());
+    }
+    git_cli(path, &["config", "user.name", name.trim()])?;
+    git_cli(path, &["config", "user.email", email.trim()])?;
+    Ok(String::new())
+}
+
+/// 解析 HTTP(S) 远程地址 → (protocol, host)；SSH 等其他格式返回 None
+fn parse_http_remote(url: &str) -> Option<(String, String)> {
+    let u = url.trim();
+    let protocol = u.split("://").next()?;
+    if protocol != "http" && protocol != "https" {
+        return None;
+    }
+    let rest = u.strip_prefix(&format!("{protocol}://"))?;
+    // 去掉可能内嵌的 user:pass@ 前缀，取 auth 之后的 host 部分
+    let host = rest.split('/').next()?.rsplit('@').next()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((protocol.to_string(), host.to_string()))
+}
+
+/// 把 HTTPS 远程的用户名 + 访问令牌存进系统凭据助手（macOS 钥匙串）。
+/// 走 `git credential approve` 标准协议：令牌只经 stdin 传递（不出现在进程参数里），
+/// 之后所有 git push/pull 自动复用，无需再次输入。
+pub fn git_store_credential(path: &str, username: &str, password: &str) -> Result<String, String> {
+    if username.trim().is_empty() || password.trim().is_empty() {
+        return Err("用户名和访问令牌都不能为空".to_string());
+    }
+    let repo = open(path)?;
+    // 凭据按推送目标远程的 host 存储（与 push 的远程解析顺序一致）
+    let branch = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().map(|s| s.to_string()));
+    let remote_name = branch
+        .as_deref()
+        .and_then(|b| push_target_remote(&repo, b))
+        .or_else(|| {
+            let remotes = repo.remotes().ok()?;
+            let names: Vec<&str> = remotes.iter().flatten().collect();
+            if names.len() == 1 {
+                Some(names[0].to_string())
+            } else {
+                names.contains(&"origin").then(|| "origin".to_string())
+            }
+        })
+        .ok_or_else(|| "仓库未配置远程，无法保存凭据".to_string())?;
+    let remote = repo.find_remote(&remote_name).map_err(|e| e.to_string())?;
+    let url = remote.pushurl().or_else(|| remote.url()).unwrap_or("").to_string();
+    let (protocol, host) = parse_http_remote(&url).ok_or_else(|| {
+        format!("远程 {remote_name} 不是 HTTPS 地址（{url}）。SSH 远程请改用密钥认证，无需在此保存令牌")
+    })?;
+
+    // 无凭据助手时 approve 会静默丢弃：先检查，缺失则给本仓库配 osxkeychain
+    let helpers = git_cli(path, &["config", "--get-all", "credential.helper"]).unwrap_or_default();
+    if helpers.trim().is_empty() {
+        #[cfg(target_os = "macos")]
+        {
+            git_cli(path, &["config", "credential.helper", "osxkeychain"])
+                .map_err(|e| format!("配置凭据助手失败：{e}"))?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("系统未配置 git 凭据助手（credential.helper），请先在终端配置后再试".to_string());
+        }
+    }
+
+    // 先清掉该 host 可能存在的旧凭据：换令牌/换用户名重试时，approve 同 host 不同
+    // username 会在钥匙串里并存多条，git 取到哪条不确定，必须先 reject 再写入
+    {
+        let mut rej = git_cmd(path, &["credential", "reject"]);
+        rej.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Ok(mut child) = rej.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                // 写完 drop → EOF，credential 才会处理并退出；失败不阻塞（旧凭据可能本就不存在）
+                let _ = stdin.write_all(format!("protocol={protocol}\nhost={host}\n\n").as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+
+    let mut cmd = git_cmd(path, &["credential", "approve"]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("无法执行 git：{e}"))?;
+    {
+        let stdin = child.stdin.as_mut().expect("stdin 已 piped");
+        stdin
+            .write_all(
+                format!(
+                    "protocol={protocol}\nhost={host}\nusername={}\npassword={}\n\n",
+                    username.trim(),
+                    password.trim()
+                )
+                .as_bytes(),
+            )
+            .map_err(|e| format!("写入凭据失败：{e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(if text.is_empty() {
+            "凭据助手写入失败".to_string()
+        } else {
+            text
+        })
+    }
 }
 
 /// git 的推送目标解析顺序：branch.<name>.remote → remote.pushDefault → 唯一远程 → origin
@@ -598,34 +762,47 @@ pub fn git_diff_staged(path: &str) -> Result<String, String> {
 
 /// 放弃工作区修改：已跟踪文件走 git restore，未跟踪文件走 git clean -f。
 /// `git restore -- <未跟踪文件>` 会报 pathspec 不匹配导致整批失败，必须分开处理。
+/// 冲突文件在 index 里只有 stage 1/2/3 条目（查 stage 0 会漏），且 git restore
+/// 对未合并路径报错，单独走 git checkout --。
 pub fn git_discard(path: &str, files: &[String]) -> Result<String, String> {
     if files.is_empty() {
         return Err("未选择任何文件".to_string());
     }
     let repo = open(path)?;
     let index = repo.index().map_err(|e| e.to_string())?;
-    let tracked: Vec<String> = files
-        .iter()
-        .filter(|f| index.get_path(Path::new(f), 0).is_some())
-        .cloned()
-        .collect();
-    let untracked: Vec<&String> = files.iter().filter(|f| !tracked.contains(f)).collect();
+    let mut tracked = Vec::new();
+    let mut conflicted = Vec::new();
+    let mut untracked = Vec::new();
+    for f in files {
+        let p = Path::new(f);
+        if index.get_path(p, 0).is_some() {
+            tracked.push(f.clone());
+        } else if (1..=3).any(|s| index.get_path(p, s).is_some()) {
+            conflicted.push(f.clone());
+        } else {
+            untracked.push(f.clone());
+        }
+    }
 
     let mut out = String::new();
-    if !tracked.is_empty() {
-        let mut args = vec!["restore", "--"];
-        args.extend(tracked.iter().map(|s| s.as_str()));
-        out.push_str(&git_cli(path, &args)?);
-    }
-    if !untracked.is_empty() {
-        let mut args = vec!["clean", "-f", "-d", "--"];
-        args.extend(untracked.iter().map(|s| s.as_str()));
-        let r = git_cli(path, &args)?;
-        if !out.is_empty() && !r.is_empty() {
-            out.push('\n');
+    let run = |args_prefix: &[&str], list: &[String], out: &mut String| -> Result<(), String> {
+        if list.is_empty() {
+            return Ok(());
         }
-        out.push_str(&r);
-    }
+        let mut args = args_prefix.to_vec();
+        args.extend(list.iter().map(|s| s.as_str()));
+        let r = git_cli(path, &args)?;
+        if !r.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&r);
+        }
+        Ok(())
+    };
+    run(&["restore", "--"], &tracked, &mut out)?;
+    run(&["checkout", "--"], &conflicted, &mut out)?;
+    run(&["clean", "-f", "-d", "--"], &untracked, &mut out)?;
     Ok(out)
 }
 
@@ -678,6 +855,20 @@ pub async fn git_unstage_cmd(path: String, files: Vec<String>) -> Result<String,
 #[tauri::command]
 pub async fn git_commit_cmd(path: String, message: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || git_commit(&path, &message))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_set_identity_cmd(path: String, name: String, email: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_set_identity(&path, &name, &email))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_store_credential_cmd(path: String, username: String, password: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_store_credential(&path, &username, &password))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -982,5 +1173,26 @@ mod tests {
         assert!(git_branches(&dir).unwrap()[0].current);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_http_remote_variants() {
+        assert_eq!(
+            parse_http_remote("https://github.com/user/repo.git"),
+            Some(("https".to_string(), "github.com".to_string()))
+        );
+        assert_eq!(
+            parse_http_remote("http://git.example.com:8080/a/b"),
+            Some(("http".to_string(), "git.example.com:8080".to_string()))
+        );
+        // 内嵌 auth 信息：host 取 @ 之后
+        assert_eq!(
+            parse_http_remote("https://user:token@github.com/a/b"),
+            Some(("https".to_string(), "github.com".to_string()))
+        );
+        // SSH / scp 风格地址不适用
+        assert_eq!(parse_http_remote("git@github.com:user/repo.git"), None);
+        assert_eq!(parse_http_remote("ssh://git@github.com/user/repo.git"), None);
+        assert_eq!(parse_http_remote(""), None);
     }
 }

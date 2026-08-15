@@ -19,7 +19,8 @@
   /* 文字 */
   --fg: #16161a;
   --fg-secondary: #63636b;
-  --fg-muted: #a0a0a8;
+  /* 4.5:1 对比度下限（WCAG AA）：之前 #a0a0a8 对白底仅 2.5:1，真实文本不可读 */
+  --fg-muted: #6e6e76;
 
   /* 强调（Codex 式黑按钮） */
   --accent: #16161a;
@@ -47,6 +48,19 @@
   --shadow-lg: 0 8px 30px rgba(16, 16, 20, 0.12), 0 2px 8px rgba(16, 16, 20, 0.06);
 
   --bg-gradient: linear-gradient(180deg, #ffffff 0%, #fbfbfb 100%);
+
+  /* 底部面板（终端/日志）固定深色：与终端背景一致，不随主题切换 */
+  --panel-bg: #17171c;
+  --panel-bar: #1c1c22;
+  --panel-fg: #e8e8ec;
+  --panel-fg-muted: #9d9da6;
+  --panel-fg-faint: #8a8a93;
+  --panel-hover: rgba(255, 255, 255, 0.06);
+  --panel-active: rgba(255, 255, 255, 0.12);
+  --panel-border: #3a3a42;
+  --panel-btn-bg: #24242b;
+  --panel-btn-bg-hover: #2e2e36;
+  --panel-btn-fg: #c8c8cf;
 }
 
 [data-theme="dark"] {
@@ -62,7 +76,7 @@
 
   --fg: #ececf1;
   --fg-secondary: #9c9ca6;
-  --fg-muted: #67676f;
+  --fg-muted: #7a7a83;
 
   --accent: #f2f2f5;
   --accent-hover: #dcdce2;
@@ -785,8 +799,11 @@ body[data-platform="macos"] .title-bar {
   color: #7d7d86;
 }
 .tree-name {
+  /* flex 子项默认 min-width:auto，不加会被长文件名撑破而不是 ellipsis */
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tree-name.git-A {
   color: #0f8a65;
@@ -825,8 +842,14 @@ body[data-platform="macos"] .title-bar {
 }
 .ctx-item {
   padding: 7px 12px;
-  border-radius: var(--radius-sm);
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
   font-size: 13px;
+  text-align: left;
+  width: 100%;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background-color 0.12s ease;
 }
@@ -878,6 +901,8 @@ body[data-platform="macos"] .title-bar {
   overflow-x: auto;
 }
 .tab {
+  /* 保持自然宽度，多标签时走 .tab-bar 横向滚动而不是压扁标签 */
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -907,7 +932,8 @@ body[data-platform="macos"] .title-bar {
   font-size: 10px;
 }
 .tab-close {
-  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
   color: var(--fg-muted);
   border-radius: 4px;
   padding: 0 3px;
@@ -977,6 +1003,25 @@ body[data-platform="macos"] .title-bar {
 .gv-meta-item.warn {
   color: var(--red);
 }
+/* 进行中状态：转圈 + 文案 */
+.gv-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+}
+.spin-icon {
+  animation: spin 0.75s linear infinite;
+}
+.icon-btn.spinning svg {
+  animation: spin 0.75s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 .gv-commit {
   padding: 4px 12px 10px;
   border-bottom: 1px solid var(--border);
@@ -1030,10 +1075,12 @@ body[data-platform="macos"] .title-bar {
 }
 .gv-commit-split-btn.disabled {
   background: var(--bg-active);
+  cursor: not-allowed;
 }
 .gv-commit-split-btn.disabled .gv-commit-main,
 .gv-commit-split-btn.disabled .gv-commit-caret {
   color: var(--fg-muted);
+  cursor: not-allowed;
 }
 .gv-commit-split-btn.disabled .gv-commit-divider {
   background: var(--fg-muted);
@@ -2177,7 +2224,7 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: #17171c;
+  background: var(--panel-bg);
   border-top: 1px solid var(--border);
   transition: flex-basis 0.18s ease;
 }
@@ -2191,7 +2238,7 @@ body[data-platform="macos"] .title-bar {
   align-items: center;
   justify-content: space-between;
   padding: 0 8px 0 12px;
-  background: #1c1c22;
+  background: var(--panel-bar);
 }
 .panel-tabs {
   display: flex;
@@ -2201,19 +2248,19 @@ body[data-platform="macos"] .title-bar {
 .panel-tab {
   border: none;
   background: transparent;
-  color: #9d9da6;
+  color: var(--panel-fg-muted);
   font-size: 11px;
   padding: 4px 10px;
   border-radius: 4px;
   cursor: pointer;
 }
 .panel-tab:hover {
-  color: #e8e8ec;
-  background: rgba(255, 255, 255, 0.06);
+  color: var(--panel-fg);
+  background: var(--panel-hover);
 }
 .panel-tab.active {
-  color: #e8e8ec;
-  background: rgba(255, 255, 255, 0.1);
+  color: var(--panel-fg);
+  background: var(--panel-active);
   font-weight: 600;
 }
 /* 面板栏右侧动作区（VS Code 风格） */
@@ -2232,7 +2279,7 @@ body[data-platform="macos"] .title-bar {
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: #9d9da6;
+  color: var(--panel-fg-muted);
   cursor: pointer;
   padding: 0;
   transition: background-color 0.12s ease, color 0.12s ease;
@@ -2264,18 +2311,18 @@ body[data-platform="macos"] .title-bar {
   gap: 5px;
   padding: 2px 4px 2px 8px;
   border-radius: 5px;
-  color: #9d9da6;
+  color: var(--panel-fg-muted);
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
   user-select: none;
 }
 .term-chip:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: #e8e8ec;
+  background: var(--panel-hover);
+  color: var(--panel-fg);
 }
 .term-chip.active {
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--panel-active);
   color: #fff;
 }
 .term-chip-name {
@@ -2285,10 +2332,11 @@ body[data-platform="macos"] .title-bar {
 }
 .term-chip-close {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
   padding: 0 3px;
   border-radius: 3px;
-  color: #8a8a93;
-  line-height: 1.2;
+  color: var(--panel-fg-faint);
 }
 .term-chip-close:hover {
   color: #fff;
@@ -2328,7 +2376,7 @@ body[data-platform="macos"] .title-bar {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #17171c;
+  background: var(--panel-bg);
 }
 .log-toolbar {
   flex: 0 0 auto;
@@ -2337,16 +2385,16 @@ body[data-platform="macos"] .title-bar {
   padding: 6px 10px;
 }
 .log-btn {
-  border: 1px solid #3a3a42;
-  background: #24242b;
-  color: #c8c8cf;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-btn-bg);
+  color: var(--panel-btn-fg);
   font-size: 11px;
   padding: 3px 10px;
   border-radius: 5px;
   cursor: pointer;
 }
 .log-btn:hover:not(:disabled) {
-  background: #2e2e36;
+  background: var(--panel-btn-bg-hover);
 }
 .log-btn:disabled {
   opacity: 0.5;
@@ -2361,7 +2409,32 @@ body[data-platform="macos"] .title-bar {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 11px;
   line-height: 1.6;
-  color: #b9b9c1;
+  color: var(--panel-btn-fg);
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+/* ============================================================
+   全局可访问性
+   ============================================================ */
+/* 键盘焦点可见：仅输入框有 :focus 样式时，Tab 导航按钮/列表项看不到焦点位置 */
+:focus-visible {
+  outline: 2px solid var(--branch);
+  outline-offset: -1px;
+}
+/* 前庭功能敏感用户关闭系统动画时，停掉全部过渡/无限动画（spin、pulse 等） */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .spin-icon,
+  .icon-btn.spinning svg,
+  .tag.remote {
+    animation: none !important;
+  }
 }
