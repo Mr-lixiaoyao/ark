@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { gitLog, gitPull, gitPush, gitPushUpstream, gitStatus, type GitLogEntry, type GitStatus, type ProjectInfo } from "../api";
 import { withCredentialGuide } from "../gitAuth";
@@ -19,6 +19,19 @@ function EnterIcon() {
       <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
       <path d="m10 17 5-5-5-5" />
       <path d="M15 12H3" />
+    </svg>
+  );
+}
+
+/** 分支图标（与 StatusBar 统一的 stroke 风格） */
+function BranchIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+      <circle cx="6" cy="6" r="2.2" />
+      <circle cx="6" cy="18" r="2.2" />
+      <circle cx="18" cy="9" r="2.2" />
+      <path d="M6 8.2v7.6" />
+      <path d="M18 11.2c0 3-3.5 4.6-9 4.8" />
     </svg>
   );
 }
@@ -70,6 +83,15 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
     renamed: t("git.kindRenamed"),
     conflict: t("git.kindConflict"),
     typechange: t("git.kindTypechange"),
+  };
+  // 状态字母（A/M/D/R/C/T）：等宽小字标记，替代彩色字符图标
+  const KIND_LETTER: Record<string, string> = {
+    added: "A",
+    modified: "M",
+    deleted: "D",
+    renamed: "R",
+    conflict: "C",
+    typechange: "T",
   };
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [logs, setLogs] = useState<GitLogEntry[] | null>(null);
@@ -123,15 +145,20 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
   const projectPath = project?.path ?? null;
   const isGit = project?.is_git ?? false;
 
+  // 整页 loading 只在首次加载（无旧数据）时展示；拉取/推送后的刷新保留旧内容
+  // 原地更新，避免每次操作整页闪"加载中"
+  const hasDataRef = useRef(false);
   const load = useCallback(async () => {
     if (!projectPath || !isGit) {
+      hasDataRef.current = false;
       setStatus(null);
       setLogs(null);
       return;
     }
     try {
-      setLoading(true);
+      if (!hasDataRef.current) setLoading(true);
       const [st, lg] = await Promise.all([gitStatus(projectPath), gitLog(projectPath, 8)]);
+      hasDataRef.current = true;
       setStatus(st);
       setLogs(lg);
     } catch (e) {
@@ -240,7 +267,10 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
               </div>
               {status && (
                 <div className="overview-stats">
-                  <span className="tag branch">⑂ {status.branch ?? "HEAD"}</span>
+                  <span className="tag branch">
+                    <BranchIcon />
+                    {status.branch ?? "HEAD"}
+                  </span>
                   {status.upstream && (
                     <span className="tag">
                       {t("ov.tracking", { up: status.upstream, a: status.ahead, b: status.behind })}
@@ -248,7 +278,10 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
                   )}
                   {status.conflicts > 0 && <span className="tag warn">{t("ov.conflicts", { n: status.conflicts })}</span>}
                   {status.behind > 0 && (
-                    <span className="tag remote">● {t("ov.remoteAhead", { n: status.behind })}</span>
+                    <span className="tag remote">
+                      <span className="tag-dot" />
+                      {t("ov.remoteAhead", { n: status.behind })}
+                    </span>
                   )}
                   {!status.upstream && <span className="tag">{t("ov.noUpstream")}</span>}
                 </div>
@@ -266,12 +299,12 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
                   {status.files.slice(0, 30).map((f) => (
                     <div key={`${f.staged}-${f.path}`} className="overview-file">
                       <span
-                        className={`git-file-kind ${f.staged ? "git-kind-staged" : "git-kind-worktree"}`}
+                        className={`git-letter ${f.staged ? "git-letter-staged" : "git-letter-worktree"}`}
                         title={`${f.staged ? t("ov.staged") : t("ov.unstaged")} · ${KIND_LABEL[f.kind] ?? f.kind}`}
                       >
-                        {f.staged ? "＋" : "·"}
+                        {(KIND_LETTER[f.kind] ?? "M")}
                       </span>
-                      <span className={`git-file-name ${f.staged ? "git-status-staged" : "git-status-worktree"}`} title={f.path}>
+                      <span className="git-file-name" title={f.path}>
                         {f.path}
                       </span>
                     </div>

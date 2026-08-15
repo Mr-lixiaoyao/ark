@@ -1,101 +1,113 @@
 /* ============================================================
-   Ark · Codex 风格设计系统
-   浅色：暖白纸面 + 浅灰侧栏 + 发丝边框
-   深色：暖黑纸面 + 深灰侧栏
+   Ark · Apple 风格设计系统
+   核心原则：色彩克制（文字中性色，语义色只上小圆点/字母）、
+   字阶分级、8px 栅格留白、圆角三级、毛玻璃层级、软阴影
    ============================================================ */
 :root {
-  /* 表面 */
+  /* 表面（iOS 系统灰阶） */
   --bg: #ffffff;
-  --bg-sidebar: #f7f7f8;
-  --bg-subtle: #f4f4f5;
-  --bg-hover: #ededf0;
-  --bg-active: #e5e5e9;
+  --bg-sidebar: #f6f6f8;
+  --bg-subtle: #f2f2f7;
+  --bg-hover: #e9e9ee;
+  --bg-active: #e1e1e7;
   --bg-elevated: #ffffff;
 
   /* 边框 */
-  --border: #e9e9ec;
-  --border-strong: #d8d8dd;
+  --border: #e5e5ea;
+  --border-strong: #d1d1d6;
 
-  /* 文字 */
-  --fg: #16161a;
-  --fg-secondary: #63636b;
-  /* 4.5:1 对比度下限（WCAG AA）：之前 #a0a0a8 对白底仅 2.5:1，真实文本不可读 */
-  --fg-muted: #6e6e76;
+  /* 文字（Apple 官网灰阶：#1d1d1f / #6e6e73 / #86868b） */
+  --fg: #1d1d1f;
+  --fg-secondary: #6e6e73;
+  --fg-muted: #86868b;
 
-  /* 强调（Codex 式黑按钮） */
-  --accent: #16161a;
-  --accent-hover: #333338;
+  /* 强调（Apple 蓝：官网按钮 #0071e3 / 系统蓝 #007aff） */
+  --accent: #0071e3;
+  --accent-hover: #0077ed;
   --accent-fg: #ffffff;
+  --accent-soft: #e8f1fd;
 
-  /* 语义色 */
-  --green: #0f8a5f;
-  --green-soft: #e5f4ee;
-  --red: #d64545;
-  --red-soft: #fdecec;
-  --orange: #d97706;
-  --branch: #3563d9;
-  --branch-soft: #edf2fd;
+  /* 语义色（iOS 系统色，只用于小圆点/图标/描边，不上正文） */
+  --green: #34c759;
+  --green-soft: #e8f9ee;
+  --red: #ff3b30;
+  --red-soft: #ffeceb;
+  --orange: #ff9500;
+  --branch: #0071e3;
+  --branch-soft: #e8f1fd;
   --dirty-soft: #fdf3e3;
   --remote-soft: #fdf0e1;
 
-  /* 几何 */
+  /* 几何：圆角三级（控件 6/8，卡片 12，胶囊 999） */
   --radius-sm: 6px;
-  --radius: 10px;
-  --radius-lg: 14px;
+  --radius: 8px;
+  --radius-lg: 12px;
 
-  /* 阴影 */
-  --shadow-sm: 0 1px 2px rgba(16, 16, 20, 0.04), 0 2px 8px rgba(16, 16, 20, 0.04);
-  --shadow-lg: 0 8px 30px rgba(16, 16, 20, 0.12), 0 2px 8px rgba(16, 16, 20, 0.06);
+  /* 字阶四级 + 小标签字距（Apple 式分区标题） */
+  --font-caption: 11px;
+  --font-body: 13px;
+  --font-title: 15px;
+  --font-hero: 20px;
+  --label-tracking: 0.06em;
+
+  /* 阴影：软而大，替代通栏描边 */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04), 0 2px 10px rgba(0, 0, 0, 0.05);
+  --shadow-lg: 0 12px 40px rgba(0, 0, 0, 0.14), 0 2px 10px rgba(0, 0, 0, 0.06);
+
+  /* 缓动：全局统一 150ms */
+  --ease: 150ms cubic-bezier(0.25, 0.1, 0.25, 1);
 
   --bg-gradient: linear-gradient(180deg, #ffffff 0%, #fbfbfb 100%);
 
   /* 底部面板（终端/日志）固定深色：与终端背景一致，不随主题切换 */
-  --panel-bg: #17171c;
-  --panel-bar: #1c1c22;
+  --panel-bg: #1a1a1e;
+  --panel-bar: #202024;
   --panel-fg: #e8e8ec;
   --panel-fg-muted: #9d9da6;
   --panel-fg-faint: #8a8a93;
   --panel-hover: rgba(255, 255, 255, 0.06);
   --panel-active: rgba(255, 255, 255, 0.12);
   --panel-border: #3a3a42;
-  --panel-btn-bg: #24242b;
+  --panel-btn-bg: #26262c;
   --panel-btn-bg-hover: #2e2e36;
   --panel-btn-fg: #c8c8cf;
 }
 
 [data-theme="dark"] {
-  --bg: #1f1f22;
-  --bg-sidebar: #19191c;
-  --bg-subtle: #242428;
-  --bg-hover: #2a2a2f;
-  --bg-active: #333339;
-  --bg-elevated: #26262a;
+  --bg: #1c1c1e;
+  --bg-sidebar: #161618;
+  --bg-subtle: #2a2a2e;
+  --bg-hover: #323236;
+  --bg-active: #3a3a40;
+  --bg-elevated: #2a2a2e;
 
-  --border: #303036;
-  --border-strong: #3f3f47;
+  --border: #38383e;
+  --border-strong: #48484f;
 
-  --fg: #ececf1;
-  --fg-secondary: #9c9ca6;
-  --fg-muted: #7a7a83;
+  --fg: #f0f0f2;
+  --fg-secondary: #a1a1a8;
+  --fg-muted: #7c7c84;
 
-  --accent: #f2f2f5;
-  --accent-hover: #dcdce2;
-  --accent-fg: #16161a;
+  /* 深色 Apple 蓝（iOS dark mode） */
+  --accent: #0a84ff;
+  --accent-hover: #409cff;
+  --accent-fg: #ffffff;
+  --accent-soft: #10233c;
 
-  --green: #3ecf9e;
+  --green: #30d158;
   --green-soft: #14352c;
-  --red: #f0706f;
+  --red: #ff453a;
   --red-soft: #3d2323;
-  --orange: #f0a03c;
-  --branch: #7aa2f7;
-  --branch-soft: #1d2a47;
+  --orange: #ff9f0a;
+  --branch: #0a84ff;
+  --branch-soft: #10233c;
   --dirty-soft: #3a2f14;
   --remote-soft: #3a2b14;
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3), 0 2px 8px rgba(0, 0, 0, 0.25);
-  --shadow-lg: 0 8px 30px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3), 0 2px 10px rgba(0, 0, 0, 0.25);
+  --shadow-lg: 0 12px 40px rgba(0, 0, 0, 0.5), 0 2px 10px rgba(0, 0, 0, 0.3);
 
-  --bg-gradient: linear-gradient(180deg, #202024 0%, #1c1c1f 100%);
+  --bg-gradient: linear-gradient(180deg, #1e1e20 0%, #1a1a1c 100%);
 }
 
 * {
@@ -154,16 +166,19 @@ body {
   min-height: 0;
 }
 
-/* ---------- 顶部标题栏（VS Code 风格） ---------- */
+/* ---------- 顶部标题栏（macOS 毛玻璃） ---------- */
 .title-bar {
-  flex: 0 0 40px;
+  flex: 0 0 44px;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 0 12px;
-  background: var(--bg-sidebar);
+  background: color-mix(in srgb, var(--bg-sidebar) 78%, transparent);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
   border-bottom: 1px solid var(--border);
-  transition: background-color 0.2s ease;
+  transition: background-color var(--ease);
+  z-index: 10;
 }
 .tb-side {
   display: flex;
@@ -228,20 +243,21 @@ body {
 }
 .tb-search {
   width: 100%;
-  height: 26px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 12px;
   background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
   color: var(--fg);
   font-size: 12px;
   font-family: inherit;
   outline: none;
-  transition: background-color 0.12s ease, border-color 0.12s ease;
+  transition: background-color var(--ease), border-color var(--ease), box-shadow var(--ease);
 }
 .tb-search:focus {
   background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .tb-search:disabled {
   opacity: 0.55;
@@ -327,10 +343,12 @@ body[data-platform="macos"] .title-bar {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  background: var(--bg-sidebar);
+  background: color-mix(in srgb, var(--bg-sidebar) 88%, transparent);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
   border-right: 1px solid var(--border);
   overflow: hidden;
-  transition: background-color 0.2s ease;
+  transition: background-color var(--ease);
 }
 
 /* 品牌头 */
@@ -339,13 +357,13 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 10px 6px 16px;
+  padding: 14px 12px 8px 16px;
 }
 .sidebar-brand {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 14px;
+  font-size: var(--font-title);
   font-weight: 700;
   letter-spacing: -0.01em;
   color: var(--fg);
@@ -360,22 +378,22 @@ body[data-platform="macos"] .title-bar {
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 6px 10px 10px;
+  gap: 2px;
+  padding: 8px 12px 12px;
 }
 .side-nav-item {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 6px 9px;
+  gap: 10px;
+  padding: 7px 10px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   background: none;
   color: var(--fg-secondary);
-  font-size: 13px;
+  font-size: var(--font-body);
   cursor: pointer;
   text-align: left;
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition: background-color var(--ease), color var(--ease);
 }
 .side-nav-item:hover {
   background: var(--bg-hover);
@@ -397,19 +415,20 @@ body[data-platform="macos"] .title-bar {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
 }
 
-/* 分区标签 */
+/* 分区标签（Apple 式：小字 + 字距） */
 .side-section {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 18px 4px;
+  padding: 10px 20px 6px;
 }
 .side-section-label {
-  font-size: 11px;
+  font-size: var(--font-caption);
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: var(--label-tracking);
   color: var(--fg-muted);
+  text-transform: uppercase;
 }
 .side-section .icon-btn {
   width: 22px;
@@ -619,17 +638,18 @@ body[data-platform="macos"] .title-bar {
   background: var(--bg-elevated);
   color: var(--fg);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  padding: 6px 14px;
+  border-radius: 999px;
+  padding: 6px 16px;
   cursor: pointer;
-  font-size: 13px;
-  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+  font-size: var(--font-body);
+  font-weight: 500;
+  transition: background-color var(--ease), border-color var(--ease), transform var(--ease);
 }
 .btn:hover {
   background: var(--bg-hover);
 }
 .btn:active {
-  transform: scale(0.985);
+  transform: scale(0.97);
 }
 .btn:disabled {
   opacity: 0.45;
@@ -644,17 +664,17 @@ body[data-platform="macos"] .title-bar {
   background: var(--accent-hover);
 }
 .btn.small {
-  padding: 2px 10px;
+  padding: 2px 12px;
   font-size: 12px;
 }
 
-/* ---------- 项目列表（Codex 式紧凑行） ---------- */
+/* ---------- 项目列表 ---------- */
 .project-card {
-  padding: 7px 9px;
-  border-radius: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
   cursor: pointer;
-  margin-bottom: 1px;
-  transition: background-color 0.12s ease;
+  margin-bottom: 2px;
+  transition: background-color var(--ease);
 }
 .project-card:hover {
   background: var(--bg-hover);
@@ -768,11 +788,11 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 8px 3px 0;
+  padding: 4px 8px 4px 0;
   white-space: nowrap;
   cursor: pointer;
-  border-radius: var(--radius-sm);
-  transition: background-color 0.12s ease;
+  border-radius: var(--radius);
+  transition: background-color var(--ease);
 }
 .tree-node:hover {
   background: var(--bg-hover);
@@ -787,16 +807,16 @@ body[data-platform="macos"] .title-bar {
 }
 .tree-icon {
   display: flex;
-  color: #d4a017;
+  color: var(--fg-muted);
 }
 [data-theme="dark"] .tree-icon {
-  color: #e3b341;
+  color: var(--fg-muted);
 }
 .tree-file .tree-icon {
-  color: #adadb5;
+  color: var(--fg-muted);
 }
 [data-theme="dark"] .tree-file .tree-icon {
-  color: #7d7d86;
+  color: var(--fg-muted);
 }
 .tree-name {
   /* flex 子项默认 min-width:auto，不加会被长文件名撑破而不是 ellipsis */
@@ -805,20 +825,24 @@ body[data-platform="macos"] .title-bar {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.tree-name.git-A {
-  color: #0f8a65;
+/* 文件名保持中性色；git 状态改为行尾的等宽小字母（Apple 式克制） */
+.tree-status {
+  flex: 0 0 14px;
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  text-align: center;
+  color: var(--fg-muted);
 }
-[data-theme="dark"] .tree-name.git-A {
-  color: #3ecf9e;
+.tree-status.git-A {
+  color: var(--green);
 }
-.tree-name.git-M {
-  color: #b45309;
+.tree-status.git-M {
+  color: var(--orange);
 }
-[data-theme="dark"] .tree-name.git-M {
-  color: #e8a55a;
-}
-.tree-name.git-D,
-.tree-name.git-C {
+.tree-status.git-D,
+.tree-status.git-C {
   color: var(--red);
 }
 .tree-info {
@@ -831,10 +855,12 @@ body[data-platform="macos"] .title-bar {
 .ctx-menu {
   position: fixed;
   z-index: 400;
-  min-width: 170px;
-  background: var(--bg-elevated);
+  min-width: 180px;
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   padding: 5px;
   display: flex;
@@ -1063,15 +1089,18 @@ body[data-platform="macos"] .title-bar {
   gap: 4px;
   padding: 2px 6px 6px;
 }
-/* 提交拆分按钮：通栏，主区域提交、▾ 打开下拉；禁用时灰底弱化（VSCode 风格） */
+/* 提交拆分按钮：通栏胶囊（Apple 蓝），主区域提交、▾ 打开下拉；禁用时灰底弱化 */
 .gv-commit-split-btn {
   position: relative;
   display: flex;
   flex: 1;
   align-items: stretch;
   background: var(--accent);
-  border-radius: var(--radius-sm);
-  transition: background-color 0.15s ease;
+  border-radius: 999px;
+  transition: background-color var(--ease), transform var(--ease);
+}
+.gv-commit-split-btn:not(.disabled):active {
+  transform: scale(0.98);
 }
 .gv-commit-split-btn.disabled {
   background: var(--bg-active);
@@ -1094,13 +1123,14 @@ body[data-platform="macos"] .title-bar {
   border: none;
   background: transparent;
   color: var(--accent-fg);
-  padding: 6px 14px;
-  font-size: 12px;
+  padding: 7px 14px;
+  font-size: var(--font-body);
+  font-weight: 500;
   font-family: inherit;
   cursor: pointer;
   white-space: nowrap;
-  border-top-left-radius: var(--radius-sm);
-  border-bottom-left-radius: var(--radius-sm);
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
 }
 .gv-commit-main:hover:not(:disabled) {
   background: var(--accent-hover);
@@ -1115,12 +1145,12 @@ body[data-platform="macos"] .title-bar {
   border: none;
   background: transparent;
   color: var(--accent-fg);
-  padding: 0 9px;
+  padding: 0 10px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  border-top-right-radius: var(--radius-sm);
-  border-bottom-right-radius: var(--radius-sm);
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
 }
 .gv-commit-caret:hover:not(:disabled) {
   background: var(--accent-hover);
@@ -1130,20 +1160,22 @@ body[data-platform="macos"] .title-bar {
   cursor: default;
 }
 .gv-commit-caret svg {
-  transition: transform 0.15s ease;
+  transition: transform var(--ease);
 }
 .gv-commit-caret.open svg {
   transform: rotate(180deg);
 }
 .gv-commit-menu {
   position: absolute;
-  bottom: calc(100% + 4px);
+  bottom: calc(100% + 6px);
   right: 0;
   z-index: 200;
   min-width: 170px;
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   padding: 4px;
   display: flex;
@@ -1174,10 +1206,10 @@ body[data-platform="macos"] .title-bar {
 .gv-file {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 4px;
-  border-radius: var(--radius-sm);
-  font-size: 12px;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius);
+  font-size: var(--font-body);
 }
 .gv-file:hover {
   background: var(--bg-hover);
@@ -1195,33 +1227,57 @@ body[data-platform="macos"] .title-bar {
   padding: 2px 0;
 }
 .gv-file-name:hover {
-  text-decoration: underline;
+  color: var(--accent);
 }
 .git-file-actions {
   display: none;
   flex: 0 0 auto;
-  gap: 1px;
+  gap: 2px;
 }
 .gv-file:hover .git-file-actions {
   display: flex;
 }
 
-/* 变更行状态标记（Git 视图与项目总览共用） */
+/* 变更行状态：Apple 式色彩纪律——文字中性色，语义只上 6px 小圆点 */
 .git-conflicts {
   color: var(--red);
 }
-.git-file-kind {
-  flex: 0 0 14px;
-  font-size: 12px;
+.git-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--fg-muted);
 }
-.git-kind-staged {
+.git-dot-staged {
+  background: var(--green);
+}
+.git-dot-worktree {
+  background: var(--orange);
+}
+.git-dot-conflict {
+  background: var(--red);
+}
+.git-dot-clean {
+  background: var(--fg-muted);
+}
+/* 状态字母（A/M/D，等宽小字）：用于文件树/总览等需要文字提示的场合 */
+.git-letter {
+  flex: 0 0 12px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--fg-muted);
+  text-align: center;
+}
+.git-letter-staged {
   color: var(--green);
 }
-.git-kind-worktree {
+.git-letter-worktree {
   color: var(--orange);
 }
-.git-kind-clean {
-  color: var(--fg-muted);
+.git-letter-conflict {
+  color: var(--red);
 }
 .git-file-name {
   flex: 1;
@@ -1229,22 +1285,13 @@ body[data-platform="macos"] .title-bar {
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--font-body);
+  color: var(--fg);
 }
-.git-status-staged {
-  color: #0f8a65;
-}
-[data-theme="dark"] .git-status-staged {
-  color: #4cc38a;
-}
-.git-status-worktree {
-  color: #b45309;
-}
-[data-theme="dark"] .git-status-worktree {
-  color: #e8a55a;
-}
+.git-status-staged,
+.git-status-worktree,
 .git-status-clean {
-  color: var(--fg-muted);
+  color: var(--fg);
 }
 
 /* 提交历史条目（项目总览共用） */
@@ -1512,17 +1559,18 @@ body[data-platform="macos"] .title-bar {
   color: #e8a55a;
 }
 
-/* ---------- 设置弹窗 ---------- */
+/* ---------- 设置弹窗（毛玻璃遮罩 + 卡片浮层） ---------- */
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(16, 16, 20, 0.35);
-  backdrop-filter: blur(4px);
+  background: rgba(16, 16, 20, 0.28);
+  backdrop-filter: saturate(180%) blur(14px);
+  -webkit-backdrop-filter: saturate(180%) blur(14px);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 200;
-  animation: fade-in 0.15s ease;
+  animation: fade-in var(--ease);
 }
 @keyframes fade-in {
   from { opacity: 0; }
@@ -1532,9 +1580,11 @@ body[data-platform="macos"] .title-bar {
   width: 460px;
   max-width: calc(100vw - 48px);
   max-height: calc(100vh - 96px);
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
   border: 1px solid var(--border);
-  border-radius: 16px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
@@ -1587,6 +1637,25 @@ body[data-platform="macos"] .title-bar {
 .modal-select {
   flex: 0 0 auto;
   width: 140px;
+}
+/* AI 模型行：下拉/输入框 + 获取按钮 */
+.ai-model-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ai-model-select {
+  width: 230px;
+}
+.ai-fetch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+.modal-hint-err {
+  color: var(--red);
 }
 .modal-hint {
   font-size: 11px;
@@ -1739,9 +1808,11 @@ body[data-platform="macos"] .title-bar {
   left: 0;
   right: 0;
   z-index: 150;
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   padding: 4px;
   max-height: 224px;
@@ -1772,9 +1843,10 @@ body[data-platform="macos"] .title-bar {
 .select-check {
   width: 15px;
   flex: 0 0 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--green);
-  font-size: 11px;
-  text-align: center;
 }
 .select-option-label {
   overflow: hidden;
@@ -1874,10 +1946,12 @@ body[data-platform="macos"] .title-bar {
   bottom: 24px;
   left: 0;
   z-index: 120;
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
   padding: 6px;
   min-width: 220px;
   max-width: 380px;
@@ -1948,9 +2022,10 @@ body[data-platform="macos"] .title-bar {
 .status-branch-check {
   width: 15px;
   flex: 0 0 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--green);
-  font-size: 11px;
-  text-align: center;
 }
 .status-branch-name {
   overflow: hidden;
@@ -1966,7 +2041,7 @@ body[data-platform="macos"] .title-bar {
   color: var(--fg-muted);
 }
 
-/* ---------- 顶部询问弹层（VSCode 式输入框/确认框，替代不可用的 window.prompt/confirm） ---------- */
+/* ---------- 顶部询问弹层（macOS 式毛玻璃卡片） ---------- */
 .qi-layer {
   position: fixed;
   inset: 0;
@@ -1980,6 +2055,9 @@ body[data-platform="macos"] .title-bar {
   inset: 0;
   z-index: 490;
   pointer-events: auto;
+  background: rgba(16, 16, 20, 0.14);
+  backdrop-filter: saturate(180%) blur(8px);
+  -webkit-backdrop-filter: saturate(180%) blur(8px);
 }
 .qi-box {
   position: relative;
@@ -1991,19 +2069,22 @@ body[data-platform="macos"] .title-bar {
   max-width: calc(100vw - 40px);
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  background: var(--bg-elevated);
+  gap: 12px;
+  padding: 18px;
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: saturate(180%) blur(28px);
+  -webkit-backdrop-filter: saturate(180%) blur(28px);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   animation: modal-in 0.14s cubic-bezier(0.34, 1.2, 0.64, 1);
 }
 .qi-title {
-  font-size: 13px;
+  font-size: var(--font-body);
   font-weight: 600;
   color: var(--fg);
   word-break: break-all;
+  line-height: 1.5;
 }
 .qi-field {
   display: flex;
@@ -2011,23 +2092,24 @@ body[data-platform="macos"] .title-bar {
   gap: 4px;
 }
 .qi-label {
-  font-size: 11px;
+  font-size: var(--font-caption);
   color: var(--fg-muted);
 }
 .qi-input {
   width: 100%;
-  padding: 7px 10px;
-  font-size: 13px;
+  padding: 8px 12px;
+  font-size: var(--font-body);
   font-family: inherit;
   color: var(--fg);
   background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
   outline: none;
-  transition: border-color 0.15s ease;
+  transition: border-color var(--ease), box-shadow var(--ease);
 }
 .qi-input:focus {
-  border-color: var(--fg-muted);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .qi-actions {
   display: flex;
@@ -2039,17 +2121,18 @@ body[data-platform="macos"] .title-bar {
 .settings-input {
   flex: 0 0 auto;
   width: 250px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
   color: var(--fg);
-  font-size: 13px;
-  padding: 4px 8px;
+  font-size: var(--font-body);
+  padding: 5px 10px;
   outline: none;
-  transition: border-color 0.15s ease;
+  transition: border-color var(--ease), box-shadow var(--ease);
 }
 .settings-input:focus {
-  border-color: var(--fg-muted);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 /* 状态栏弹层的透明遮罩（点击外部关闭） */
@@ -2083,15 +2166,19 @@ body[data-platform="macos"] .title-bar {
   right: 0;
   z-index: 200;
   min-width: 190px;
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   padding: 4px;
   animation: modal-in 0.14s cubic-bezier(0.34, 1.2, 0.64, 1);
 }
 .gv-menu-item {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
   text-align: left;
   border: none;

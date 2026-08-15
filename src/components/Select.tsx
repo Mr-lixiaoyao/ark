@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { CheckIcon } from "./Chevron";
 
 export interface SelectOption {
   value: string;
@@ -67,7 +68,7 @@ export function Select({ value, options, onChange, disabled, placeholder, classN
                   setOpen(false);
                 }}
               >
-                <span className="select-check">{o.value === value ? "✓" : ""}</span>
+                <span className="select-check">{o.value === value ? <CheckIcon /> : null}</span>
                 <span className="select-option-label">{o.label}</span>
               </div>
             ))

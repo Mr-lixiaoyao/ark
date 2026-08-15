@@ -2,6 +2,7 @@ mod ai;
 mod files;
 mod git;
 mod logger;
+mod menu;
 mod poller;
 mod projects;
 mod secrets;
@@ -49,11 +50,15 @@ pub fn run() {
             });
             app.manage(logger::init_logger(&data_dir));
             logger::log(&app.state::<logger::LoggerState>(), "info", "app", "Ark 启动");
+
             app.manage(terminal::TerminalState {
                 handle: handle.clone(),
                 next_id: std::sync::Mutex::new(1),
                 sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             });
+
+            // macOS 应用菜单栏（关于 / 设置 / 编辑 / 窗口等标准项）
+            app.set_menu(menu::build(app.handle())?)?;
 
             // 文件变化监听：watcher 回调 -> 通道 -> 后台任务 300ms 批量 emit 到前端。
             // 有界通道（2048）：高频变更（npm install/cargo build）时消费端跟不上也不会
@@ -102,6 +107,18 @@ pub fn run() {
             });
 
             Ok(())
+        })
+        // 菜单自定义项（设置/切换侧栏/切换面板）→ 转发给前端
+        .on_menu_event(|app, event| {
+            let id = event.id().0.as_str();
+            match id {
+                menu::MENU_SETTINGS
+                | menu::MENU_TOGGLE_SIDEBAR
+                | menu::MENU_TOGGLE_PANEL => {
+                    let _ = app.emit(menu::MENU_EVENT, id);
+                }
+                _ => {}
+            }
         })
         // 关窗保护：前端就绪后，关窗（Cmd+Q / 关闭按钮）先 prevent 并通知前端做未保存确认；
         // 前端确认后调用 app_close 真正销毁窗口。前端未就绪时直接放行，避免卡死无法退出。
@@ -160,6 +177,7 @@ pub fn run() {
             terminal::terminal_resize,
             terminal::terminal_close,
             ai::generate_commit_message,
+            ai::ai_list_models,
             logger::log_add,
             logger::log_get,
             logger::log_clear,

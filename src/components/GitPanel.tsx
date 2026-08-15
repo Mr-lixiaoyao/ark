@@ -144,9 +144,11 @@ const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard 
   const kind = f.staged ? "staged" : f.worktree ? "worktree" : "clean";
   return (
     <div className="gv-file" title={`${f.path}（${KIND_LABEL[f.kind] ?? f.kind}）\n${t("git.diffTitle")}`}>
-      <span className={`git-file-kind git-kind-${kind}`}>
-        {kind === "staged" ? "＋" : f.kind === "deleted" ? "－" : "·"}
-      </span>
+      <span
+        className={`git-dot git-dot-${kind}`}
+        aria-label={f.staged ? t("ov.staged") : t("ov.unstaged")}
+        title={`${f.staged ? t("ov.staged") : t("ov.unstaged")} · ${KIND_LABEL[f.kind] ?? f.kind}`}
+      />
       <span
         className={`gv-file-name git-status-${kind}`}
         role="button"
@@ -244,11 +246,16 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
   const projectPath = project?.path ?? null;
   const isGit = project?.is_git ?? false;
 
+  // 列表 loading 只在首次加载（无旧数据）时展示；操作后的刷新保留旧列表原地
+  // 更新，避免每次操作整块闪"加载中"
+  const statusRef = useRef<GitStatus | null>(null);
   const loadStatus = useCallback(async () => {
     if (!projectPath || !isGit) return;
     try {
-      setLoading(true);
-      setStatus(await gitStatus(projectPath));
+      if (statusRef.current === null) setLoading(true);
+      const st = await gitStatus(projectPath);
+      statusRef.current = st;
+      setStatus(st);
     } catch (e) {
       onToast(String(e));
     } finally {
@@ -258,6 +265,7 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
 
   // 切换项目时重置面板状态
   useEffect(() => {
+    statusRef.current = null;
     setStatus(null);
     setCommitMsg("");
     setLogs(null);
@@ -383,6 +391,7 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
         const branch = status?.branch;
         const configured = !!status?.upstream_configured;
         if (mode === "sync" && configured) {
+          setBusyBoth("pull"); // 阶段切换：提交已完成，指示跟随实际动作
           const pull = await withCredentialGuide(() => gitPull(project.path), authCtx);
           suffix += `${t("git.pullDone")}${pull ? `：${pull}` : ""}`;
           if (suffix) suffix += " · ";
@@ -394,9 +403,11 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
             onToast(`${t("git.committed")}${out ? `：${out}` : ""}`);
             return;
           }
+          setBusyBoth("push");
           const push = await withCredentialGuide(() => gitPushUpstream(project.path), authCtx);
           suffix += `${t("git.pushUpstreamDone")}${push ? `：${push}` : ""}`;
         } else {
+          setBusyBoth("push");
           const push = await withCredentialGuide(() => gitPush(project.path), authCtx);
           suffix += `${t("git.pushDone")}${push ? `：${push}` : ""}`;
         }
@@ -666,7 +677,7 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
         <span className="gv-title">{status && status.files.length > 0 ? t("git.count", { n: status.files.length }) : t("git.title")}</span>
         <span className="gv-actions">
           <button
-            className={`icon-btn ${loading || busy !== null ? "spinning" : ""}`}
+            className={`icon-btn ${loading ? "spinning" : ""}`}
             title={t("git.refresh")}
             onClick={() => void refreshAll()}
             disabled={busy !== null}

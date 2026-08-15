@@ -118,7 +118,12 @@ const FileNode = memo(function FileNode({
             <FileIcon />
           </span>
         )}
-        <span className={`tree-name${node.status ? ` git-${node.status}` : ""}`}>{node.name}</span>
+        <span className="tree-name">{node.name}</span>
+        {node.status && (
+          <span className={`tree-status git-${node.status}`} title={node.status}>
+            {node.status}
+          </span>
+        )}
       </div>
       {isOpen && kidsLoading && (
         <div className="tree-node tree-info" style={{ paddingLeft: (depth + 1) * 14 + 8 }}>

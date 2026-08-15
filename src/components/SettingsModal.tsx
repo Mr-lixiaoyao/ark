@@ -1,4 +1,5 @@
-import { memo, useEffect } from "react";
+import { memo, useEffect, useState } from "react";
+import { aiListModels } from "../api";
 import { Select } from "./Select";
 import { useT, type Lang } from "../i18n";
 
@@ -70,6 +71,39 @@ const BADGE_OPTIONS: { value: number; label: string }[] = [
 const FONT_SIZE_OPTIONS = [12, 13, 14, 16];
 const TAB_SIZE_OPTIONS = [2, 4, 8];
 
+/** 内置 AI 提供商预设（OpenAI 兼容接口）：下拉选择后一键填入 Base URL 与默认模型。
+ *  模型名以各家当前 API 文档为准——DeepSeek 的 deepseek-chat/reasoner 已于
+ *  2026-07 停用，现为 v4 系列 */
+const AI_PRESETS: { id: string; label: string; baseUrl: string; model: string }[] = [
+  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-v4-flash" },
+  { id: "zhipu", label: "智谱 GLM", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
+  { id: "qwen", label: "通义千问", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+  { id: "kimi", label: "Kimi", baseUrl: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
+  { id: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
+];
+const AI_CUSTOM = "custom";
+const AI_MODEL_MANUAL = "__manual__";
+
+/** 获取模型按钮的刷新图标 */
+const RefreshIcon = ({ spinning }: { spinning?: boolean }) => (
+  <svg
+    className={spinning ? "spin-icon" : undefined}
+    width="13"
+    height="13"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+    <path d="M21 3v6h-6" />
+  </svg>
+);
+
 function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; label: string }) {
   return (
     <button
@@ -84,6 +118,11 @@ function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; la
 
 export const SettingsModal = memo(function SettingsModal({ open, settings, onClose, onChange }: Props) {
   const t = useT();
+  // 模型自动获取：null = 手填模式；列表非空则显示下拉（主流 OpenAI 兼容服务都
+  // 实现 /models；失败回落手填，见 fetchModels）
+  const [models, setModels] = useState<string[] | null>(null);
+  const [fetching, setFetching] = useState(false);
+  const [fetchErr, setFetchErr] = useState<string | null>(null);
   // Esc 关闭（hook 需在 early return 之前无条件调用）
   useEffect(() => {
     if (!open) return;
@@ -94,6 +133,20 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
   if (!open) return null;
+
+  const fetchModels = async () => {
+    setFetching(true);
+    setFetchErr(null);
+    try {
+      const list = await aiListModels(settings.aiBaseUrl, settings.aiApiKey);
+      setModels(list);
+    } catch (e) {
+      setModels(null);
+      setFetchErr(String(e));
+    } finally {
+      setFetching(false);
+    }
+  };
   return (
     <div className="modal-mask" onClick={onClose}>
       <div className="modal" role="dialog" aria-modal="true" aria-label={t("set.title")} onClick={(e) => e.stopPropagation()}>
@@ -237,6 +290,31 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
           <div className="modal-section">
             <div className="modal-section-title">{t("set.ai")}</div>
             <div className="modal-row">
+              <span className="modal-label">{t("set.aiProvider")}</span>
+              {(() => {
+                // 当前配置匹配到预设则选中它；手动改过 URL/模型则回落到"自定义"
+                const matched = AI_PRESETS.find(
+                  (p) =>
+                    settings.aiBaseUrl.trim().replace(/\/+$/, "") === p.baseUrl && settings.aiModel === p.model,
+                );
+                return (
+                  <Select
+                    className="modal-select"
+                    value={matched?.id ?? AI_CUSTOM}
+                    options={[
+                      ...AI_PRESETS.map((p) => ({ value: p.id, label: p.label })),
+                      { value: AI_CUSTOM, label: t("set.aiCustom") },
+                    ]}
+                    onChange={(v) => {
+                      const p = AI_PRESETS.find((x) => x.id === v);
+                      if (p) onChange({ aiBaseUrl: p.baseUrl, aiModel: p.model });
+                      // 选"自定义"不改值，直接在下方输入框填写
+                    }}
+                  />
+                );
+              })()}
+            </div>
+            <div className="modal-row">
               <span className="modal-label">Base URL</span>
               <input
                 className="settings-input"
@@ -257,13 +335,48 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
             </div>
             <div className="modal-row">
               <span className="modal-label">Model</span>
-              <input
-                className="settings-input"
-                value={settings.aiModel}
-                onChange={(e) => onChange({ aiModel: e.target.value })}
-                placeholder="gpt-4o-mini"
-              />
+              <div className="ai-model-row">
+                {models ? (
+                  <Select
+                    className="modal-select ai-model-select"
+                    value={settings.aiModel}
+                    options={[
+                      // 当前手填值不在列表时补一项，避免下拉显示"请选择"
+                      ...(models.includes(settings.aiModel) || !settings.aiModel
+                        ? []
+                        : [{ value: settings.aiModel, label: settings.aiModel }]),
+                      ...models.map((m) => ({ value: m, label: m })),
+                      { value: AI_MODEL_MANUAL, label: t("set.aiManual") },
+                    ]}
+                    onChange={(v) => {
+                      if (v === AI_MODEL_MANUAL) {
+                        setModels(null);
+                        setFetchErr(null);
+                      } else {
+                        onChange({ aiModel: v });
+                      }
+                    }}
+                  />
+                ) : (
+                  <input
+                    className="settings-input"
+                    value={settings.aiModel}
+                    onChange={(e) => onChange({ aiModel: e.target.value })}
+                    placeholder="gpt-4o-mini"
+                  />
+                )}
+                <button
+                  className="btn small ai-fetch-btn"
+                  disabled={fetching}
+                  title={t("set.aiFetchTitle")}
+                  onClick={() => void fetchModels()}
+                >
+                  {fetching ? <RefreshIcon spinning /> : <RefreshIcon />}
+                  {t("set.aiFetch")}
+                </button>
+              </div>
             </div>
+            {fetchErr && <div className="modal-hint modal-hint-err">{fetchErr}</div>}
             <div className="modal-hint">{t("set.aiHint")}</div>
           </div>
         </div>

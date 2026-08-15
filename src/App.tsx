@@ -41,13 +41,14 @@ import { GitPanel } from "./components/GitPanel";
 import { LogView } from "./components/LogView";
 import { SettingsModal, DEFAULT_SETTINGS, type AppSettings } from "./components/SettingsModal";
 import { StatusBar } from "./components/StatusBar";
+import { CheckIcon } from "./components/Chevron";
 import { TerminalPane, baseName, type TermToolbar } from "./components/TerminalPane";
 import { TitleBar } from "./components/TitleBar";
 import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput";
 import { LangProvider, t } from "./i18n";
 import { joinPath } from "./path";
 
-/** AppSettings 字段 → settings 表键名与序列化（aiApiKey 走系统 keychain，不在此表） */
+/** AppSettings 字段 → settings 表键名与序列化（aiApiKey 走 ~/.ark/config.json，不在此表） */
 const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: AppSettings[K]) => string } }> = {
   theme: { key: "theme", ser: (v) => String(v) },
   language: { key: "language", ser: (v) => String(v) },
@@ -281,9 +282,8 @@ export default function App() {
   /// 侧栏导航：切换视图（侧栏折叠时自动展开）
   const handleViewChange = useCallback((v: View) => navigateTo(v), [navigateTo]);
 
-  /// 更新设置：合并状态 + 逐项持久化（AI Key 走系统 keychain，其余走 settings 表）。
-  /// 文本输入类设置（AI Key/URL/模型）防抖 400ms 再落盘：避免逐击键写库/钥匙串
-  /// （钥匙串并发写不保序，会乱序覆盖存下截断值或瞬时清空误删）
+  /// 更新设置：合并状态 + 逐项持久化（AI Key 走 ~/.ark/config.json，其余走 settings 表）。
+  /// 文本输入类设置（AI Key/URL/模型）防抖 400ms 再落盘：避免逐击键写库/写文件
   const settingSaveTimers = useRef<Partial<Record<keyof AppSettings, ReturnType<typeof setTimeout>>>>({});
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -342,8 +342,15 @@ export default function App() {
         if (selectedRef.current) navigateTo("git");
       }
     };
+    // 禁用 WebView 自带的右键菜单（Reload/Inspect 等浏览器样式）；
+    // Monaco/xterm 与自定义 ctx-menu 自己监听 contextmenu，不受影响
+    const onCtx = (e: Event) => e.preventDefault();
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("contextmenu", onCtx);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("contextmenu", onCtx);
+    };
   }, [toggleSidebar, navigateTo]);
 
   // 文件树操作：完成后刷新树 + git 徽标
@@ -435,7 +442,8 @@ export default function App() {
             getSetting("ai_base_url"),
             getSetting("ai_model"),
           ]);
-        // AI Key：优先系统 keychain；旧版本明文存在 DB 时迁移过去
+        // AI Key：优先 ~/.ark/config.json（后端首次运行会自动从旧版钥匙串迁移）；
+        // 旧版本明文存在 DB 时迁移到文件
         let aiApiKey: string | null = null;
         let dbKey: string | null = null;
         try {
@@ -454,7 +462,7 @@ export default function App() {
             aiApiKey = dbKey;
             void setSetting("ai_api_key", "");
           } else {
-            aiApiKey = dbKey; // keychain 不可用，继续用 DB 兜底
+            aiApiKey = dbKey; // 配置文件不可用，继续用 DB 兜底
           }
         }
         setProjects(list);
@@ -608,6 +616,26 @@ export default function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 菜单栏动作（后端菜单项 → menu://action）→ 打开设置 / 切换侧栏 / 切换终端面板
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<string>("menu://action", (event) => {
+      const action = event.payload;
+      if (action === "settings") {
+        setSettingsOpen(true);
+      } else if (action === "toggle-sidebar") {
+        toggleSidebar();
+      } else if (action === "toggle-panel") {
+        setPanelCollapsed((c) => !c);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [toggleSidebar]);
 
   const handleAdd = useCallback(async () => {
     try {
@@ -1094,7 +1122,7 @@ export default function App() {
                             termTb.select(s.id);
                           }}
                         >
-                          {s.id === termTb.activeId ? "✓ " : ""}
+                          {s.id === termTb.activeId ? <CheckIcon /> : null}
                           {baseName(s.dir)}
                         </button>
                       ))}

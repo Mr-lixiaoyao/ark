@@ -1,23 +1,88 @@
-use keyring::{Entry, Error};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 use tauri::State;
 
 use crate::logger::{self, LoggerState};
 use crate::AppState;
 
-/// keychain 服务名（macOS Keychain / Windows Credential Manager / Linux secret-service）
-const SERVICE: &str = "com.ark.manager";
+/// 旧版 keychain 服务名：仅用于一次性迁移（未签名 app 每次访问钥匙串都会弹授权窗）
+const KEYCHAIN_SERVICE: &str = "com.ark.manager";
 
-fn entry_for(key: &str) -> Result<Entry, String> {
-    Entry::new(SERVICE, key).map_err(|e| e.to_string())
+/// 用户级配置目录：~/.ark（存放 AI API Key 等本地机密，读写不经过系统钥匙串）
+fn ark_dir() -> Result<PathBuf, String> {
+    let home = std::env::var(if cfg!(unix) { "HOME" } else { "USERPROFILE" })
+        .map_err(|_| "无法定位用户主目录".to_string())?;
+    Ok(PathBuf::from(home).join(".ark"))
 }
 
-/// 读取机密（同步，供内部模块复用）；不存在返回 None
-pub fn read_secret(key: &str) -> Result<Option<String>, String> {
-    match entry_for(key)?.get_password() {
-        Ok(v) => Ok(Some(v)),
-        Err(Error::NoEntry) => Ok(None),
-        Err(e) => Err(e.to_string()),
+fn config_path() -> Result<PathBuf, String> {
+    Ok(ark_dir()?.join("config.json"))
+}
+
+/// 读取整个配置文件（不存在/为空返回空表）
+fn load_all() -> Result<BTreeMap<String, String>, String> {
+    let p = config_path()?;
+    match fs::read_to_string(&p) {
+        Ok(s) if s.trim().is_empty() => Ok(BTreeMap::new()),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("解析 ~/.ark/config.json 失败：{e}")),
+        Err(_) => Ok(BTreeMap::new()),
     }
+}
+
+/// 写整个配置文件；目录 0700 / 文件 0600，仅当前用户可读
+fn store_all(map: &BTreeMap<String, String>) -> Result<(), String> {
+    let dir = ark_dir()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建 ~/.ark 失败：{e}"))?;
+    restrict_perms(&dir);
+    let p = config_path()?;
+    let body = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    fs::write(&p, body).map_err(|e| format!("写入 ~/.ark/config.json 失败：{e}"))?;
+    restrict_perms(&p);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_perms(p: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let is_file = p.is_file();
+    let _ = fs::set_permissions(p, fs::Permissions::from_mode(if is_file { 0o600 } else { 0o700 }));
+}
+#[cfg(not(unix))]
+fn restrict_perms(_p: &std::path::Path) {}
+
+/// 读取机密（同步，供内部模块复用）；不存在返回 None。
+/// 存储在 ~/.ark/config.json；首次运行时从旧版钥匙串一次性迁移（最多弹一次
+/// 授权窗），迁移后不再访问钥匙串。文件已存在但没有该键 = 迁移阶段已结束，
+/// 直接返回 None，避免每次启动都去碰钥匙串弹窗。
+pub fn read_secret(key: &str) -> Result<Option<String>, String> {
+    let map = load_all()?;
+    if let Some(v) = map.get(key).filter(|v| !v.trim().is_empty()) {
+        return Ok(Some(v.clone()));
+    }
+    if config_path()?.exists() {
+        return Ok(None);
+    }
+    // 首次运行：尝试从钥匙串迁移
+    let from_keychain = (|| {
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, key).ok()?;
+        entry.get_password().ok().filter(|v| !v.trim().is_empty())
+    })();
+    let out = match from_keychain {
+        Some(v) => {
+            let mut next = map.clone();
+            next.insert(key.to_string(), v.clone());
+            store_all(&next)?;
+            Some(v)
+            // 旧钥匙串条目刻意保留：删除它也要弹授权窗且可能要求输入登录密码；
+            // 只要本应用不再读取它就不会再弹窗
+        }
+        None => {
+            store_all(&BTreeMap::new())?; // 写入空文件作为"迁移已完成"标记
+            None
+        }
+    };
+    Ok(out)
 }
 
 /// 读取机密（如 AI API Key）；不存在返回 None
@@ -39,13 +104,15 @@ pub async fn secret_set(
     let len = value.chars().count();
     let key_for_log = key.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        entry_for(&key)?.set_password(&value).map_err(|e| e.to_string())
+        let mut map = load_all()?;
+        map.insert(key, value);
+        store_all(&map)
     })
     .await
     .map_err(|e| e.to_string())?;
     match &res {
-        Ok(()) => logger::log(&logger, "info", "secrets", &format!("已写入钥匙串 {key_for_log}（{len} 字符）")),
-        Err(e) => logger::log(&logger, "error", "secrets", &format!("写入钥匙串 {key_for_log} 失败：{e}")),
+        Ok(()) => logger::log(&logger, "info", "secrets", &format!("已写入 ~/.ark/config.json {key_for_log}（{len} 字符）")),
+        Err(e) => logger::log(&logger, "error", "secrets", &format!("写入 ~/.ark/config.json {key_for_log} 失败：{e}")),
     }
     res
 }
@@ -58,16 +125,18 @@ pub async fn secret_delete(
     key: String,
 ) -> Result<(), String> {
     let key_for_log = key.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || match entry_for(&key)?.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(Error::NoEntry) => Ok(()),
-        Err(e) => Err(e.to_string()),
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let mut map = load_all()?;
+        if map.remove(&key).is_some() {
+            store_all(&map)?;
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?;
     match &res {
-        Ok(()) => logger::log(&logger, "info", "secrets", &format!("已删除钥匙串 {key_for_log}")),
-        Err(e) => logger::log(&logger, "error", "secrets", &format!("删除钥匙串 {key_for_log} 失败：{e}")),
+        Ok(()) => logger::log(&logger, "info", "secrets", &format!("已从 ~/.ark/config.json 删除 {key_for_log}")),
+        Err(e) => logger::log(&logger, "error", "secrets", &format!("删除 {key_for_log} 失败：{e}")),
     }
     res
 }

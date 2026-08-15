@@ -141,6 +141,10 @@ export const terminalClose = (id: number) => invoke<void>("terminal_close", { id
 export const generateCommitMessage = (path: string) =>
   invoke<string>("generate_commit_message", { path });
 
+// 拉取 AI 模型列表（GET {base_url}/models，OpenAI 兼容）
+export const aiListModels = (baseUrl: string, apiKey: string) =>
+  invoke<string[]>("ai_list_models", { baseUrl, apiKey });
+
 export const logAdd = (level: string, source: string, message: string) =>
   invoke<void>("log_add", { level, source, message });
 export const logGet = () => invoke<string>("log_get");

@@ -1,13 +1,22 @@
 use serde_json::json;
 use tauri::State;
 
-use crate::git::git_diff_staged;
+use crate::git::git_commit_material;
 use crate::logger::{self, LoggerState};
 use crate::AppState;
 
 /// AI 提交信息默认值（settings 表可覆盖）
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
+
+/// 已停用模型名 → 现行替代。DeepSeek 官方 2026-07-24 起停用 deepseek-chat /
+/// deepseek-reasoner（现 v4 系列）；老配置自动纠正，避免用户莫名其妙收到报错
+fn normalize_model(model: &str) -> String {
+    match model {
+        "deepseek-chat" | "deepseek-reasoner" => "deepseek-v4-flash".to_string(),
+        other => other.to_string(),
+    }
+}
 
 fn get_setting(conn: &rusqlite::Connection, key: &str) -> Option<String> {
     conn.query_row(
@@ -18,7 +27,7 @@ fn get_setting(conn: &rusqlite::Connection, key: &str) -> Option<String> {
     .ok()
 }
 
-/// 读取暂存区 diff，调用 OpenAI 兼容接口生成一行提交信息
+/// 生成提交信息：完整文件清单 + 暂存 diff 喂给模型，产出 subject(+body) 多行信息
 #[tauri::command]
 pub async fn generate_commit_message(
     state: State<'_, AppState>,
@@ -28,18 +37,23 @@ pub async fn generate_commit_message(
     logger::log(&logger, "info", "ai", "生成提交信息请求");
     // git CLI 是阻塞调用，放入线程池，避免卡住 async 运行时
     let diff_path = path.clone();
-    let diff = tauri::async_runtime::spawn_blocking(move || git_diff_staged(&diff_path))
+    let (files, diff) = tauri::async_runtime::spawn_blocking(move || git_commit_material(&diff_path))
         .await
         .map_err(|e| e.to_string())??;
     if diff.trim().is_empty() {
         return Err("没有已暂存的变更，请先暂存文件".into());
     }
+    let user_content = format!(
+        "变更文件清单（name-status，完整）：\n{}\n\n暂存区 diff：\n{}",
+        if files.trim().is_empty() { "（无）" } else { files.trim() },
+        diff
+    );
 
     let db = state.db.clone();
     let (base_url, api_key, model) = tauri::async_runtime::spawn_blocking(move || {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        // API Key 优先读系统钥匙串（设置界面写入的位置）；旧版明文存在 DB 时兜底。
-        // 钥匙串读取失败也回落 DB，与前端"keychain 不可用继续用 DB"的策略保持一致。
+        // API Key 优先读 ~/.ark/config.json（设置界面写入的位置；首次运行自动从
+        // 旧版钥匙串迁移）；旧版明文存在 DB 时兜底。
         let key = crate::secrets::read_secret("ai_api_key")
             .ok()
             .flatten()
@@ -48,7 +62,9 @@ pub async fn generate_commit_message(
         Ok::<_, String>((
             get_setting(&conn, "ai_base_url").unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             key,
-            get_setting(&conn, "ai_model").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            get_setting(&conn, "ai_model")
+                .map(|m| normalize_model(&m))
+                .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
         ))
     })
     .await
@@ -75,14 +91,14 @@ pub async fn generate_commit_message(
             "messages": [
                 {
                     "role": "system",
-                    "content": "你是一名资深软件工程师。根据用户提供的 git diff，生成一条符合 Conventional Commits 规范的提交信息，格式为 type: subject。type 必须从以下常用模板中选择最合适的一个：\n- feat：新功能\n- fix：修复缺陷\n- docs：文档变更\n- style：代码格式调整（不影响逻辑）\n- refactor：重构（不改变行为）\n- perf：性能优化\n- test：测试相关变更\n- build：构建系统或依赖变更\n- chore：杂项维护\nsubject 用简洁中文描述变更内容，不超过 72 个字符。只输出这一行提交信息，不要任何解释、引号或多余内容。",
+                    "content": "你是一名资深软件工程师。根据用户提供的 git 变更素材（完整文件清单 + 暂存 diff），生成一条符合 Conventional Commits 规范的提交信息：\n1. 第一行：type: subject。type 从 feat/fix/docs/style/refactor/perf/test/build/chore 中选最贴切的一个；subject 用简洁中文概括本次变更的核心目的，不超过 50 个字。\n2. 若变更涉及多个方面，第一行之后空一行，用 - 列表列出 3~6 条要点，每条说明具体做了什么，涉及关键文件或函数时点名（如 修复 GitPanel 刷新时机）。\n3. diff 被截断时，结合文件清单推断整体范围，不要遗漏只在清单中出现的文件。\n只输出提交信息本身，不要任何解释、引号或代码块围栏。",
                 },
-                { "role": "user", "content": diff },
+                { "role": "user", "content": user_content },
             ],
             "temperature": 0.3,
-            // 推理模型（reasoning_content）会先消耗大量 token 思考，200 太小会导致
-            // 最终 content 为空；2048 足够思考 + 输出一行提交信息
-            "max_tokens": 2048,
+            // 推理模型（reasoning_content）会先消耗大量 token 思考；多行信息（含
+            // body 要点）也需要更多空间，4096 足够
+            "max_tokens": 4096,
         }))
         .send()
         .await
@@ -112,14 +128,14 @@ pub async fn generate_commit_message(
         format!("AI 响应缺少提交信息（原始响应已写入日志）")
     })?;
 
-    // 取第一行非空内容（模型常以空行或代码块围栏开头），去掉引号/反引号围栏
-    let line = content
-        .lines()
-        .map(|l| l.trim().trim_matches(['"', '\'', '`']))
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
+    // 清理整体首尾的代码块围栏/引号与空行，保留多行结构（subject + body 要点）
+    let text = content
+        .trim()
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim()
         .to_string();
-    if line.is_empty() {
+    if text.is_empty() {
         let snippet = body.chars().take(300).collect::<String>();
         logger::log(&logger, "error", "ai", &format!("AI 返回空提交信息，原始响应：{snippet}"));
         let has_reasoning = msg
@@ -135,7 +151,61 @@ pub async fn generate_commit_message(
         }
         return Err("AI 生成了空的提交信息（原始响应已写入日志，可在日志面板查看）".into());
     }
-    Ok(line)
+    Ok(text)
+}
+
+/// 拉取模型列表：GET {base_url}/models（OpenAI 兼容接口，主流提供商均支持），
+/// 供设置界面下拉选择；不支持的服务返回错误，前端回落到手动填模型名
+#[tauri::command]
+pub async fn ai_list_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
+    if base_url.trim().is_empty() {
+        return Err("请先填写 Base URL".into());
+    }
+    if api_key.trim().is_empty() {
+        return Err("请先填写 API Key".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .bearer_auth(api_key.trim())
+        .send()
+        .await
+        .map_err(|e| format!("请求失败：{e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败：{e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "服务返回 {status}：{}",
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("响应解析失败：{e}"))?;
+    // OpenAI 兼容形态 {data:[{id}]}；个别服务直接返回数组 [{id}]
+    let arr = if v["data"].is_array() {
+        v["data"].as_array().unwrap().clone()
+    } else if v.is_array() {
+        v.as_array().unwrap().clone()
+    } else {
+        vec![]
+    };
+    let mut models: Vec<String> = arr
+        .iter()
+        .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
+        .collect();
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        return Err("响应中没有模型列表（该服务可能不支持 /models，请手动填写模型名）".into());
+    }
+    Ok(models)
 }
 
 /// 从 message 提取文本：字符串 content 或分段数组 content

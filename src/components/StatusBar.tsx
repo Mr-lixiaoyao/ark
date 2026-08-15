@@ -6,6 +6,18 @@ import {
   type ProjectInfo,
 } from "../api";
 import { useT } from "../i18n";
+import { CheckIcon } from "./Chevron";
+
+/** 分支图标（等宽 stroke，与其他 SVG 图标统一） */
+const BranchIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <circle cx="6" cy="6" r="2.2" />
+    <circle cx="6" cy="18" r="2.2" />
+    <circle cx="18" cy="9" r="2.2" />
+    <path d="M6 8.2v7.6" />
+    <path d="M18 11.2c0 3-3.5 4.6-9 4.8" />
+  </svg>
+);
 
 interface Props {
   project: ProjectInfo | null;
@@ -76,7 +88,8 @@ export const StatusBar = memo(function StatusBar({ project, onToast, onGitChange
                 onClick={() => void openBranchPicker()}
                 disabled={busy}
               >
-                ⑂ {project.branch ?? "HEAD"}
+                <BranchIcon />
+                {project.branch ?? "HEAD"}
               </button>
               {branchPicker && (
                 <>
@@ -95,7 +108,7 @@ export const StatusBar = memo(function StatusBar({ project, onToast, onGitChange
                                 className={`status-branch-item ${b.current ? "current" : ""}`}
                                 onClick={() => void switchBranch(b.name)}
                               >
-                                <span className="status-branch-check">{b.current ? "✓" : ""}</span>
+                                <span className="status-branch-check">{b.current ? <CheckIcon /> : null}</span>
                                 <span className="status-branch-name">{b.name}</span>
                               </button>
                             ))}

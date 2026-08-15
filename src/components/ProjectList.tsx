@@ -46,7 +46,7 @@ function subText(
 ): string {
   if (!p.exists) return t("proj.notExist");
   if (!p.is_git) return t("proj.notGit");
-  const parts = [`⑂ ${p.branch ?? "HEAD"}`];
+  const parts = [p.branch ?? "HEAD"];
   if (p.dirty_count > 0) parts.push(t("proj.dirtyCount", { n: p.dirty_count }));
   return parts.join(" · ");
 }
@@ -106,7 +106,7 @@ export const ProjectList = memo(function ProjectList({
                 <span className="project-name">{p.name}</span>
                 {updates[p.id] > 0 && (
                   <span className="tag remote" title={t("proj.remoteBehind", { n: updates[p.id] })}>
-                    ●
+                    <span className="tag-dot" />
                   </span>
                 )}
                 <span className="project-actions">

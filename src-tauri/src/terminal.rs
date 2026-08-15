@@ -53,6 +53,20 @@ fn spawn_session(
     let mut cmd = CommandBuilder::new(shell);
     cmd.arg("-l");
     cmd.cwd(path);
+
+    // 显式注入终端/语言环境：从访达启动的 .app 没有 TERM/LANG（dev 从终端启动才有）。
+    // 缺 TERM 会让 zsh 无法正确初始化 ZLE 行编辑器，导致「输入一个字符回显多个、
+    // 退格失效」；且 pty 的输出目标是 xterm.js，TERM 恒为 xterm-256color 才正确
+    //（即便 dev 里外层是 tmux/screen，也应以 xterm.js 为准）。
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    if std::env::var_os("LANG").is_none() {
+        cmd.env("LANG", "en_US.UTF-8");
+    }
+    if std::env::var_os("LC_CTYPE").is_none() {
+        cmd.env("LC_CTYPE", "en_US.UTF-8");
+    }
+
     let child = pair
         .slave
         .spawn_command(cmd)

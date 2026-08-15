@@ -750,14 +750,20 @@ pub fn git_rename_branch(path: &str, old: &str, new: &str) -> Result<String, Str
     git_cli(path, &["branch", "-m", old, new])
 }
 
-/// 已暂存变更的 diff（AI 提交信息素材），截断防止超长
-pub fn git_diff_staged(path: &str) -> Result<String, String> {
+/// AI 提交信息素材：(完整变更文件清单, 暂存 diff)。
+/// 文件清单走 --name-status 且不截断——diff 超长被裁时模型仍能知道全部改动范围
+pub fn git_commit_material(path: &str) -> Result<(String, String), String> {
+    let files = git_cli(path, &["diff", "--cached", "--name-status"])?;
     let diff = git_cli(path, &["diff", "--cached", "--no-ext-diff"])?;
-    Ok(if diff.chars().count() > 12000 {
-        diff.chars().take(12000).collect()
+    let diff = if diff.chars().count() > 24000 {
+        format!(
+            "{}\n\n…（diff 过长已截断，请结合上方文件清单理解整体变更）",
+            diff.chars().take(24000).collect::<String>()
+        )
     } else {
         diff
-    })
+    };
+    Ok((files, diff))
 }
 
 /// 放弃工作区修改：已跟踪文件走 git restore，未跟踪文件走 git clean -f。
