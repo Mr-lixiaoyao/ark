@@ -34,6 +34,7 @@ import { SettingsModal, DEFAULT_SETTINGS, type AppSettings } from "./components/
 import { StatusBar } from "./components/StatusBar";
 import { TerminalPane, baseName, type TermToolbar } from "./components/TerminalPane";
 import { TitleBar } from "./components/TitleBar";
+import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput";
 import { LangProvider, t } from "./i18n";
 import { joinPath } from "./path";
 
@@ -72,12 +73,34 @@ export default function App() {
   const [effectiveTheme, setEffectiveTheme] = useState<"light" | "dark">("light");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<"terminal" | "log">("terminal");
-  const [panelCollapsed, setPanelCollapsed] = useState(false);
+  const [panelCollapsed, setPanelCollapsed] = useState(true);
   const [panelMaximized, setPanelMaximized] = useState(false);
   const [terminalSignal, setTerminalSignal] = useState<{ dir: string; n: number } | null>(null);
   const [termTb, setTermTb] = useState<TermToolbar | null>(null);
   const [termMenu, setTermMenu] = useState<"new" | "more" | null>(null);
   const [navCan, setNavCan] = useState({ back: false, fwd: false });
+
+  // ===== 顶部询问弹层（window.prompt/confirm 在 Tauri macOS 下不可用，全部走 QuickInput） =====
+  const [askCfg, setAskCfg] = useState<AskConfig | null>(null);
+  const askResolve = useRef<((v: string[] | null) => void) | null>(null);
+  const ask: AskFn = useCallback(
+    (cfg) =>
+      new Promise<string[] | null>((resolve) => {
+        askResolve.current?.(null);
+        askResolve.current = resolve;
+        setAskCfg(cfg);
+      }),
+    [],
+  );
+  const askConfirm = useCallback(
+    async (title: string) => (await ask({ title })) !== null,
+    [ask],
+  );
+  const resolveAsk = (v: string[] | null) => {
+    askResolve.current?.(v);
+    askResolve.current = null;
+    setAskCfg(null);
+  };
 
   const selected = projects.find((p) => p.id === selectedId) ?? null;
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
@@ -274,7 +297,8 @@ export default function App() {
   }, [bumpTree, refreshBadge]);
 
   const handleNewFile = async (dirPath: string) => {
-    const name = window.prompt(tr("tree.newFileName"), "untitled");
+    const vals = await ask({ title: tr("tree.newFileName"), fields: [{ initial: "untitled" }] });
+    const name = vals?.[0]?.trim();
     if (!name) return;
     try {
       await createFile(dirPath, name);
@@ -286,7 +310,8 @@ export default function App() {
   };
 
   const handleNewDir = async (dirPath: string) => {
-    const name = window.prompt(tr("tree.newFolderName"), "new-folder");
+    const vals = await ask({ title: tr("tree.newFolderName"), fields: [{ initial: "new-folder" }] });
+    const name = vals?.[0]?.trim();
     if (!name) return;
     try {
       await createDir(dirPath, name);
@@ -298,7 +323,8 @@ export default function App() {
   };
 
   const handleRename = async (node: TreeNode) => {
-    const name = window.prompt(tr("tree.renameTo"), node.name);
+    const vals = await ask({ title: tr("tree.renameTo"), fields: [{ initial: node.name }] });
+    const name = vals?.[0]?.trim();
     if (!name || name === node.name) return;
     try {
       await renamePath(node.path, name);
@@ -317,7 +343,7 @@ export default function App() {
 
   const handleDelete = async (node: TreeNode) => {
     const isDir = node.kind === "dir";
-    if (!window.confirm(tr("tree.deleteConfirm", { kind: tr(isDir ? "tree.dir" : "tree.file"), name: node.name }))) return;
+    if (!(await askConfirm(tr("tree.deleteConfirm", { kind: tr(isDir ? "tree.dir" : "tree.file"), name: node.name })))) return;
     try {
       await deletePath(node.path);
       showError(tr("tree.deleted", { name: node.name }));
@@ -480,7 +506,7 @@ export default function App() {
   };
 
   const handleRemove = async (p: ProjectInfo) => {
-    if (!window.confirm(tr("proj.removeConfirm", { name: p.name }))) return;
+    if (!(await askConfirm(tr("proj.removeConfirm", { name: p.name })))) return;
     try {
       await removeProject(p.id);
       await refreshProjects();
@@ -520,9 +546,9 @@ export default function App() {
     }
   };
 
-  const handleCloseTab = (tabId: string) => {
+  const handleCloseTab = async (tabId: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
-    if (tab?.dirty && !window.confirm(tr("ed.closeConfirm", { name: tab.name }))) return;
+    if (tab?.dirty && !(await askConfirm(tr("ed.closeConfirm", { name: tab.name })))) return;
     const remaining = tabsRef.current.filter((t) => t.tabId !== tabId);
     setTabs(remaining);
     if (activeTabId === tabId) {
@@ -658,15 +684,12 @@ export default function App() {
     <LangProvider lang={settings.language}>
     <div className="app">
       <TitleBar
-        projectName={selected?.name ?? null}
+        projectPath={selected?.path ?? null}
         canBack={navCan.back}
         canFwd={navCan.fwd}
         onBack={navBack}
         onFwd={navFwd}
-        onOpenHome={() => {
-          setView("projects");
-          pushNav({ view: "projects", projectId: selectedRef.current?.id ?? null });
-        }}
+        onOpenFile={(n) => void handleOpenFile(n)}
         panelOpen={!panelCollapsed}
         onTogglePanel={() => setPanelCollapsed((c) => !c)}
       />
@@ -678,10 +701,6 @@ export default function App() {
           onViewChange={handleViewChange}
           onToggleCollapse={toggleSidebar}
           onOpenSettings={() => setSettingsOpen(true)}
-          onOpenLog={() => {
-            setPanelCollapsed(false);
-            setPanelTab("log");
-          }}
           onCheckRemotes={() => void handleCheckRemotes()}
         >
           {view === "projects" || !selected ? (
@@ -701,6 +720,7 @@ export default function App() {
               onToast={showError}
               onGitChanged={handleGitChanged}
               onOpenDiff={(f) => void handleOpenDiff(f)}
+              ask={ask}
             />
           ) : (
             <FileTree
@@ -728,6 +748,7 @@ export default function App() {
                 onEnter={(p) => void openProject(p)}
                 onAdd={() => void handleAdd()}
                 onToast={showError}
+                onGitChanged={handleGitChanged}
               />
             ) : (
               <EditorArea
@@ -942,10 +963,11 @@ export default function App() {
                   openSignal={terminalSignal}
                   visible={panelTab === "terminal" && !panelCollapsed}
                   onToolbar={handleTermToolbar}
+                  onLastSessionClosed={() => setPanelCollapsed(true)}
                 />
               </div>
               <div className={`panel-view ${panelTab === "log" ? "" : "hidden"}`}>
-                <LogView active={panelTab === "log" && !panelCollapsed} />
+                <LogView active={panelTab === "log" && !panelCollapsed} ask={ask} />
               </div>
             </div>
           </div>
@@ -962,6 +984,7 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         onChange={updateSettings}
       />
+      <QuickInput config={askCfg} onResolve={resolveAsk} />
       {error && <div className="toast">{error}</div>}
     </div>
     </LangProvider>

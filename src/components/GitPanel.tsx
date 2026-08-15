@@ -25,6 +25,7 @@ import {
   type ProjectInfo,
 } from "../api";
 import { useT } from "../i18n";
+import type { AskFn } from "./QuickInput";
 
 const stroke = {
   fill: "none",
@@ -75,6 +76,8 @@ interface Props {
   onGitChanged: () => void;
   /** 点击变更文件：在主编辑区打开 diff tab */
   onOpenDiff: (file: string) => void;
+  /** 顶部询问弹层（window.prompt/confirm 不可用，输入与确认都走这里） */
+  ask: AskFn;
 }
 
 interface FileRowProps {
@@ -139,7 +142,7 @@ function FileRow({ f, busy, onOpenDiff, onStage, onDiscard }: FileRowProps) {
   );
 }
 
-export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) {
+export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Props) {
   const t = useT();
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -248,7 +251,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
 
   const doDiscard = async (files: string[], label: string) => {
     if (!project || files.length === 0) return;
-    if (!window.confirm(t("git.discardConfirm", { label }))) return;
+    if ((await ask({ title: t("git.discardConfirm", { label }) })) === null) return;
     try {
       setBusyBoth("discard");
       const out = await gitDiscard(project.path, files);
@@ -297,7 +300,8 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
     setMenuOpen(false);
     try {
       setBusyBoth("sync");
-      const pull = await gitPull(project.path);
+      // 分支尚无上游时跳过拉取，直接推送（后端会自动设置上游）
+      const pull = status?.upstream ? await gitPull(project.path) : "";
       const push = await gitPush(project.path);
       onToast(`${t("status.syncDone")}${pull ? ` — ${t("status.pullPart", { msg: pull })}` : ""}${push ? ` — ${t("status.pushPart", { msg: push })}` : ""}`);
       await refreshAll();
@@ -311,8 +315,9 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
   const doCreateBranch = async () => {
     if (!project) return;
     setMenuOpen(false);
-    const name = window.prompt(t("git.newBranchPrompt"), "");
-    if (!name || !name.trim()) return;
+    const vals = await ask({ title: t("git.newBranchPrompt"), fields: [{ placeholder: "feature/x" }] });
+    const name = vals?.[0]?.trim();
+    if (!name) return;
     try {
       setBusyBoth("branch");
       const out = await gitCreateBranch(project.path, name.trim());
@@ -328,9 +333,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
   const doDeleteBranch = async () => {
     if (!project) return;
     setMenuOpen(false);
-    const name = window.prompt(t("git.deleteBranchPrompt"), "");
-    if (!name || !name.trim()) return;
-    if (!window.confirm(t("git.deleteBranchConfirm", { name: name.trim() }))) return;
+    const vals = await ask({ title: t("git.deleteBranchPrompt"), fields: [{ placeholder: "old-feature" }] });
+    const name = vals?.[0]?.trim();
+    if (!name) return;
+    if ((await ask({ title: t("git.deleteBranchConfirm", { name }) })) === null) return;
     try {
       setBusyBoth("branch");
       const out = await gitDeleteBranch(project.path, name.trim());
@@ -346,7 +352,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
   const doUndoCommit = async () => {
     if (!project) return;
     setMenuOpen(false);
-    if (!window.confirm(t("git.undoConfirm"))) return;
+    if ((await ask({ title: t("git.undoConfirm") })) === null) return;
     try {
       setBusyBoth("undo");
       const out = await gitUndoCommit(project.path);
@@ -396,14 +402,20 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
 
   const doAddRemote = async () => {
     if (!project) return;
-    const name = window.prompt(t("git.addRemoteNamePrompt"), "origin");
-    if (!name || !name.trim()) return;
-    const url = window.prompt(t("git.addRemoteUrlPrompt"), "");
-    if (!url || !url.trim()) return;
+    const vals = await ask({
+      title: t("git.addRemote"),
+      fields: [
+        { label: t("git.remoteNameLabel"), initial: "origin", placeholder: "origin" },
+        { label: t("git.remoteUrlLabel"), placeholder: "https://github.com/user/repo.git" },
+      ],
+    });
+    const name = vals?.[0]?.trim();
+    const url = vals?.[1]?.trim();
+    if (!name || !url) return;
     try {
       setBusyBoth("remote");
-      const out = await gitAddRemote(project.path, name.trim(), url.trim());
-      onToast(`${t("git.remoteAdded", { name: name.trim() })}${out ? `：${out}` : ""}`);
+      const out = await gitAddRemote(project.path, name, url);
+      onToast(`${t("git.remoteAdded", { name })}${out ? `：${out}` : ""}`);
       await Promise.all([reloadRemotes(), refreshAll()]);
     } catch (e) {
       onToast(String(e));
@@ -414,7 +426,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
 
   const doRemoveRemote = async (name: string) => {
     if (!project) return;
-    if (!window.confirm(t("git.removeRemoteConfirm", { name }))) return;
+    if ((await ask({ title: t("git.removeRemoteConfirm", { name }) })) === null) return;
     try {
       setBusyBoth("remote");
       const out = await gitRemoveRemote(project.path, name);
@@ -429,8 +441,12 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
 
   const doSetRemoteUrl = async (name: string, current: string) => {
     if (!project) return;
-    const url = window.prompt(t("git.setUrlPrompt", { name }), current);
-    if (!url || !url.trim()) return;
+    const vals = await ask({
+      title: t("git.setUrlPrompt", { name }),
+      fields: [{ label: t("git.remoteUrlLabel"), initial: current }],
+    });
+    const url = vals?.[0]?.trim();
+    if (!url) return;
     try {
       setBusyBoth("remote");
       const out = await gitSetRemoteUrl(project.path, name, url.trim());
@@ -446,14 +462,20 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff }: Props) 
   const doRenameBranch = async () => {
     if (!project) return;
     setMenuOpen(false);
-    const old = window.prompt(t("git.renameBranchPrompt"), status?.branch ?? "");
-    if (!old || !old.trim()) return;
-    const next = window.prompt(t("git.renameBranchTo", { name: old.trim() }), "");
-    if (!next || !next.trim()) return;
+    const vals = await ask({
+      title: t("git.renameBranch"),
+      fields: [
+        { label: t("git.renameBranchPrompt"), initial: status?.branch ?? "" },
+        { label: t("git.renameBranchNewLabel"), placeholder: "new-name" },
+      ],
+    });
+    const old = vals?.[0]?.trim();
+    const next = vals?.[1]?.trim();
+    if (!old || !next) return;
     try {
       setBusyBoth("branch");
-      const out = await gitRenameBranch(project.path, old.trim(), next.trim());
-      onToast(`${t("git.branchRenamed", { name: next.trim() })}${out ? `：${out}` : ""}`);
+      const out = await gitRenameBranch(project.path, old, next);
+      onToast(`${t("git.branchRenamed", { name: next })}${out ? `：${out}` : ""}`);
       await refreshAll();
     } catch (e) {
       onToast(String(e));

@@ -61,17 +61,6 @@ function SettingsIcon() {
   );
 }
 
-function LogIcon() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
-      <path d="M4 4h16v16H4z" opacity="0" />
-      <path d="M8 6h8" />
-      <path d="M8 10h8" />
-      <path d="M8 14h5" />
-    </svg>
-  );
-}
-
 function RefreshIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
@@ -98,7 +87,6 @@ interface Props {
   onViewChange: (v: View) => void;
   onToggleCollapse: () => void;
   onOpenSettings: () => void;
-  onOpenLog: () => void;
   onCheckRemotes: () => void;
   /** 侧栏主体内容（项目列表 / 文件树 / 变更视图） */
   children: ReactNode;
@@ -111,7 +99,6 @@ export function Sidebar({
   onViewChange,
   onToggleCollapse,
   onOpenSettings,
-  onOpenLog,
   onCheckRemotes,
   children,
 }: Props) {
@@ -152,9 +139,6 @@ export function Sidebar({
             </button>
           </nav>
           <div className="rail-bottom">
-            <button className="rail-item" title={t("log.open")} onClick={onOpenLog}>
-              <LogIcon />
-            </button>
             <button className="rail-item" title={t("nav.settings")} onClick={onOpenSettings}>
               <SettingsIcon />
             </button>
@@ -221,9 +205,6 @@ export function Sidebar({
           <button className="sidebar-footer-btn" onClick={onOpenSettings}>
             <SettingsIcon />
             {t("nav.settings")}
-          </button>
-          <button className="icon-btn" title={t("log.open")} onClick={onOpenLog}>
-            <LogIcon />
           </button>
           <button className="icon-btn" title={t("nav.checkRemotes")} onClick={onCheckRemotes}>
             <RefreshIcon />

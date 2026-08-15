@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { gitLog, gitStatus, type GitLogEntry, type GitStatus, type ProjectInfo } from "../api";
+import { gitLog, gitPull, gitPush, gitStatus, type GitLogEntry, type GitStatus, type ProjectInfo } from "../api";
 import { useT } from "../i18n";
 
 const stroke = {
@@ -53,9 +53,11 @@ interface Props {
   onEnter: (p: ProjectInfo) => void;
   onAdd: () => void;
   onToast: (msg: string) => void;
+  /** 拉取/推送等操作完成后刷新徽标与文件树（App 提供） */
+  onGitChanged?: () => void;
 }
 
-export function ProjectOverview({ project, onEnter, onAdd, onToast }: Props) {
+export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged }: Props) {
   const t = useT();
   const KIND_LABEL: Record<string, string> = {
     added: t("git.kindAdded"),
@@ -68,6 +70,24 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast }: Props) {
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [logs, setLogs] = useState<GitLogEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
+  /** 进行中的 git 操作（拉取/推送），未选中项目时自动复位 */
+  const [op, setOp] = useState<"pull" | "push" | null>(null);
+
+  /// 总览页直接拉取/推送（不必进入项目）；完成后刷新状态、最近提交与徽标
+  const doOp = async (kind: "pull" | "push") => {
+    if (!project || !project.is_git || op) return;
+    try {
+      setOp(kind);
+      const out = kind === "pull" ? await gitPull(project.path) : await gitPush(project.path);
+      onToast(`${kind === "pull" ? t("git.pullDone") : t("git.pushDone")}${out ? ` — ${out}` : ""}`);
+      await load();
+      onGitChanged?.();
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setOp(null);
+    }
+  };
 
   const load = useCallback(async () => {
     if (!project || !project.is_git) {
@@ -92,6 +112,11 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast }: Props) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 切换选中项目时复位进行中的操作状态
+  useEffect(() => {
+    setOp(null);
+  }, [project]);
 
   if (!project) {
     return (
@@ -156,7 +181,27 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast }: Props) {
         ) : (
           <>
             <div className="overview-section">
-              <div className="overview-section-title">{t("ov.gitStatus")}</div>
+              <div className="ov-git-head">
+                <div className="overview-section-title">{t("ov.gitStatus")}</div>
+                <div className="ov-git-actions">
+                  <button
+                    className="ov-git-btn"
+                    disabled={op !== null}
+                    onClick={() => void doOp("pull")}
+                    title={t("git.pull")}
+                  >
+                    {op === "pull" ? t("ov.pulling") : t("git.pull")}
+                  </button>
+                  <button
+                    className="ov-git-btn"
+                    disabled={op !== null}
+                    onClick={() => void doOp("push")}
+                    title={t("git.push")}
+                  >
+                    {op === "push" ? t("ov.pushing") : t("git.push")}
+                  </button>
+                </div>
+              </div>
               {status && (
                 <div className="overview-stats">
                   <span className="tag branch">⑂ {status.branch ?? "HEAD"}</span>

@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { terminalClose, terminalInput, terminalOpen, terminalResize } from "../api";
+import { logAdd, terminalClose, terminalInput, terminalOpen, terminalResize } from "../api";
 import { useT } from "../i18n";
 
 export interface SessionInfo {
@@ -29,10 +29,12 @@ interface Props {
   defaultDir: string | null;
   /** 右键"在终端中打开"信号：每次变化开一个新会话 */
   openSignal: { dir: string; n: number } | null;
-  /** 终端视图当前是否可见（面板未收起且处于终端 tab）；由隐藏变可见且无会话时自动创建 */
+  /** 终端视图当前是否可见（面板未收起且处于终端 tab）；可见且无会话时自动创建 */
   visible: boolean;
   /** 会话/活动变化时向面板栏同步工具条状态 */
   onToolbar?: (tb: TermToolbar) => void;
+  /** 最后一个会话被关闭且终端视图可见时触发（App 用它收起底部面板） */
+  onLastSessionClosed?: () => void;
 }
 
 interface TermHandle {
@@ -46,7 +48,7 @@ export function baseName(dir: string): string {
   return parts[parts.length - 1] || trimmed || "/";
 }
 
-export function TerminalPane({ defaultDir, openSignal, visible, onToolbar }: Props) {
+export function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLastSessionClosed }: Props) {
   const t = useT();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -61,14 +63,23 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar }: Pro
   const defaultDirRef = useRef(defaultDir);
   defaultDirRef.current = defaultDir;
   const hostRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  /** 建会话进行中标记：防止同一帧内 visible 自动建 + openSignal 建出两个会话 */
+  const openingRef = useRef(false);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
 
   /// 新建一个会话（先建 PTY 拿到 id，再挂 xterm），返回新会话 id
   const openSession = useCallback(async (dir: string): Promise<number | null> => {
+    if (openingRef.current) return null;
+    openingRef.current = true;
     let id: number;
     try {
       id = await terminalOpen(dir, 24, 80);
-    } catch {
+    } catch (e) {
+      void logAdd("error", "terminal", String(e));
       return null;
+    } finally {
+      openingRef.current = false;
     }
     setSessions((prev) => [...prev, { id, dir }]);
     setActiveId(id);
@@ -143,15 +154,23 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar }: Pro
     if (openSignal) void openSession(openSignal.dir);
   }, [openSignal, openSession]);
 
-  /// 终端视图变为可见且没有任何会话时，自动在当前项目根创建一个终端
-  const prevVisible = useRef(visible);
+  /// 终端视图可见且没有任何会话时，自动在当前项目根创建一个终端。
+  /// 不依赖"隐藏→可见"跳变：启动即展开面板、项目加载完成、收起后再展开等场景都会建；
+  /// openingRef 防止与同一帧内的 openSignal 建重。
   useEffect(() => {
-    const was = prevVisible.current;
-    prevVisible.current = visible;
-    if (!was && visible && sessionsRef.current.length === 0 && defaultDirRef.current) {
-      void openSession(defaultDirRef.current);
+    if (!visible || !defaultDir || sessions.length > 0 || openingRef.current) return;
+    void openSession(defaultDir);
+  }, [visible, defaultDir, openSession]);
+
+  /// 最后一个会话被关闭（会话数降到 0）且终端视图可见时，收起底部面板。
+  /// 用 prevLen 区分"刚降为 0"与"初始就是 0"（启动/重开面板时 0→自动建，不误收起）。
+  const prevLen = useRef(sessions.length);
+  useEffect(() => {
+    if (prevLen.current > 0 && sessions.length === 0 && visibleRef.current) {
+      onLastSessionClosed?.();
     }
-  }, [visible, openSession]);
+    prevLen.current = sessions.length;
+  }, [sessions.length, onLastSessionClosed]);
 
   /// 全局输出监听（按 id 分发）+ 卸载清理
   useEffect(() => {
@@ -188,6 +207,9 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar }: Pro
         /* 容器暂不可见 */
       }
       term.onData((d) => void terminalInput(id, d));
+      // 合成期间（中文输入法预编辑）把键盘事件全部交给 IME：否则 xterm 会在 keydown
+      // 时同步提交一次、compositionend 再提交一次，切输入法时拼音会重复出现
+      term.attachCustomKeyEventHandler((e) => (e.isComposing ? false : true));
       handlesRef.current.set(id, { term, fit });
 
       const ro = new ResizeObserver(() => {

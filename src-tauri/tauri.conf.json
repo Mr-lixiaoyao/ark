@@ -14,18 +14,19 @@
     "windows": [
       {
         "label": "main",
-        "title": "Ark",
+        "title": "",
         "width": 1200,
         "height": 800,
         "minWidth": 940,
         "minHeight": 600,
         "decorations": true,
         "titleBarStyle": "Overlay",
-        "hiddenTitle": true,
-        "transparent": true,
+        "hiddenTitle": false,
+        "transparent": false,
+        "acceptFirstMouse": true,
         "trafficLightPosition": {
           "x": 16,
-          "y": 20
+          "y": 14
         }
       }
     ],

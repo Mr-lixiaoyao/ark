@@ -54,6 +54,8 @@ export interface GitLogEntry {
 export interface BranchInfo {
   name: string;
   current: boolean;
+  /** 是否为远程跟踪分支（如 origin/main） */
+  remote: boolean;
 }
 
 export interface GitRemote {

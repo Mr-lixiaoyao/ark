@@ -1,13 +1,10 @@
 import { useState } from "react";
 import {
   gitBranches,
-  gitPull,
-  gitPush,
   gitSwitchBranch,
   type BranchInfo,
   type ProjectInfo,
 } from "../api";
-import { Select } from "./Select";
 import { useT } from "../i18n";
 
 interface Props {
@@ -51,22 +48,6 @@ export function StatusBar({ project, onToast, onGitChanged }: Props) {
     }
   };
 
-  /// 同步：先拉取再推送（对应 VSCode 状态栏的 ⇄）
-  const doSync = async () => {
-    if (!project || busy) return;
-    try {
-      setBusy(true);
-      const pull = await gitPull(project.path);
-      const push = await gitPush(project.path);
-      onToast(`${t("status.syncDone")}${pull ? ` — ${t("status.pullPart", { msg: pull })}` : ""}${push ? ` — ${t("status.pushPart", { msg: push })}` : ""}`);
-      onGitChanged();
-    } catch (e) {
-      onToast(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div className="status-bar">
       <span className="status-left">
@@ -85,13 +66,46 @@ export function StatusBar({ project, onToast, onGitChanged }: Props) {
                 <>
                   <div className="status-mask" onClick={() => setBranchPicker(false)} />
                   <div className="status-popup">
-                    <Select
-                      value={project.branch ?? ""}
-                      options={branches.map((b) => ({ value: b.name, label: b.name }))}
-                      onChange={(v) => void switchBranch(v)}
-                      placement="up"
-                      placeholder={t("status.selectBranch")}
-                    />
+                    {branches.length === 0 ? (
+                      <div className="status-popup-empty">{t("status.noBranches")}</div>
+                    ) : (
+                      <>
+                        {branches.some((b) => !b.remote) && (
+                          <>
+                            <div className="status-branch-group">{t("status.localBranches")}</div>
+                            {branches
+                              .filter((b) => !b.remote)
+                              .map((b) => (
+                                <button
+                                  key={b.name}
+                                  className={`status-branch-item ${b.current ? "current" : ""}`}
+                                  onClick={() => void switchBranch(b.name)}
+                                >
+                                  <span className="status-branch-check">{b.current ? "✓" : ""}</span>
+                                  <span className="status-branch-name">{b.name}</span>
+                                </button>
+                              ))}
+                          </>
+                        )}
+                        {branches.some((b) => b.remote) && (
+                          <>
+                            <div className="status-branch-group">{t("status.remoteBranches")}</div>
+                            {branches
+                              .filter((b) => b.remote)
+                              .map((b) => (
+                                <button
+                                  key={b.name}
+                                  className="status-branch-item"
+                                  onClick={() => void switchBranch(b.name)}
+                                >
+                                  <span className="status-branch-check" />
+                                  <span className="status-branch-name">{b.name}</span>
+                                </button>
+                              ))}
+                          </>
+                        )}
+                      </>
+                    )}
                   </div>
                 </>
               )}
@@ -100,9 +114,6 @@ export function StatusBar({ project, onToast, onGitChanged }: Props) {
                   {t("status.dirtyCount", { n: project.dirty_count })}
                 </span>
               )}
-              <button className="status-btn" title={t("status.sync")} onClick={() => void doSync()} disabled={busy}>
-                {busy ? t("status.syncing") : t("status.syncBtn")}
-              </button>
             </>
           ) : (
             <span>{t("status.notGit")}</span>

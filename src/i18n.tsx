@@ -19,9 +19,6 @@ const DICT: Record<string, Entry> = {
 
   // ===== 状态栏 =====
   "status.switchBranch": { zh: "切换分支", en: "Switch branch" },
-  "status.sync": { zh: "同步：拉取并推送", en: "Sync: pull and push" },
-  "status.syncing": { zh: "同步中…", en: "Syncing…" },
-  "status.syncBtn": { zh: "⇄ 同步", en: "⇄ Sync" },
   "status.dirty": { zh: "工作区有未提交的修改", en: "Uncommitted changes in working tree" },
   "status.notGit": { zh: "非 Git 仓库", en: "Not a Git repository" },
   "status.ready": { zh: "就绪", en: "Ready" },
@@ -34,7 +31,9 @@ const DICT: Record<string, Entry> = {
   "status.panelCollapse": { zh: "⌄ 面板", en: "⌄ Panel" },
   "panel.terminal": { zh: "终端", en: "Terminal" },
   "panel.log": { zh: "日志", en: "Log" },
-  "status.selectBranch": { zh: "选择分支", en: "Select branch" },
+  "status.noBranches": { zh: "暂无分支", en: "No branches" },
+  "status.localBranches": { zh: "本地分支", en: "Local branches" },
+  "status.remoteBranches": { zh: "远程分支", en: "Remote branches" },
   "status.syncDone": { zh: "同步完成", en: "Sync complete" },
   "status.pullPart": { zh: "拉取 {msg}", en: "Pulled: {msg}" },
   "status.pushPart": { zh: "推送 {msg}", en: "Pushed: {msg}" },
@@ -42,7 +41,9 @@ const DICT: Record<string, Entry> = {
   // ===== 顶部标题栏 =====
   "tb.back": { zh: "后退", en: "Back" },
   "tb.forward": { zh: "前进", en: "Forward" },
-  "tb.home": { zh: "返回项目总览", en: "Back to Projects" },
+  "tb.searchPlaceholder": { zh: "搜索当前项目文件…（⌘P）", en: "Search files in current project… (⌘P)" },
+  "tb.searchNoProject": { zh: "选择项目后可搜索文件", en: "Select a project to search files" },
+  "tb.noResults": { zh: "无匹配文件", en: "No matching files" },
   "tb.toggleSidebar": { zh: "切换主侧栏（⌘B）", en: "Toggle Primary Side Bar (⌘B)" },
   "tb.togglePanel": { zh: "切换面板（⌘J）", en: "Toggle Panel (⌘J)" },
 
@@ -109,6 +110,8 @@ const DICT: Record<string, Entry> = {
   "ov.revealDesc": { zh: "打开项目所在的系统文件夹", en: "Open the project's folder in the system" },
   "ov.refreshGit": { zh: "刷新 Git 状态", en: "Refresh Git status" },
   "ov.refreshGitDesc": { zh: "重新读取分支、变更与提交历史", en: "Reload branch, changes and commit history" },
+  "ov.pulling": { zh: "↓ 拉取中…", en: "↓ Pulling…" },
+  "ov.pushing": { zh: "↑ 推送中…", en: "↑ Pushing…" },
   "ov.notGit": { zh: "该目录不是 Git 仓库，进入项目仍可浏览文件", en: "Not a Git repository; you can still browse files" },
   "ov.gitStatus": { zh: "Git 状态", en: "Git status" },
   "ov.tracking": { zh: "跟踪 {up} · ↑{a} ↓{b}", en: "Tracking {up} · ↑{a} ↓{b}" },
@@ -193,8 +196,8 @@ const DICT: Record<string, Entry> = {
   "git.remotesTitle": { zh: "远程仓库 · {n}", en: "Remotes · {n}" },
   "git.remotesEmpty": { zh: "还没有远程仓库，点 ＋ 添加", en: "No remotes yet — click ＋ to add one" },
   "git.addRemote": { zh: "添加远程仓库", en: "Add remote" },
-  "git.addRemoteNamePrompt": { zh: "远程名称：", en: "Remote name:" },
-  "git.addRemoteUrlPrompt": { zh: "远程地址（URL）：", en: "Remote URL:" },
+  "git.remoteNameLabel": { zh: "名称", en: "Name" },
+  "git.remoteUrlLabel": { zh: "地址（URL）", en: "URL" },
   "git.remoteAdded": { zh: "已添加远程 {name}", en: "Added remote {name}" },
   "git.removeRemote": { zh: "删除远程", en: "Remove remote" },
   "git.removeRemoteConfirm": { zh: "删除远程「{name}」？\n（仅移除配置，不影响本地分支与提交）", en: "Remove remote \"{name}\"?\n(Only the config is removed; local branches and commits are untouched)" },
@@ -204,7 +207,7 @@ const DICT: Record<string, Entry> = {
   "git.remoteUrlSet": { zh: "已更新 {name} 的地址", en: "Updated URL for {name}" },
   "git.renameBranch": { zh: "✎ 重命名分支…", en: "✎ Rename branch…" },
   "git.renameBranchPrompt": { zh: "要重命名的分支（默认当前分支）：", en: "Branch to rename (defaults to current):" },
-  "git.renameBranchTo": { zh: "「{name}」的新名称：", en: "New name for \"{name}\":" },
+  "git.renameBranchNewLabel": { zh: "新分支名", en: "New name" },
   "git.branchRenamed": { zh: "已重命名为 {name}", en: "Renamed to {name}" },
   "git.upstreamTrack": { zh: "↑{a} ↓{b}", en: "↑{a} ↓{b}" },
   "git.kindAdded": { zh: "新增", en: "added" },
@@ -251,12 +254,13 @@ const DICT: Record<string, Entry> = {
   "log.clear": { zh: "清空", en: "Clear" },
   "log.empty": { zh: "暂无日志", en: "No logs yet" },
   "log.clearConfirm": { zh: "清空所有日志？", en: "Clear all logs?" },
-  "log.open": { zh: "查看应用日志", en: "View app log" },
 
   // ===== 通用 =====
   "common.allSynced": { zh: "所有项目均已同步 ✓", en: "All projects are in sync ✓" },
   "common.remoteUpdates": { zh: "{n} 个项目有远程更新（{list}）", en: "{n} project(s) have remote updates ({list})" },
   "common.confirm": { zh: "确定", en: "OK" },
+  "common.ok": { zh: "确定", en: "OK" },
+  "common.cancel": { zh: "取消", en: "Cancel" },
 };
 
 export function t(lang: Lang, key: string, vars?: Record<string, string | number>): string {

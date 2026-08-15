@@ -38,8 +38,17 @@ fn spawn_session(
         })
         .map_err(|e| format!("创建 PTY 失败：{e}"))?;
 
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
+    // 用登录 shell：GUI 启动的应用没有完整用户环境（PATH 缺少 homebrew 等），
+    // -l 会加载 profile；macOS 兜底 /bin/zsh（Finder 启动时 SHELL 环境变量为空）
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            "/bin/zsh".to_string()
+        } else {
+            "sh".to_string()
+        }
+    });
     let mut cmd = CommandBuilder::new(shell);
+    cmd.arg("-l");
     cmd.cwd(path);
     let child = pair
         .slave
@@ -53,16 +62,37 @@ fn spawn_session(
         .try_clone_reader()
         .map_err(|e| e.to_string())?;
 
-    // 读线程：PTY 输出 -> terminal://output { id, data } -> 前端对应 xterm
+    // 读线程：PTY 输出 -> terminal://output { id, data } -> 前端对应 xterm。
+    // 8KB 块边界可能把一个多字节 UTF-8 字符切成两半，用 carry 缓存不完整序列，
+    // 与下一块拼接后再解码，避免中文/emoji 输出出现乱码。
     let handle = handle.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut buf = [0u8; 8192];
+        let mut carry: Vec<u8> = Vec::new();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let data = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let _ = handle.emit("terminal://output", json!({ "id": id, "data": data }));
+                    let mut chunk = Vec::with_capacity(carry.len() + n);
+                    chunk.extend_from_slice(&carry);
+                    chunk.extend_from_slice(&buf[..n]);
+                    carry.clear();
+                    let cut = match std::str::from_utf8(&chunk) {
+                        Ok(_) => chunk.len(),
+                        Err(e) => e.valid_up_to(),
+                    };
+                    if cut == 0 {
+                        // 无法与后续字节拼成合法序列（非法字节开头），按替换字符输出，
+                        // 避免 carry 无限增长
+                        let data = String::from_utf8_lossy(&chunk).to_string();
+                        let _ = handle.emit("terminal://output", json!({ "id": id, "data": data }));
+                    } else {
+                        if cut < chunk.len() {
+                            carry.extend_from_slice(&chunk[cut..]);
+                        }
+                        let data = String::from_utf8_lossy(&chunk[..cut]).to_string();
+                        let _ = handle.emit("terminal://output", json!({ "id": id, "data": data }));
+                    }
                 }
             }
         }
@@ -150,6 +180,8 @@ pub async fn terminal_close(
     let mut guard = state.sessions.lock().map_err(|e| e.to_string())?;
     if let Some(mut session) = guard.remove(&id) {
         let _ = session.child.kill();
+        // kill 后必须 wait() 回收子进程，否则每次开关终端都会泄漏一个僵尸进程
+        let _ = session.child.wait();
         logger::log(&logger, "info", "terminal", &format!("会话 #{id} 关闭"));
     }
     Ok(())

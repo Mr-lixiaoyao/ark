@@ -26,8 +26,14 @@ fn append_impl(state: &LoggerState, level: &str, source: &str, message: &str) {
     // 追加写入；超限时保留后半部分
     let size = fs::metadata(&state.path).map(|m| m.len()).unwrap_or(0);
     if size > 1_000_000 {
-        if let Ok(mut content) = fs::read_to_string(&state.path) {
-            let keep = content.split_off(content.len().saturating_sub(500_000));
+        if let Ok(content) = fs::read_to_string(&state.path) {
+            // split_off 以字节为界，偏移若落在多字节 UTF-8 字符中间会 panic（日志含中文），
+            // 先向后对齐到字符边界再切
+            let mut start = content.len().saturating_sub(500_000);
+            while start < content.len() && !content.is_char_boundary(start) {
+                start += 1;
+            }
+            let keep = &content[start..];
             if let Ok(mut f) = fs::File::create(&state.path) {
                 let _ = f.write_all(keep.as_bytes());
             }

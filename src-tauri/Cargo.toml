@@ -37,3 +37,4 @@ portable-pty = "0.8"
 reqwest = { version = "0.13", features = ["json"] }
 # 日志时间戳（锁文件已有同版本，无新增依赖）
 chrono = "0.4"
+keyring = "3"

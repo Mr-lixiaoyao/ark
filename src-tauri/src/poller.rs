@@ -129,6 +129,10 @@ async fn check_project(
 
 /// 全量轮询一轮（启动时 + 定时任务 + 手动触发共用）
 pub async fn poll_once(db: Arc<Mutex<Connection>>, handle: AppHandle) -> Result<(), String> {
+    // 与手动"立即检查"互斥：已有检查在跑时跳过本轮（避免双倍 fetch 与重复通知）
+    let Some(_guard) = try_acquire_poll() else {
+        return Ok(());
+    };
     let projects = list_projects(&db)?;
     for (id, path, name) in projects {
         let _ = check_project(&db, &handle, id, path, name).await;
@@ -142,6 +146,9 @@ pub async fn check_remotes_now(state: State<'_, AppState>) -> Result<Vec<RemoteU
     let db = state.db.clone();
     let handle = state.handle.clone();
     tauri::async_runtime::spawn(async move {
+        let Some(_guard) = try_acquire_poll() else {
+            return Err("远程检查正在进行中，请稍后再试".to_string());
+        };
         let projects = list_projects(&db)?;
         let mut updates = Vec::new();
         for (id, path, name) in projects {
@@ -155,7 +162,26 @@ pub async fn check_remotes_now(state: State<'_, AppState>) -> Result<Vec<RemoteU
     .map_err(|e| e.to_string())?
 }
 
-/// 轮询间隔（settings 表，未配置用默认）
+/// 轮询互斥锁：定时任务与手动检查共用一个全局标志
+static POLLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct PollGuard;
+
+impl Drop for PollGuard {
+    fn drop(&mut self) {
+        POLLING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_acquire_poll() -> Option<PollGuard> {
+    if POLLING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        None
+    } else {
+        Some(PollGuard)
+    }
+}
+
+/// 轮询间隔（settings 表，未配置用默认；钳制到 [60s, 24h]，防止误配 0 秒造成 fetch 风暴）
 pub fn poll_interval_secs(db: &Connection) -> u64 {
     db.query_row(
         "SELECT value FROM settings WHERE key = 'poll_interval_secs'",
@@ -165,4 +191,5 @@ pub fn poll_interval_secs(db: &Connection) -> u64 {
     .ok()
     .and_then(|v| v.parse().ok())
     .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
+    .clamp(60, 86_400)
 }

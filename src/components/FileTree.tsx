@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listDir, searchFiles, type TreeNode } from "../api";
 import { useT } from "../i18n";
+import { Chevron, CollapseAllIcon } from "./Chevron";
 
 function FolderIcon({ open }: { open: boolean }) {
   return (
@@ -62,7 +63,7 @@ function FileNode({
         onClick={() => (isDir ? onToggle(node.path) : onOpen(node))}
         onContextMenu={(e) => onContextMenu(e, node)}
       >
-        <span className="tree-arrow">{isDir ? (isOpen ? "▾" : "▸") : ""}</span>
+        <span className="tree-arrow">{isDir ? <Chevron open={isOpen} size={15} /> : null}</span>
         {isDir ? (
           <span className="tree-icon">
             <FolderIcon open={isOpen} />
@@ -175,14 +176,18 @@ export function FileTree({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 外部触发刷新：重载根目录 + 全部已展开目录
+  // 外部触发刷新：重载根目录 + 全部已展开目录。
+  // 注意：expanded 必须经 ref 读取——refreshAll 若直接依赖 expanded，身份会随每次
+  // 展开/折叠变化，导致下方 effect 在每次 toggle 时都误触发整树全量刷新（清空缓存、闪烁）。
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
   const refreshAll = useCallback(() => {
     seqRef.current += 1;
     setChildrenMap(new Map());
     setLoadingDirs(new Set());
     void loadDir(projectPath, true);
-    for (const p of expanded) void loadDir(p, true);
-  }, [expanded, loadDir, projectPath]);
+    for (const p of expandedRef.current) void loadDir(p, true);
+  }, [loadDir, projectPath]);
 
   const mounted = useRef(false);
   useEffect(() => {
@@ -344,7 +349,7 @@ export function FileTree({
               setSearch("");
             }}
           >
-            ▾
+            <CollapseAllIcon />
           </button>
           <button className="icon-btn" title={t("tree.refresh")} onClick={onRefresh}>
             ⟳

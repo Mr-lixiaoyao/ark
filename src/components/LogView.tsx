@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { logClear, logGet } from "../api";
 import { useT } from "../i18n";
+import type { AskFn } from "./QuickInput";
 
 /** 底部面板的日志视图：打开时自动加载，可刷新/清空 */
-export function LogView({ active }: { active: boolean }) {
+export function LogView({ active, ask }: { active: boolean; ask: AskFn }) {
   const t = useT();
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -42,8 +43,11 @@ export function LogView({ active }: { active: boolean }) {
         <button
           className="log-btn"
           onClick={() => {
-            if (!window.confirm(t("log.clearConfirm"))) return;
-            void logClear().then(() => setContent(""));
+            void (async () => {
+              if ((await ask({ title: t("log.clearConfirm") })) === null) return;
+              await logClear();
+              setContent("");
+            })();
           }}
         >
           {t("log.clear")}

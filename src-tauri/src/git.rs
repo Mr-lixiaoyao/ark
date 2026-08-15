@@ -258,6 +258,8 @@ pub fn git_log(path: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
 pub struct BranchInfo {
     pub name: String,
     pub current: bool,
+    /// 是否为远程跟踪分支（如 origin/main）
+    pub remote: bool,
 }
 
 pub fn git_branches(path: &str) -> Result<Vec<BranchInfo>, String> {
@@ -267,16 +269,17 @@ pub fn git_branches(path: &str) -> Result<Vec<BranchInfo>, String> {
         .ok()
         .and_then(|h| h.shorthand().map(|s| s.to_string()));
     let mut out = Vec::new();
-    let branches = repo
-        .branches(Some(BranchType::Local))
-        .map_err(|e| e.to_string())?;
-    for b in branches {
-        let (branch, _) = b.map_err(|e| e.to_string())?;
-        if let Some(name) = branch.name().ok().flatten() {
-            out.push(BranchInfo {
-                name: name.to_string(),
-                current: Some(name) == head.as_deref(),
-            });
+    for bt in [BranchType::Local, BranchType::Remote] {
+        let branches = repo.branches(Some(bt)).map_err(|e| e.to_string())?;
+        for b in branches {
+            let (branch, _) = b.map_err(|e| e.to_string())?;
+            if let Some(name) = branch.name().ok().flatten() {
+                out.push(BranchInfo {
+                    name: name.to_string(),
+                    current: Some(name) == head.as_deref(),
+                    remote: bt == BranchType::Remote,
+                });
+            }
         }
     }
     out.sort_by(|a, b| b.current.cmp(&a.current).then(a.name.cmp(&b.name)));
@@ -342,16 +345,72 @@ pub fn git_commit(path: &str, message: &str) -> Result<String, String> {
     git_cli(path, &["commit", "-m", message])
 }
 
+/// git 的推送目标解析顺序：branch.<name>.remote → remote.pushDefault → 唯一远程 → origin
+fn push_target_remote(repo: &Repository, branch: &str) -> Option<String> {
+    let cfg = repo.config().ok()?;
+    if let Ok(r) = cfg.get_string(&format!("branch.{branch}.remote")) {
+        if repo.find_remote(&r).is_ok() {
+            return Some(r);
+        }
+    }
+    if let Ok(r) = cfg.get_string("remote.pushdefault") {
+        if repo.find_remote(&r).is_ok() {
+            return Some(r);
+        }
+    }
+    let remotes = repo.remotes().ok()?;
+    let names: Vec<&str> = remotes.iter().flatten().collect();
+    if names.len() == 1 {
+        return Some(names[0].to_string());
+    }
+    names.contains(&"origin").then(|| "origin".to_string())
+}
+
+/// 推送当前分支；无上游时自动 `push -u <远程> HEAD`（等价 git 的 push.autoSetupRemote，
+/// 首次推送到新远程仓库无需再手动选"推送并设置上游"）
 pub fn git_push(path: &str) -> Result<String, String> {
-    git_cli(path, &["push"])
+    let repo = open(path)?;
+    let Some(branch) = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().map(|s| s.to_string()))
+    else {
+        // detached HEAD：保持 git 原始报错
+        return git_cli(path, &["push"]);
+    };
+    let has_upstream = repo
+        .find_branch(&branch, BranchType::Local)
+        .ok()
+        .and_then(|b| b.upstream().ok())
+        .is_some();
+    if has_upstream {
+        return git_cli(path, &["push"]);
+    }
+    let Some(remote) = push_target_remote(&repo, &branch) else {
+        return Err(format!("分支 {branch} 没有上游，且仓库未配置远程，无法推送"));
+    };
+    git_cli(path, &["push", "-u", &remote, "HEAD"])
 }
 
 pub fn git_pull(path: &str) -> Result<String, String> {
     git_cli(path, &["pull"])
 }
 
+/// 切换分支：本地分支直接 switch；远程跟踪分支（origin/x）学 VSCode——
+/// 有同名本地分支则切到它，否则 `switch -c <短名> --track <远程>` 创建跟踪分支
 pub fn git_switch(path: &str, branch: &str) -> Result<String, String> {
-    git_cli(path, &["switch", branch])
+    let repo = open(path)?;
+    if repo.find_branch(branch, BranchType::Local).is_ok() {
+        return git_cli(path, &["switch", branch]);
+    }
+    if repo.find_branch(branch, BranchType::Remote).is_ok() {
+        let short = branch.split_once('/').map(|(_, rest)| rest).unwrap_or(branch);
+        if repo.find_branch(short, BranchType::Local).is_ok() {
+            return git_cli(path, &["switch", short]);
+        }
+        return git_cli(path, &["switch", "-c", short, "--track", branch]);
+    }
+    Err(format!("分支不存在：{branch}"))
 }
 
 /// 新建分支并切换过去（git switch -c）
@@ -417,9 +476,17 @@ pub fn git_set_remote_url(path: &str, name: &str, url: &str) -> Result<String, S
     git_cli(path, &["remote", "set-url", name, url])
 }
 
-/// 推送当前分支并设置上游（git push -u origin HEAD，首次推送用）
+/// 推送当前分支并设置上游（显式入口；普通"推送"在无上游时也会自动走此逻辑）
 pub fn git_push_upstream(path: &str) -> Result<String, String> {
-    git_cli(path, &["push", "-u", "origin", "HEAD"])
+    let repo = open(path)?;
+    let branch = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().map(|s| s.to_string()))
+        .ok_or_else(|| "HEAD 未指向分支，无法推送".to_string())?;
+    let remote =
+        push_target_remote(&repo, &branch).ok_or_else(|| "仓库未配置远程，无法推送".to_string())?;
+    git_cli(path, &["push", "-u", &remote, "HEAD"])
 }
 
 /// 重命名分支（git branch -m old new）
@@ -732,6 +799,60 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 无上游时普通推送应自动 push -u 建立跟踪（首次推送到新远程仓库的场景）
+    #[test]
+    fn git_push_without_upstream_auto_sets_tracking() {
+        let (dir, repo) = temp_repo();
+        let p = repo.workdir().unwrap();
+        std::fs::write(p.join("a.txt"), "v1").unwrap();
+        git_stage(&dir, &["a.txt".to_string()]).unwrap();
+        git_commit(&dir, "init").unwrap();
+        let branch = git_branches(&dir).unwrap().into_iter().next().unwrap().name;
+
+        let bare = std::env::temp_dir().join(format!(
+            "ark-git-bare-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&bare);
+        let out = Command::new("git")
+            .arg("init")
+            .arg("--bare")
+            .arg(&bare)
+            .output()
+            .expect("git init --bare 失败");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        git_add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
+        // 普通推送（无上游）应成功并建立跟踪
+        git_push(&dir).unwrap();
+
+        let repo = Repository::discover(&dir).unwrap();
+        assert!(repo
+            .find_reference(&format!("refs/remotes/origin/{branch}"))
+            .is_ok());
+        let up = repo.find_branch(&branch, BranchType::Local).unwrap().upstream();
+        assert!(up.is_ok(), "无上游时 git_push 应自动设置上游");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// 无上游且未配置远程：应给出可读错误而非 git 的原始 fatal
+    #[test]
+    fn git_push_without_remote_gives_friendly_error() {
+        let (dir, repo) = temp_repo();
+        let p = repo.workdir().unwrap();
+        std::fs::write(p.join("a.txt"), "v1").unwrap();
+        git_stage(&dir, &["a.txt".to_string()]).unwrap();
+        git_commit(&dir, "init").unwrap();
+
+        let err = git_push(&dir).unwrap_err();
+        assert!(err.contains("未配置远程"), "应给出可读错误，实际：{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

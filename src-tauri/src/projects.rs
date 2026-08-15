@@ -20,7 +20,16 @@ pub struct ProjectInfo {
     pub dirty_count: usize,
 }
 
-fn query_projects(conn: &Connection) -> Result<Vec<ProjectInfo>, String> {
+/// 数据库行（不含 git 徽标；徽标扫描是重操作，必须在 DB 锁外进行）
+struct ProjectRow {
+    id: i64,
+    path: String,
+    name: String,
+    added_at: String,
+    last_opened: Option<String>,
+}
+
+fn query_rows(conn: &Connection) -> Result<Vec<ProjectRow>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id, path, name, added_at, last_opened FROM projects \
@@ -29,49 +38,65 @@ fn query_projects(conn: &Connection) -> Result<Vec<ProjectInfo>, String> {
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
+            Ok(ProjectRow {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                name: row.get(2)?,
+                added_at: row.get(3)?,
+                last_opened: row.get(4)?,
+            })
         })
         .map_err(|e| e.to_string())?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, path, name, added_at, last_opened) = row.map_err(|e| e.to_string())?;
-        let exists = Path::new(&path).is_dir();
-        let info = git::git_info(&path);
-        out.push(ProjectInfo {
-            id,
-            path,
-            name,
-            added_at,
-            last_opened,
-            exists,
-            is_git: exists && info.is_git,
-            branch: if exists { info.branch } else { None },
-            dirty_count: if exists { info.dirty_count } else { 0 },
-        });
-    }
-    Ok(out)
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-fn find_by_id(conn: &Connection, id: i64) -> Result<ProjectInfo, String> {
-    query_projects(conn)?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "项目不存在".to_string())
+fn row_by_id(conn: &Connection, id: i64) -> Result<ProjectRow, String> {
+    conn.query_row(
+        "SELECT id, path, name, added_at, last_opened FROM projects WHERE id = ?1",
+        params![id],
+        |row| {
+            Ok(ProjectRow {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                name: row.get(2)?,
+                added_at: row.get(3)?,
+                last_opened: row.get(4)?,
+            })
+        },
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => "项目不存在".to_string(),
+        other => other.to_string(),
+    })
+}
+
+/// 行 → 前端结构：含 git 徽标扫描（重操作，调用方必须已释放 DB 锁）
+fn build_info(row: ProjectRow) -> ProjectInfo {
+    let exists = Path::new(&row.path).is_dir();
+    let info = git::git_info(&row.path);
+    ProjectInfo {
+        id: row.id,
+        path: row.path,
+        name: row.name,
+        added_at: row.added_at,
+        last_opened: row.last_opened,
+        exists,
+        is_git: exists && info.is_git,
+        branch: if exists { info.branch } else { None },
+        dirty_count: if exists { info.dirty_count } else { 0 },
+    }
 }
 
 #[tauri::command]
 pub async fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectInfo>, String> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = db.lock().map_err(|e| e.to_string())?;
-        query_projects(&conn)
+        // 先取行并释放锁，再做 git 扫描：避免持锁跑完整 status 串行化其它 DB 访问
+        let rows = {
+            let conn = db.lock().map_err(|e| e.to_string())?;
+            query_rows(&conn)?
+        };
+        Ok(rows.into_iter().map(build_info).collect())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -90,19 +115,24 @@ pub async fn add_project(state: State<'_, AppState>, path: String) -> Result<Pro
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone());
 
-        let conn = db.lock().map_err(|e| e.to_string())?;
-        // 重复添加同一路径：视为"重新打开"，仅刷新 last_opened
-        conn.execute(
-            "INSERT INTO projects (path, name, last_opened) VALUES (?1, ?2, datetime('now')) \
-             ON CONFLICT(path) DO UPDATE SET last_opened = datetime('now')",
-            params![path, name],
-        )
-        .map_err(|e| e.to_string())?;
-
-        let id: i64 = conn
-            .query_row("SELECT id FROM projects WHERE path = ?1", params![path], |r| r.get(0))
+        let id = {
+            let conn = db.lock().map_err(|e| e.to_string())?;
+            // 重复添加同一路径：视为"重新打开"，仅刷新 last_opened
+            conn.execute(
+                "INSERT INTO projects (path, name, last_opened) VALUES (?1, ?2, datetime('now')) \
+                 ON CONFLICT(path) DO UPDATE SET last_opened = datetime('now')",
+                params![path, name],
+            )
             .map_err(|e| e.to_string())?;
-        find_by_id(&conn, id)
+            conn.query_row("SELECT id FROM projects WHERE path = ?1", params![path], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+        };
+        // 锁已释放：单独查行 + git 徽标扫描（重操作不进临界区）
+        let row = {
+            let conn = db.lock().map_err(|e| e.to_string())?;
+            row_by_id(&conn, id)?
+        };
+        Ok(build_info(row))
     })
     .await
     .map_err(|e| e.to_string())?

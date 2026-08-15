@@ -1,25 +1,75 @@
+import { useEffect, useRef, useState } from "react";
+import { searchFiles, type TreeNode } from "../api";
 import { useT } from "../i18n";
 
 interface Props {
-  /** 当前项目名（居中 pill 显示）；无项目时显示 Ark */
-  projectName: string | null;
+  /** 当前项目路径（搜索范围）；无项目时搜索框禁用 */
+  projectPath: string | null;
   canBack: boolean;
   canFwd: boolean;
   onBack: () => void;
   onFwd: () => void;
-  /** 点击居中 pill：返回项目总览 */
-  onOpenHome: () => void;
+  /** 选中搜索结果：在主编辑区打开文件 */
+  onOpenFile: (node: TreeNode) => void;
   panelOpen: boolean;
   onTogglePanel: () => void;
 }
 
-/** VS Code 式顶部标题栏：前进/后退 + 居中项目名 + 右上角布局开关 */
+/** VS Code 式顶部标题栏：前进/后退 + 居中文件搜索框 + 右上角面板开关 */
 export function TitleBar(p: Props) {
   const t = useT();
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<TreeNode[]>([]);
+  const [open, setOpen] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const timerRef = useRef(0);
+  const seqRef = useRef(0);
+
+  // 防抖搜索当前项目文件
+  useEffect(() => {
+    window.clearTimeout(timerRef.current);
+    if (!p.projectPath || !query.trim()) {
+      setResults([]);
+      return;
+    }
+    timerRef.current = window.setTimeout(() => {
+      const seq = ++seqRef.current;
+      void (async () => {
+        try {
+          const r = await searchFiles(p.projectPath!, query.trim(), 12);
+          if (seqRef.current === seq) setResults(r.filter((n) => n.kind === "file"));
+        } catch {
+          /* 搜索失败静默 */
+        }
+      })();
+    }, 150);
+    return () => window.clearTimeout(timerRef.current);
+  }, [query, p.projectPath]);
+
+  // ⌘P 聚焦搜索
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const pick = (node: TreeNode) => {
+    p.onOpenFile(node);
+    setQuery("");
+    setResults([]);
+    setOpen(false);
+    inputRef.current?.blur();
+  };
+
   return (
     <div className="title-bar" data-tauri-drag-region>
-      <div className="tb-side left" data-tauri-drag-region />
-      <div className="tb-center" data-tauri-drag-region>
+      <div className="tb-side left" data-tauri-drag-region>
         <div className="tb-nav" data-tauri-drag-region>
           <button className="tb-btn" disabled={!p.canBack} onClick={p.onBack} title={t("tb.back")}>
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
@@ -32,16 +82,52 @@ export function TitleBar(p: Props) {
             </svg>
           </button>
         </div>
-        <button className="tb-pill" onClick={p.onOpenHome} title={t("tb.home")}>
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
-            <path
-              d="M2 5.5A1.5 1.5 0 0 1 3.5 4h2.6l1.4 1.6h5A1.5 1.5 0 0 1 14 7.1v4.4a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-6Z"
-              stroke="currentColor"
-              strokeWidth="1.1"
-            />
-          </svg>
-          <span className="tb-pill-text">{p.projectName ?? "Ark"}</span>
-        </button>
+      </div>
+      <div className="tb-center" data-tauri-drag-region>
+        <div className="tb-search-wrap">
+          <input
+            ref={inputRef}
+            className="tb-search"
+            placeholder={p.projectPath ? t("tb.searchPlaceholder") : t("tb.searchNoProject")}
+            disabled={!p.projectPath}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setOpen(true);
+            }}
+            onFocus={() => setOpen(true)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setOpen(false);
+                setQuery("");
+                inputRef.current?.blur();
+              } else if (e.key === "Enter" && results.length > 0) {
+                pick(results[0]);
+              }
+            }}
+          />
+          {open && query.trim() && p.projectPath && (
+            <div className="tb-search-popup">
+              {results.length === 0 ? (
+                <div className="tb-search-empty">{t("tb.noResults")}</div>
+              ) : (
+                results.map((n) => (
+                  <button
+                    key={n.path}
+                    className="tb-search-item"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      pick(n);
+                    }}
+                  >
+                    <span className="tb-search-name">{n.name}</span>
+                    <span className="tb-search-dir">{n.path.slice(0, n.path.length - n.name.length - 1)}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
       </div>
       <div className="tb-side right" data-tauri-drag-region>
         <button

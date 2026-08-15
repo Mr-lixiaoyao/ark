@@ -4,11 +4,13 @@ mod git;
 mod logger;
 mod poller;
 mod projects;
+mod secrets;
 mod settings;
 mod storage;
 mod terminal;
 mod watcher;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +20,8 @@ use tauri::{AppHandle, Emitter, Manager};
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub handle: AppHandle,
+    /// 前端是否已挂载（就绪后关窗才交给前端做未保存确认，避免前端未就绪时无法退出）
+    pub ui_ready: AtomicBool,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -41,6 +45,7 @@ pub fn run() {
             app.manage(AppState {
                 db: db.clone(),
                 handle: handle.clone(),
+                ui_ready: AtomicBool::new(false),
             });
             app.manage(logger::init_logger(&data_dir));
             logger::log(&app.state::<logger::LoggerState>(), "info", "app", "Ark 启动");
@@ -81,9 +86,11 @@ pub fn run() {
                     if first {
                         first = false;
                     } else {
-                        let secs = poller::poll_interval_secs(
-                            &poll_db.lock().map_err(|_| ()).unwrap_or_else(|_| unreachable!()),
-                        );
+                        // DB 锁被毒化时兜底用默认间隔，绝不让轮询任务 panic 停摆
+                        let secs = poll_db
+                            .lock()
+                            .map(|conn| poller::poll_interval_secs(&conn))
+                            .unwrap_or(poller::DEFAULT_POLL_INTERVAL_SECS);
                         tokio::time::sleep(Duration::from_secs(secs)).await;
                     }
                     let _ = poller::poll_once(poll_db.clone(), poll_handle.clone()).await;
@@ -91,6 +98,20 @@ pub fn run() {
             });
 
             Ok(())
+        })
+        // 关窗保护：前端就绪后，关窗（Cmd+Q / 关闭按钮）先 prevent 并通知前端做未保存确认；
+        // 前端确认后调用 app_close 真正销毁窗口。前端未就绪时直接放行，避免卡死无法退出。
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let ready = window
+                    .state::<AppState>()
+                    .ui_ready
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if ready {
+                    api.prevent_close();
+                    let _ = window.emit("close://requested", ());
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             projects::list_projects,
@@ -139,7 +160,28 @@ pub fn run() {
             poller::check_remotes_now,
             settings::get_setting,
             settings::set_setting,
+            secrets::secret_get,
+            secrets::secret_set,
+            secrets::secret_delete,
+            ui_ready,
+            app_close,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// 前端挂载完成通知（关窗保护依赖它）
+#[tauri::command]
+fn ui_ready(state: tauri::State<'_, AppState>) {
+    state
+        .ui_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// 前端确认退出后真正销毁窗口（destroy 不触发 CloseRequested，避免死循环）
+#[tauri::command]
+fn app_close(handle: AppHandle) {
+    if let Some(w) = handle.get_webview_window("main") {
+        let _ = w.destroy();
+    }
 }

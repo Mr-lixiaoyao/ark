@@ -167,7 +167,8 @@ body {
   justify-content: flex-end;
 }
 .tb-center {
-  flex: 0 0 auto;
+  flex: 0 1 460px;
+  min-width: 200px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -204,33 +205,87 @@ body {
   opacity: 0.35;
   cursor: default;
 }
-.tb-pill {
-  flex: 0 1 460px;
-  height: 26px;
-  min-width: 140px;
+/* VSCode 式顶部搜索框（居中，替代原来的项目名 pill） */
+.tb-search-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 0 14px;
+}
+.tb-search {
+  width: 100%;
+  height: 26px;
+  padding: 0 10px;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
   border-radius: 8px;
-  color: var(--fg-secondary);
+  color: var(--fg);
   font-size: 12px;
   font-family: inherit;
-  cursor: pointer;
-  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  outline: none;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
 }
-.tb-pill:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
+.tb-search:focus {
+  background: var(--bg-elevated);
   border-color: var(--border-strong);
 }
-.tb-pill-text {
+.tb-search:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.tb-search-popup {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 300;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+  padding: 4px;
+  max-height: 320px;
+  overflow-y: auto;
+  animation: modal-in 0.12s ease;
+}
+.tb-search-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--fg);
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tb-search-item:hover {
+  background: var(--bg-hover);
+}
+.tb-search-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.tb-search-dir {
+  margin-left: auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+.tb-search-empty {
+  padding: 8px;
+  font-size: 12px;
+  color: var(--fg-muted);
+  text-align: center;
 }
 /* 在 macOS overlay title bar 下给红绿灯留出左侧空间 */
 body[data-platform="macos"] .title-bar {
@@ -1198,6 +1253,39 @@ body[data-platform="macos"] .title-bar {
   color: var(--fg-muted);
   text-transform: uppercase;
 }
+/* Git 状态区头部：标题 + 右侧拉取/推送快捷操作 */
+.ov-git-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ov-git-actions {
+  display: flex;
+  gap: 6px;
+}
+.ov-git-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.ov-git-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+.ov-git-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .overview-stats {
   display: flex;
   gap: 8px;
@@ -1645,6 +1733,7 @@ body[data-platform="macos"] .title-bar {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
   padding: 6px;
   min-width: 220px;
+  max-width: 380px;
   max-height: 340px;
   overflow-y: auto;
 }
@@ -1683,6 +1772,120 @@ body[data-platform="macos"] .title-bar {
   font-size: 12px;
   color: var(--fg-muted);
   text-align: center;
+}
+/* 分支选择弹层：平铺分支列表（不能嵌套 Select——.status-popup 的 overflow 会裁掉浮层） */
+.status-branch-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.status-branch-item:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.status-branch-item.current {
+  color: var(--fg);
+  font-weight: 500;
+}
+.status-branch-check {
+  width: 15px;
+  flex: 0 0 15px;
+  color: var(--green);
+  font-size: 11px;
+  text-align: center;
+}
+.status-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status-branch-group {
+  padding: 6px 8px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+/* ---------- 顶部询问弹层（VSCode 式输入框/确认框，替代不可用的 window.prompt/confirm） ---------- */
+.qi-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+.qi-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 490;
+  pointer-events: auto;
+}
+.qi-box {
+  position: relative;
+  z-index: 501;
+  pointer-events: auto;
+  margin-top: 56px;
+  align-self: flex-start;
+  width: 460px;
+  max-width: calc(100vw - 40px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  animation: modal-in 0.14s cubic-bezier(0.34, 1.2, 0.64, 1);
+}
+.qi-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  word-break: break-all;
+}
+.qi-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.qi-label {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.qi-input {
+  width: 100%;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--fg);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+.qi-input:focus {
+  border-color: var(--fg-muted);
+}
+.qi-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 /* ---------- 设置弹窗文本输入 ---------- */
