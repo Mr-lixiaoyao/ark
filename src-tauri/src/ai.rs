@@ -26,7 +26,11 @@ pub async fn generate_commit_message(
     path: String,
 ) -> Result<String, String> {
     logger::log(&logger, "info", "ai", "生成提交信息请求");
-    let diff = git_diff_staged(&path)?;
+    // git CLI 是阻塞调用，放入线程池，避免卡住 async 运行时
+    let diff_path = path.clone();
+    let diff = tauri::async_runtime::spawn_blocking(move || git_diff_staged(&diff_path))
+        .await
+        .map_err(|e| e.to_string())??;
     if diff.trim().is_empty() {
         return Err("没有已暂存的变更，请先暂存文件".into());
     }
@@ -34,18 +38,34 @@ pub async fn generate_commit_message(
     let db = state.db.clone();
     let (base_url, api_key, model) = tauri::async_runtime::spawn_blocking(move || {
         let conn = db.lock().map_err(|e| e.to_string())?;
+        // API Key 优先读系统钥匙串（设置界面写入的位置）；旧版明文存在 DB 时兜底。
+        // 钥匙串读取失败也回落 DB，与前端"keychain 不可用继续用 DB"的策略保持一致。
+        let key = crate::secrets::read_secret("ai_api_key")
+            .ok()
+            .flatten()
+            .or_else(|| get_setting(&conn, "ai_api_key"))
+            .filter(|k| !k.trim().is_empty());
         Ok::<_, String>((
             get_setting(&conn, "ai_base_url").unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
-            get_setting(&conn, "ai_api_key"),
+            key,
             get_setting(&conn, "ai_model").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
         ))
     })
     .await
     .map_err(|e| e.to_string())??;
 
+    if let Some(k) = &api_key {
+        logger::log(&logger, "info", "ai", &format!("已找到 API Key（{} 字符）", k.chars().count()));
+    } else {
+        logger::log(&logger, "error", "ai", "钥匙串与数据库均未找到 ai_api_key");
+    }
     let api_key = api_key.ok_or_else(|| "未配置 AI API Key（设置 → AI 提交信息）".to_string())?;
 
-    let client = reqwest::Client::new();
+    // 超时保护：AI 服务挂死时不能让 ✨ 按钮永久 busy
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let resp = client
         .post(&url)

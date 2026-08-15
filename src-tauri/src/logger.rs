@@ -81,6 +81,17 @@ pub async fn log_get(state: State<'_, LoggerState>) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
         let mut content = String::new();
         f.read_to_string(&mut content).map_err(|e| e.to_string())?;
+        // 实现尾部 2000 行截断（此前注释这么说但实际返回全文件）
+        const MAX_LINES: usize = 2000;
+        let total = content.lines().count();
+        if total > MAX_LINES {
+            let keep: Vec<&str> = content
+                .lines()
+                .skip(total - MAX_LINES)
+                .collect();
+            let truncated = format!("…（已省略前 {} 行）\n", total - MAX_LINES);
+            return Ok(truncated + &keep.join("\n"));
+        }
         Ok(content)
     })
     .await

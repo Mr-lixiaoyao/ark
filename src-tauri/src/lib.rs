@@ -55,13 +55,17 @@ pub fn run() {
                 sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             });
 
-            // 文件变化监听：watcher 回调 -> 通道 -> 后台任务 300ms 批量 emit 到前端
-            let (fs_tx, fs_rx) = std::sync::mpsc::channel::<String>();
+            // 文件变化监听：watcher 回调 -> 通道 -> 后台任务 300ms 批量 emit 到前端。
+            // 有界通道（2048）：高频变更（npm install/cargo build）时消费端跟不上也不会
+            // 无限堆内存，满时丢弃的事件由下次 list_dir 全量读取兜底
+            let (fs_tx, fs_rx) = std::sync::mpsc::sync_channel::<String>(2048);
             app.manage(watcher::WatcherState {
                 tx: fs_tx,
                 watcher: std::sync::Mutex::new(None),
             });
-            tauri::async_runtime::spawn(async move {
+            // recv_timeout 是同步阻塞调用：跑在 async 任务里会永久占用一个 Tokio
+            // worker 线程，必须放 spawn_blocking
+            tauri::async_runtime::spawn_blocking(move || {
                 let mut pending: Vec<String> = Vec::new();
                 loop {
                     match fs_rx.recv_timeout(Duration::from_millis(300)) {
@@ -181,6 +185,11 @@ fn ui_ready(state: tauri::State<'_, AppState>) {
 /// 前端确认退出后真正销毁窗口（destroy 不触发 CloseRequested，避免死循环）
 #[tauri::command]
 fn app_close(handle: AppHandle) {
+    // 退出前主动回收终端子进程：依赖 Drop 的 SIGHUP 顺序不保证，
+    // 不 kill 的话强制退出时可能残留 shell 进程
+    if let Some(term) = handle.try_state::<terminal::TerminalState>() {
+        terminal::kill_all(&term);
+    }
     if let Some(w) = handle.get_webview_window("main") {
         let _ = w.destroy();
     }

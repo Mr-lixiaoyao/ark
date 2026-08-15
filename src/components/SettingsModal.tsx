@@ -1,3 +1,4 @@
+import { memo, useEffect } from "react";
 import { Select } from "./Select";
 import { useT, type Lang } from "../i18n";
 
@@ -81,16 +82,27 @@ function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; la
   );
 }
 
-export function SettingsModal({ open, settings, onClose, onChange }: Props) {
+export const SettingsModal = memo(function SettingsModal({ open, settings, onClose, onChange }: Props) {
   const t = useT();
+  // Esc 关闭（hook 需在 early return 之前无条件调用）
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
   if (!open) return null;
   return (
     <div className="modal-mask" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label={t("set.title")} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <span className="modal-title">{t("set.title")}</span>
-          <button className="icon-btn" title={t("set.close")} onClick={onClose}>
-            ×
+          <button className="icon-btn" title={t("set.close")} aria-label={t("set.close")} onClick={onClose}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M6 6l12 12M18 6 6 18" />
+            </svg>
           </button>
         </div>
 
@@ -258,4 +270,4 @@ export function SettingsModal({ open, settings, onClose, onChange }: Props) {
       </div>
     </div>
   );
-}
+});

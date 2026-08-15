@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { ProjectInfo } from "../api";
 import { FolderIcon } from "./Sidebar";
@@ -14,6 +15,31 @@ interface Props {
   onRemove: (p: ProjectInfo) => void;
 }
 
+const stroke = {
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.6,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+};
+
+const PlusIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M12 5v14M5 12h14" />
+  </svg>
+);
+const RevealIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M7 17 17 7" />
+    <path d="M8 7h9v9" />
+  </svg>
+);
+const CloseIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M6 6l12 12M18 6 6 18" />
+  </svg>
+);
+
 function subText(
   p: ProjectInfo,
   t: (k: string, v?: Record<string, string | number>) => string,
@@ -25,7 +51,7 @@ function subText(
   return parts.join(" · ");
 }
 
-export function ProjectList({
+export const ProjectList = memo(function ProjectList({
   projects,
   selectedId,
   busy,
@@ -40,8 +66,8 @@ export function ProjectList({
     <>
       <div className="side-section">
         <span className="side-section-label">{t("proj.section")}</span>
-        <button className="icon-btn" title={t("proj.add")} onClick={onAdd}>
-          ＋
+        <button className="icon-btn" title={t("proj.add")} aria-label={t("proj.add")} onClick={onAdd}>
+          <PlusIcon />
         </button>
       </div>
       <div className="sidebar-body">
@@ -60,8 +86,17 @@ export function ProjectList({
             <div
               key={p.id}
               className={`project-card ${p.id === selectedId ? "selected" : ""}`}
+              role="button"
+              tabIndex={0}
+              aria-pressed={p.id === selectedId}
               onClick={() => onSelect(p)}
               onDoubleClick={() => onOpen(p)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onSelect(p);
+                }
+              }}
               title={`${p.path}\n${t("proj.cardTitle")}`}
             >
               <div className="project-row">
@@ -78,22 +113,24 @@ export function ProjectList({
                   <button
                     className="icon-btn"
                     title={t("tree.reveal")}
+                    aria-label={t("tree.reveal")}
                     onClick={(e) => {
                       e.stopPropagation();
                       void revealItemInDir(p.path);
                     }}
                   >
-                    ↗
+                    <RevealIcon />
                   </button>
                   <button
                     className="icon-btn danger"
                     title={t("proj.removeTitle")}
+                    aria-label={t("proj.removeTitle")}
                     onClick={(e) => {
                       e.stopPropagation();
                       onRemove(p);
                     }}
                   >
-                    ×
+                    <CloseIcon />
                   </button>
                 </span>
               </div>
@@ -108,4 +145,4 @@ export function ProjectList({
       </div>
     </>
   );
-}
+});

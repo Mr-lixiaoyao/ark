@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { gitLog, gitPull, gitPush, gitStatus, type GitLogEntry, type GitStatus, type ProjectInfo } from "../api";
+import { gitLog, gitPull, gitPush, gitPushUpstream, gitStatus, type GitLogEntry, type GitStatus, type ProjectInfo } from "../api";
+import type { AskFn } from "./QuickInput";
 import { useT } from "../i18n";
 
 const stroke = {
@@ -55,9 +56,11 @@ interface Props {
   onToast: (msg: string) => void;
   /** 拉取/推送等操作完成后刷新徽标与文件树（App 提供） */
   onGitChanged?: () => void;
+  /** 顶部询问弹层（发布分支引导用；Tauri macOS 无 window.prompt/confirm） */
+  ask: AskFn;
 }
 
-export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged }: Props) {
+export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged, ask }: Props) {
   const t = useT();
   const KIND_LABEL: Record<string, string> = {
     added: t("git.kindAdded"),
@@ -76,6 +79,26 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged
   /// 总览页直接拉取/推送（不必进入项目）；完成后刷新状态、最近提交与徽标
   const doOp = async (kind: "pull" | "push") => {
     if (!project || !project.is_git || op) return;
+    if (kind === "push" && status?.branch && !status.upstream_configured) {
+      // 分支尚未发布：VSCode 式引导确认，而不是静默设置默认上游
+      const ok = await ask({
+        title: t("git.publishPrompt", { branch: status.branch }),
+        okText: t("git.publish"),
+      });
+      if (ok === null) return;
+      try {
+        setOp(kind);
+        const out = await gitPushUpstream(project.path);
+        onToast(`${t("git.pushUpstreamDone")}${out ? ` — ${out}` : ""}`);
+        await load();
+        onGitChanged?.();
+      } catch (e) {
+        onToast(String(e));
+      } finally {
+        setOp(null);
+      }
+      return;
+    }
     try {
       setOp(kind);
       const out = kind === "pull" ? await gitPull(project.path) : await gitPush(project.path);
@@ -89,15 +112,20 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged
     }
   };
 
+  // 只用原始值做依赖：project 对象身份随徽标刷新变化，若依赖整个对象会导致
+  // 每次徽标刷新都重查状态并整页闪"加载中"
+  const projectPath = project?.path ?? null;
+  const isGit = project?.is_git ?? false;
+
   const load = useCallback(async () => {
-    if (!project || !project.is_git) {
+    if (!projectPath || !isGit) {
       setStatus(null);
       setLogs(null);
       return;
     }
     try {
       setLoading(true);
-      const [st, lg] = await Promise.all([gitStatus(project.path), gitLog(project.path, 8)]);
+      const [st, lg] = await Promise.all([gitStatus(projectPath), gitLog(projectPath, 8)]);
       setStatus(st);
       setLogs(lg);
     } catch (e) {
@@ -107,7 +135,7 @@ export function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged
     } finally {
       setLoading(false);
     }
-  }, [project, onToast]);
+  }, [projectPath, isGit, onToast]);
 
   useEffect(() => {
     void load();

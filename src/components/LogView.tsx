@@ -1,23 +1,36 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { logClear, logGet } from "../api";
 import { useT } from "../i18n";
 import type { AskFn } from "./QuickInput";
 
 /** 底部面板的日志视图：打开时自动加载，可刷新/清空 */
-export function LogView({ active, ask }: { active: boolean; ask: AskFn }) {
+export const LogView = memo(function LogView({ active, ask }: { active: boolean; ask: AskFn }) {
   const t = useT();
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
+  const seqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++seqRef.current;
     try {
       setLoading(true);
-      setContent(await logGet());
+      const raw = await logGet();
+      if (seq !== seqRef.current) return; // 过期响应丢弃
+      // 只渲染末尾 64KB：日志文件上限约 1MB，全量塞进 <pre> 会明显卡顿
+      const MAX = 64 * 1024;
+      let text = raw;
+      if (raw.length > MAX) {
+        const cut = raw.slice(raw.length - MAX);
+        const nl = cut.indexOf("\n");
+        text = nl >= 0 ? cut.slice(nl + 1) : cut; // 对齐到整行
+      }
+      setContent(text);
     } catch {
+      if (seq !== seqRef.current) return;
       setContent("");
     } finally {
-      setLoading(false);
+      if (seq === seqRef.current) setLoading(false);
     }
   }, []);
 
@@ -58,4 +71,4 @@ export function LogView({ active, ask }: { active: boolean; ask: AskFn }) {
       </pre>
     </div>
   );
-}
+});

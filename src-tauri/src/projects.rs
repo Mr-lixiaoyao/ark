@@ -96,7 +96,16 @@ pub async fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectInfo
             let conn = db.lock().map_err(|e| e.to_string())?;
             query_rows(&conn)?
         };
-        Ok(rows.into_iter().map(build_info).collect())
+        // 并行扫描：build_info 内是全仓 status（重 IO），串行时 20 个大仓库可阻塞
+        // 十几秒；thread::scope 并行各项目互不依赖
+        let infos: Vec<ProjectInfo> = std::thread::scope(|s| {
+            let handles: Vec<_> = rows
+                .into_iter()
+                .map(|row| s.spawn(|| build_info(row)))
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        Ok(infos)
     })
     .await
     .map_err(|e| e.to_string())?

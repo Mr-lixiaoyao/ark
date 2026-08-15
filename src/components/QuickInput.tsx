@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { useT } from "../i18n";
 
 export interface AskField {
@@ -26,7 +26,7 @@ interface Props {
 }
 
 /** VSCode 式顶部居中输入框/确认框。注意：Tauri macOS 的 window.prompt/confirm 不可用（wry 未实现 JS 对话框代理），所有交互式询问都走这里 */
-export function QuickInput({ config, onResolve }: Props) {
+export const QuickInput = memo(function QuickInput({ config, onResolve }: Props) {
   const t = useT();
   const inputsRef = useRef<(HTMLInputElement | null)[]>([]);
   const boxRef = useRef<HTMLFormElement>(null);
@@ -36,21 +36,59 @@ export function QuickInput({ config, onResolve }: Props) {
     if (config && !config.fields) boxRef.current?.focus();
   }, [config]);
 
+  // 组件常驻挂载，连续两次表单询问会复用同一批 <input> DOM，
+  // defaultValue 不会重新生效：这里在 config 变化时显式重置为初始值并聚焦首字段
+  useEffect(() => {
+    if (!config?.fields) return;
+    config.fields.forEach((f, i) => {
+      const el = inputsRef.current[i];
+      if (el) el.value = f.initial ?? "";
+    });
+    inputsRef.current[0]?.focus();
+    inputsRef.current[0]?.select();
+  }, [config]);
+
   if (!config) return null;
 
   const cancel = () => onResolve(null);
   const submit = () => onResolve((config.fields ?? []).map((_, i) => inputsRef.current[i]?.value ?? ""));
 
+  /// focus trap：Tab 循环限制在弹层内，避免焦点跑到遮罩后面的主界面
+  const trapTab = (e: React.KeyboardEvent) => {
+    if (e.key !== "Tab") return;
+    const box = boxRef.current;
+    if (!box) return;
+    const focusables = box.querySelectorAll<HTMLElement>('input, button, [tabindex]:not([tabindex="-1"])');
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
   return (
-    <div className="qi-layer" onKeyDown={(e) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        cancel();
-      } else if (e.key === "Enter" && !config.fields) {
-        e.preventDefault();
-        submit();
-      }
-    }}>
+    <div
+      className="qi-layer"
+      role="dialog"
+      aria-modal="true"
+      aria-label={config.title}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          cancel();
+        } else if (e.key === "Enter" && !config.fields) {
+          e.preventDefault();
+          submit();
+        } else {
+          trapTab(e);
+        }
+      }}
+    >
       <div className="qi-mask" onClick={cancel} />
       <form
         ref={boxRef}
@@ -87,4 +125,4 @@ export function QuickInput({ config, onResolve }: Props) {
       </form>
     </div>
   );
-}
+});

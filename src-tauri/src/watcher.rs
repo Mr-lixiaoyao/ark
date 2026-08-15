@@ -9,7 +9,8 @@ use crate::logger::{self, LoggerState};
 
 /// watcher 状态：当前监听器 + 事件通道（后台任务批量 emit 到前端）
 pub struct WatcherState {
-    pub tx: mpsc::Sender<String>,
+    /// 有界通道：高频变更时满则丢弃（下次 list_dir 兜底），不在内存无限堆积
+    pub tx: mpsc::SyncSender<String>,
     pub watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
@@ -49,10 +50,14 @@ pub async fn watch_project(
     logger: State<'_, LoggerState>,
     path: String,
 ) -> Result<(), String> {
-    let mut guard = state.watcher.lock().map_err(|e| e.to_string())?;
-    *guard = None; // drop 旧监听器
+    // 仅在锁内 drop 旧监听器并取所需句柄：创建 watcher 与递归 watch 对大目录
+    // 可能耗时数百毫秒，不能在临界区内做（阻塞其他 watch_project 调用与 async 线程）
+    let tx = {
+        let mut guard = state.watcher.lock().map_err(|e| e.to_string())?;
+        *guard = None; // drop 旧监听器
+        state.tx.clone()
+    };
 
-    let tx = state.tx.clone();
     let log_path = logger.path.clone();
     let log_lock = logger.lock.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
@@ -61,7 +66,8 @@ pub async fn watch_project(
                 if is_ignored(&p) {
                     continue;
                 }
-                let _ = tx.send(p.to_string_lossy().into_owned());
+                // try_send：通道满（2048）时丢弃事件，靠下次全量读取兜底
+                let _ = tx.try_send(p.to_string_lossy().into_owned());
             }
         }
         Err(e) => {
@@ -73,7 +79,14 @@ pub async fn watch_project(
     watcher
         .watch(Path::new(&path), RecursiveMode::Recursive)
         .map_err(|e| format!("无法监听目录：{e}"))?;
-    *guard = Some(watcher);
+
+    {
+        // 创建完成后短暂加锁存入。期间若用户极速切换项目，后一次 watch_project
+        // 会先 drop 掉这里还没来得及存入的旧 watcher？不会——drop 发生在前一段
+        // 临界区，本段存入的是本次新建的 watcher，顺序仍然正确（最后一次调用胜出）
+        let mut guard = state.watcher.lock().map_err(|e| e.to_string())?;
+        *guard = Some(watcher);
+    }
     logger::log(&logger, "info", "watcher", &format!("开始监听：{path}"));
     Ok(())
 }

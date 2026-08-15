@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use git2::{BranchType, Repository, Status};
 use serde::Serialize;
@@ -69,6 +71,9 @@ pub struct GitStatus {
     pub is_git: bool,
     pub branch: Option<String>,
     pub upstream: Option<String>,
+    /// 是否真正配置了跟踪（branch.<name>.remote + merge）；upstream 字段带 origin/<branch>
+    /// 兜底仅供展示，发布引导必须用这个字段，避免"有远程引用但未配置跟踪"时误判
+    pub upstream_configured: bool,
     pub ahead: usize,
     pub behind: usize,
     pub conflicts: usize,
@@ -113,6 +118,13 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
         },
         _ => (None, 0, 0),
     };
+
+    let upstream_configured = branch.as_deref().map_or(false, |name| {
+        repo.find_branch(name, BranchType::Local)
+            .ok()
+            .and_then(|b| b.upstream().ok())
+            .is_some()
+    });
 
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true);
@@ -169,6 +181,7 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
         is_git: true,
         branch,
         upstream,
+        upstream_configured,
         ahead,
         behind,
         conflicts,
@@ -307,12 +320,43 @@ pub fn behind_count(path: &str) -> Result<(Option<String>, usize, Option<String>
 // 写操作与网络操作（系统 git CLI，复用 keychain/SSH 凭据）
 // =====================================================================
 
-fn git_cli(path: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
+/// 网络操作超时：push/pull/fetch 可能因 SSH 挂起永久阻塞，超时后强制中止
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn git_cmd(path: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(path)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat");
+    // 清理可能劫持仓库定位/配置的环境变量（direnv、git worktree 等工具会设置），
+    // 确保 git -C <path> 一定操作目标仓库
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
+fn read_pipe<R: Read>(mut r: R) -> Vec<u8> {
+    let mut v = Vec::new();
+    let _ = r.read_to_end(&mut v);
+    v
+}
+
+/// 普通 git CLI（本地读/写，无超时）
+fn git_cli(path: &str, args: &[&str]) -> Result<String, String> {
+    let out = git_cmd(path, args)
         .output()
         .map_err(|e| format!("无法执行 git：{e}"))?;
     let text = format!(
@@ -329,13 +373,61 @@ fn git_cli(path: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// 带超时的 git CLI：网络操作（push/pull/fetch）用，SSH 挂起时到点 kill 并报错
+fn git_cli_timeout(path: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut cmd = git_cmd(path, args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("无法执行 git：{e}"))?;
+    let stdout = child.stdout.take().expect("stdout 已 piped");
+    let stderr = child.stderr.take().expect("stderr 已 piped");
+    // 用独立线程读管道，避免子进程输出填满管道缓冲导致死锁
+    let out_t = std::thread::spawn(move || read_pipe(stdout));
+    let err_t = std::thread::spawn(move || read_pipe(stderr));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_t.join();
+                let _ = err_t.join();
+                return Err(format!("git 操作超时（超过 {} 秒已中止）", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("git 进程异常：{e}")),
+        }
+    };
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_t.join().unwrap_or_default()),
+        String::from_utf8_lossy(&err_t.join().unwrap_or_default())
+    )
+    .trim()
+    .to_string();
+    if status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
 pub fn git_stage(path: &str, files: &[String]) -> Result<String, String> {
+    if files.is_empty() {
+        return Err("未选择任何文件".to_string());
+    }
     let mut args = vec!["add", "--"];
     args.extend(files.iter().map(|s| s.as_str()));
     git_cli(path, &args)
 }
 
 pub fn git_unstage(path: &str, files: &[String]) -> Result<String, String> {
+    // 空 pathspec 的 `git reset HEAD --` 会清空整个暂存区（破坏性），必须前置拦截
+    if files.is_empty() {
+        return Err("未选择任何文件".to_string());
+    }
     let mut args = vec!["reset", "HEAD", "--"];
     args.extend(files.iter().map(|s| s.as_str()));
     git_cli(path, &args)
@@ -366,8 +458,8 @@ fn push_target_remote(repo: &Repository, branch: &str) -> Option<String> {
     names.contains(&"origin").then(|| "origin".to_string())
 }
 
-/// 推送当前分支；无上游时自动 `push -u <远程> HEAD`（等价 git 的 push.autoSetupRemote，
-/// 首次推送到新远程仓库无需再手动选"推送并设置上游"）
+/// 推送当前分支。无上游时前端会弹"发布分支"确认框走 git_push_upstream；
+/// 这里兜底返回可读错误，避免把 git 的原始 fatal 直接甩给用户
 pub fn git_push(path: &str) -> Result<String, String> {
     let repo = open(path)?;
     let Some(branch) = repo
@@ -376,7 +468,7 @@ pub fn git_push(path: &str) -> Result<String, String> {
         .and_then(|h| h.shorthand().map(|s| s.to_string()))
     else {
         // detached HEAD：保持 git 原始报错
-        return git_cli(path, &["push"]);
+        return git_cli_timeout(path, &["push"], NETWORK_TIMEOUT);
     };
     let has_upstream = repo
         .find_branch(&branch, BranchType::Local)
@@ -384,16 +476,16 @@ pub fn git_push(path: &str) -> Result<String, String> {
         .and_then(|b| b.upstream().ok())
         .is_some();
     if has_upstream {
-        return git_cli(path, &["push"]);
+        return git_cli_timeout(path, &["push"], NETWORK_TIMEOUT);
     }
-    let Some(remote) = push_target_remote(&repo, &branch) else {
+    if push_target_remote(&repo, &branch).is_none() {
         return Err(format!("分支 {branch} 没有上游，且仓库未配置远程，无法推送"));
-    };
-    git_cli(path, &["push", "-u", &remote, "HEAD"])
+    }
+    Err(format!("分支 {branch} 没有上游，请先发布（推送并设置上游）"))
 }
 
 pub fn git_pull(path: &str) -> Result<String, String> {
-    git_cli(path, &["pull"])
+    git_cli_timeout(path, &["pull"], NETWORK_TIMEOUT)
 }
 
 /// 切换分支：本地分支直接 switch；远程跟踪分支（origin/x）学 VSCode——
@@ -429,7 +521,7 @@ pub fn git_undo_commit(path: &str) -> Result<String, String> {
 }
 
 pub fn git_fetch(path: &str) -> Result<String, String> {
-    git_cli(path, &["fetch", "--all", "--prune"])
+    git_cli_timeout(path, &["fetch", "--all", "--prune"], NETWORK_TIMEOUT)
 }
 
 // =====================================================================
@@ -476,7 +568,7 @@ pub fn git_set_remote_url(path: &str, name: &str, url: &str) -> Result<String, S
     git_cli(path, &["remote", "set-url", name, url])
 }
 
-/// 推送当前分支并设置上游（显式入口；普通"推送"在无上游时也会自动走此逻辑）
+/// 推送当前分支并设置上游（"发布分支"引导确认后调用）
 pub fn git_push_upstream(path: &str) -> Result<String, String> {
     let repo = open(path)?;
     let branch = repo
@@ -486,7 +578,7 @@ pub fn git_push_upstream(path: &str) -> Result<String, String> {
         .ok_or_else(|| "HEAD 未指向分支，无法推送".to_string())?;
     let remote =
         push_target_remote(&repo, &branch).ok_or_else(|| "仓库未配置远程，无法推送".to_string())?;
-    git_cli(path, &["push", "-u", &remote, "HEAD"])
+    git_cli_timeout(path, &["push", "-u", &remote, "HEAD"], NETWORK_TIMEOUT)
 }
 
 /// 重命名分支（git branch -m old new）
@@ -504,11 +596,37 @@ pub fn git_diff_staged(path: &str) -> Result<String, String> {
     })
 }
 
-/// 放弃工作区修改（git restore -- files）
+/// 放弃工作区修改：已跟踪文件走 git restore，未跟踪文件走 git clean -f。
+/// `git restore -- <未跟踪文件>` 会报 pathspec 不匹配导致整批失败，必须分开处理。
 pub fn git_discard(path: &str, files: &[String]) -> Result<String, String> {
-    let mut args = vec!["restore", "--"];
-    args.extend(files.iter().map(|s| s.as_str()));
-    git_cli(path, &args)
+    if files.is_empty() {
+        return Err("未选择任何文件".to_string());
+    }
+    let repo = open(path)?;
+    let index = repo.index().map_err(|e| e.to_string())?;
+    let tracked: Vec<String> = files
+        .iter()
+        .filter(|f| index.get_path(Path::new(f), 0).is_some())
+        .cloned()
+        .collect();
+    let untracked: Vec<&String> = files.iter().filter(|f| !tracked.contains(f)).collect();
+
+    let mut out = String::new();
+    if !tracked.is_empty() {
+        let mut args = vec!["restore", "--"];
+        args.extend(tracked.iter().map(|s| s.as_str()));
+        out.push_str(&git_cli(path, &args)?);
+    }
+    if !untracked.is_empty() {
+        let mut args = vec!["clean", "-f", "-d", "--"];
+        args.extend(untracked.iter().map(|s| s.as_str()));
+        let r = git_cli(path, &args)?;
+        if !out.is_empty() && !r.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&r);
+    }
+    Ok(out)
 }
 
 // =====================================================================
@@ -801,15 +919,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bare);
     }
 
-    /// 无上游时普通推送应自动 push -u 建立跟踪（首次推送到新远程仓库的场景）
+    /// 无上游时普通推送应给出引导错误（前端据此弹"发布分支"确认框，而不是自动设置默认值）
     #[test]
-    fn git_push_without_upstream_auto_sets_tracking() {
+    fn git_push_without_upstream_gives_guidance_error() {
         let (dir, repo) = temp_repo();
         let p = repo.workdir().unwrap();
         std::fs::write(p.join("a.txt"), "v1").unwrap();
         git_stage(&dir, &["a.txt".to_string()]).unwrap();
         git_commit(&dir, "init").unwrap();
-        let branch = git_branches(&dir).unwrap().into_iter().next().unwrap().name;
 
         let bare = std::env::temp_dir().join(format!(
             "ark-git-bare-{}-{}",
@@ -826,15 +943,10 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
         git_add_remote(&dir, "origin", bare.to_str().unwrap()).unwrap();
-        // 普通推送（无上游）应成功并建立跟踪
-        git_push(&dir).unwrap();
-
-        let repo = Repository::discover(&dir).unwrap();
-        assert!(repo
-            .find_reference(&format!("refs/remotes/origin/{branch}"))
-            .is_ok());
-        let up = repo.find_branch(&branch, BranchType::Local).unwrap().upstream();
-        assert!(up.is_ok(), "无上游时 git_push 应自动设置上游");
+        // 普通推送（无上游）不应静默设置上游，而是给出引导错误
+        let err = git_push(&dir).unwrap_err();
+        assert!(err.contains("没有上游"), "应提示没有上游，实际：{err}");
+        assert!(err.contains("发布"), "应引导发布分支，实际：{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);

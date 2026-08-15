@@ -1,8 +1,42 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listDir, searchFiles, type TreeNode } from "../api";
 import { useT } from "../i18n";
 import { Chevron, CollapseAllIcon } from "./Chevron";
+
+const stroke = {
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.6,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+};
+
+const NewFileIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z" />
+    <path d="M14 3v6h6" />
+    <path d="M12 12v6M9 15h6" />
+  </svg>
+);
+const NewFolderIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M20 20a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 4.9A2 2 0 0 0 7.93 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2Z" />
+    <path d="M12 11v6M9 14h6" />
+  </svg>
+);
+const RevealIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M7 17 17 7" />
+    <path d="M8 7h9v9" />
+  </svg>
+);
+const RefreshIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+    <path d="M21 3v6h-6" />
+  </svg>
+);
 
 function FolderIcon({ open }: { open: boolean }) {
   return (
@@ -30,7 +64,8 @@ interface MenuState {
   node: TreeNode | null; // null = 项目根
 }
 
-function FileNode({
+/** 树节点：memo 化——同层其他目录加载/展开时，未受影响的节点跳过重渲染 */
+const FileNode = memo(function FileNode({
   node,
   depth,
   expanded,
@@ -59,8 +94,18 @@ function FileNode({
       <div
         className={`tree-node ${isDir ? "tree-dir" : "tree-file"}`}
         style={{ paddingLeft: depth * 14 + 8 }}
+        role="button"
+        tabIndex={0}
+        aria-expanded={isDir ? isOpen : undefined}
         title={node.path}
         onClick={() => (isDir ? onToggle(node.path) : onOpen(node))}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            if (isDir) onToggle(node.path);
+            else onOpen(node);
+          }
+        }}
         onContextMenu={(e) => onContextMenu(e, node)}
       >
         <span className="tree-arrow">{isDir ? <Chevron open={isOpen} size={15} /> : null}</span>
@@ -96,9 +141,9 @@ function FileNode({
         ))}
     </>
   );
-}
+});
 
-export function FileTree({
+export const FileTree = memo(function FileTree({
   projectName,
   projectPath,
   refreshKey,
@@ -198,21 +243,27 @@ export function FileTree({
     refreshAll();
   }, [refreshKey, refreshAll]);
 
-  const toggle = (path: string) => {
-    const isOpen = expanded.has(path);
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (isOpen) {
-        next.delete(path);
-      } else {
-        next.add(path);
+  // toggle/openMenu 用 useCallback + ref 读取最新状态：身份稳定（FileNode memo 生效），
+  // 且不会因渲染闭包过期读到旧 expanded/childrenMap
+  const childrenMapRef = useRef(childrenMap);
+  childrenMapRef.current = childrenMap;
+  const loadingDirsRef = useRef(loadingDirs);
+  loadingDirsRef.current = loadingDirs;
+  const toggle = useCallback(
+    (path: string) => {
+      const isOpen = expandedRef.current.has(path);
+      setExpanded((prev) => {
+        const next = new Set(prev);
+        if (isOpen) next.delete(path);
+        else next.add(path);
+        return next;
+      });
+      if (!isOpen && !childrenMapRef.current.has(path) && !loadingDirsRef.current.has(path)) {
+        void loadDir(path, false);
       }
-      return next;
-    });
-    if (!isOpen && !childrenMap.has(path) && !loadingDirs.has(path)) {
-      void loadDir(path, false);
-    }
-  };
+    },
+    [loadDir],
+  );
 
   // 文件名搜索：走后端遍历（懒加载树的查找入口），250ms 防抖
   useEffect(() => {
@@ -250,11 +301,11 @@ export function FileTree({
     };
   }, []);
 
-  const openMenu = (e: React.MouseEvent, node: TreeNode | null) => {
+  const openMenu = useCallback((e: React.MouseEvent, node: TreeNode | null) => {
     e.preventDefault();
     e.stopPropagation();
     setMenu({ x: e.clientX, y: e.clientY, node });
-  };
+  }, []);
 
   // 预构建菜单项（避免 JSX 内联闭包的 null 收窄问题）
   const menuItems: { label: string; onClick: () => void }[] = [];
@@ -332,18 +383,19 @@ export function FileTree({
           {projectName}
         </span>
         <div className="sidebar-actions">
-          <button className="icon-btn" title={t("tree.newFile")} onClick={() => onNewFile(projectPath)}>
-            ＋
+          <button className="icon-btn" title={t("tree.newFile")} aria-label={t("tree.newFile")} onClick={() => onNewFile(projectPath)}>
+            <NewFileIcon />
           </button>
-          <button className="icon-btn" title={t("tree.newFolder")} onClick={() => onNewDir(projectPath)}>
-            ＋/
+          <button className="icon-btn" title={t("tree.newFolder")} aria-label={t("tree.newFolder")} onClick={() => onNewDir(projectPath)}>
+            <NewFolderIcon />
           </button>
-          <button className="icon-btn" title={t("tree.reveal")} onClick={() => void revealItemInDir(projectPath)}>
-            ↗
+          <button className="icon-btn" title={t("tree.reveal")} aria-label={t("tree.reveal")} onClick={() => void revealItemInDir(projectPath)}>
+            <RevealIcon />
           </button>
           <button
             className="icon-btn"
             title={t("tree.collapseAll")}
+            aria-label={t("tree.collapseAll")}
             onClick={() => {
               setExpanded(new Set());
               setSearch("");
@@ -351,8 +403,8 @@ export function FileTree({
           >
             <CollapseAllIcon />
           </button>
-          <button className="icon-btn" title={t("tree.refresh")} onClick={onRefresh}>
-            ⟳
+          <button className="icon-btn" title={t("tree.refresh")} aria-label={t("tree.refresh")} onClick={onRefresh}>
+            <RefreshIcon />
           </button>
         </div>
       </div>
@@ -368,10 +420,12 @@ export function FileTree({
         {body}
       </div>
       {menu && (
-        <div className="ctx-menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
+        <div className="ctx-menu" role="menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
           {menuItems.map((item) => (
-            <div
+            <button
               key={item.label}
+              type="button"
+              role="menuitem"
               className="ctx-item"
               onClick={(e) => {
                 e.stopPropagation();
@@ -380,10 +434,10 @@ export function FileTree({
               }}
             >
               {item.label}
-            </div>
+            </button>
           ))}
         </div>
       )}
     </div>
   );
-}
+});

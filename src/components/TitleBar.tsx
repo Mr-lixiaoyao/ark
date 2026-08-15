@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { searchFiles, type TreeNode } from "../api";
 import { useT } from "../i18n";
 
@@ -16,7 +16,7 @@ interface Props {
 }
 
 /** VS Code 式顶部标题栏：前进/后退 + 居中文件搜索框 + 右上角面板开关 */
-export function TitleBar(p: Props) {
+export const TitleBar = memo(function TitleBar(p: Props) {
   const t = useT();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<TreeNode[]>([]);
@@ -144,4 +144,4 @@ export function TitleBar(p: Props) {
       </div>
     </div>
   );
-}
+});

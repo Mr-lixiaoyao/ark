@@ -36,13 +36,15 @@ pub struct FileContent {
 struct StatusCache {
     root: PathBuf,
     at: Instant,
-    map: HashMap<String, String>,
+    /// Arc 包裹：大仓库着色图可能有上万条目，命中时 clone 整个 HashMap 是 O(n)，
+    /// clone Arc 只是引用计数 +1
+    map: std::sync::Arc<HashMap<String, String>>,
 }
 
 static STATUS_CACHE: OnceLock<Mutex<Option<StatusCache>>> = OnceLock::new();
 
 /// 带 TTL 的 git 状态着色缓存；force 时跳过缓存重新全仓扫描
-fn status_map_cached(root: &Path, force: bool) -> HashMap<String, String> {
+fn status_map_cached(root: &Path, force: bool) -> std::sync::Arc<HashMap<String, String>> {
     let guard = STATUS_CACHE.get().and_then(|m| m.lock().ok());
     if let Some(g) = guard.as_ref() {
         if !force {
@@ -53,7 +55,7 @@ fn status_map_cached(root: &Path, force: bool) -> HashMap<String, String> {
             }
         }
     }
-    let map = crate::git::status_map(root.to_string_lossy().as_ref());
+    let map = std::sync::Arc::new(crate::git::status_map(root.to_string_lossy().as_ref()));
     if let Some(mut g) = guard {
         *g = Some(StatusCache {
             root: root.to_path_buf(),

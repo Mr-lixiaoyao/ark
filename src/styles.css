@@ -764,10 +764,12 @@ body[data-platform="macos"] .title-bar {
   background: var(--bg-hover);
 }
 .tree-arrow {
-  width: 12px;
-  flex: 0 0 12px;
+  width: 16px;
+  flex: 0 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--fg-muted);
-  font-size: 10px;
 }
 .tree-icon {
   display: flex;
@@ -932,6 +934,11 @@ body[data-platform="macos"] .title-bar {
   flex: 1;
   min-height: 0;
 }
+/* 编辑器槽：常驻挂载的每个标签占一个槽，非活动 display:none 保留实例状态 */
+.editor-slot {
+  height: 100%;
+  min-height: 0;
+}
 
 /* ---------- 变更视图（侧栏，Source Control 风格） ---------- */
 .git-view {
@@ -971,44 +978,137 @@ body[data-platform="macos"] .title-bar {
   color: var(--red);
 }
 .gv-commit {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
   padding: 4px 12px 10px;
   border-bottom: 1px solid var(--border);
 }
+/* 提交输入卡片：输入框 + 操作行合为一体，聚焦时整卡高亮 */
+.gv-commit-box {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.gv-commit-box:focus-within {
+  border-color: var(--fg-muted);
+  box-shadow: var(--shadow-sm);
+}
 .git-commit-msg {
   width: 100%;
+  min-width: 0;
   box-sizing: border-box;
-  height: 64px;
-  background: var(--bg-elevated);
+  height: 56px;
+  background: transparent;
   color: var(--fg);
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  padding: 8px 10px;
+  border: none;
+  border-radius: 0;
+  padding: 8px 10px 4px;
   font-size: 12px;
   font-family: inherit;
   resize: none;
   outline: none;
-  transition: border-color 0.15s ease;
 }
-.git-commit-msg:focus {
-  border-color: var(--fg-muted);
+.git-commit-msg::placeholder {
+  color: var(--fg-muted);
 }
-.gv-commit-row {
+.gv-commit-bar {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
+  gap: 4px;
+  padding: 2px 6px 6px;
 }
-.gv-commit-btn {
+/* 提交拆分按钮：通栏，主区域提交、▾ 打开下拉；禁用时灰底弱化（VSCode 风格） */
+.gv-commit-split-btn {
+  position: relative;
+  display: flex;
   flex: 1;
-  padding: 6px 8px;
+  align-items: stretch;
+  background: var(--accent);
+  border-radius: var(--radius-sm);
+  transition: background-color 0.15s ease;
+}
+.gv-commit-split-btn.disabled {
+  background: var(--bg-active);
+}
+.gv-commit-split-btn.disabled .gv-commit-main,
+.gv-commit-split-btn.disabled .gv-commit-caret {
+  color: var(--fg-muted);
+}
+.gv-commit-split-btn.disabled .gv-commit-divider {
+  background: var(--fg-muted);
+}
+.gv-commit-main {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--accent-fg);
+  padding: 6px 14px;
   font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  border-top-left-radius: var(--radius-sm);
+  border-bottom-left-radius: var(--radius-sm);
+}
+.gv-commit-main:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.gv-commit-divider {
+  width: 1px;
+  background: var(--accent-fg);
+  opacity: 0.3;
+  margin: 5px 0;
+}
+.gv-commit-caret {
+  border: none;
+  background: transparent;
+  color: var(--accent-fg);
+  padding: 0 9px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  border-top-right-radius: var(--radius-sm);
+  border-bottom-right-radius: var(--radius-sm);
+}
+.gv-commit-caret:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.gv-commit-main:disabled,
+.gv-commit-caret:disabled {
+  cursor: default;
+}
+.gv-commit-caret svg {
+  transition: transform 0.15s ease;
+}
+.gv-commit-caret.open svg {
+  transform: rotate(180deg);
+}
+.gv-commit-menu {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  right: 0;
+  z-index: 200;
+  min-width: 170px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  animation: modal-in 0.14s cubic-bezier(0.34, 1.2, 0.64, 1);
 }
 .ai-btn {
-  font-size: 15px;
-  line-height: 1;
+  flex: 0 0 auto;
+  color: var(--fg-muted);
+}
+.ai-btn:hover:not(:disabled) {
+  color: var(--fg);
 }
 .ai-btn:disabled {
   opacity: 0.5;
@@ -1970,11 +2070,40 @@ body[data-platform="macos"] .title-bar {
 .gv-group-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 8px 4px 2px;
+  gap: 2px;
+  padding: 6px 4px;
+  cursor: pointer;
+  user-select: none;
+  border-radius: var(--radius-sm);
+  transition: background-color 0.12s ease;
+}
+.gv-group-head:hover {
+  background: var(--bg-hover);
 }
 .gv-group-head .gv-group {
+  flex: 1;
   padding: 0;
+}
+.gv-group-chevron {
+  width: 16px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+/* 通用折叠箭头：展开旋转 90°，颜色随悬浮变亮 */
+.chevron {
+  flex: 0 0 auto;
+  display: inline-flex;
+  color: var(--fg-muted);
+  transition: transform 0.12s ease, color 0.12s ease;
+}
+.chevron.open {
+  transform: rotate(90deg);
+}
+.tree-node:hover .chevron,
+.gv-group-head:hover .chevron {
+  color: var(--fg);
 }
 .gv-group-actions {
   display: flex;

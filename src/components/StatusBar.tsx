@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   gitBranches,
   gitSwitchBranch,
@@ -13,11 +13,19 @@ interface Props {
   onGitChanged: () => void;
 }
 
-export function StatusBar({ project, onToast, onGitChanged }: Props) {
+export const StatusBar = memo(function StatusBar({ project, onToast, onGitChanged }: Props) {
   const t = useT();
   const [branchPicker, setBranchPicker] = useState(false);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
   const [busy, setBusy] = useState(false);
+  const projectPath = project?.path ?? null;
+
+  // 切换项目：关闭弹层并清空旧项目的分支列表（避免显示/切换到别的仓库的分支）
+  useEffect(() => {
+    setBranchPicker(false);
+    setBranches([]);
+    setBusy(false);
+  }, [projectPath]);
 
   const openBranchPicker = async () => {
     if (!project) return;
@@ -48,6 +56,14 @@ export function StatusBar({ project, onToast, onGitChanged }: Props) {
     }
   };
 
+  // 分支排序：当前分支置顶，其余按字母序（后端返回顺序不保证稳定）
+  const sortedLocal = branches
+    .filter((b) => !b.remote)
+    .sort((a, b) => Number(b.current) - Number(a.current) || a.name.localeCompare(b.name));
+  const sortedRemote = branches
+    .filter((b) => b.remote)
+    .sort((a, b) => a.name.localeCompare(b.name));
+
   return (
     <div className="status-bar">
       <span className="status-left">
@@ -70,38 +86,34 @@ export function StatusBar({ project, onToast, onGitChanged }: Props) {
                       <div className="status-popup-empty">{t("status.noBranches")}</div>
                     ) : (
                       <>
-                        {branches.some((b) => !b.remote) && (
+                        {sortedLocal.length > 0 && (
                           <>
                             <div className="status-branch-group">{t("status.localBranches")}</div>
-                            {branches
-                              .filter((b) => !b.remote)
-                              .map((b) => (
-                                <button
-                                  key={b.name}
-                                  className={`status-branch-item ${b.current ? "current" : ""}`}
-                                  onClick={() => void switchBranch(b.name)}
-                                >
-                                  <span className="status-branch-check">{b.current ? "✓" : ""}</span>
-                                  <span className="status-branch-name">{b.name}</span>
-                                </button>
-                              ))}
+                            {sortedLocal.map((b) => (
+                              <button
+                                key={b.name}
+                                className={`status-branch-item ${b.current ? "current" : ""}`}
+                                onClick={() => void switchBranch(b.name)}
+                              >
+                                <span className="status-branch-check">{b.current ? "✓" : ""}</span>
+                                <span className="status-branch-name">{b.name}</span>
+                              </button>
+                            ))}
                           </>
                         )}
-                        {branches.some((b) => b.remote) && (
+                        {sortedRemote.length > 0 && (
                           <>
                             <div className="status-branch-group">{t("status.remoteBranches")}</div>
-                            {branches
-                              .filter((b) => b.remote)
-                              .map((b) => (
-                                <button
-                                  key={b.name}
-                                  className="status-branch-item"
-                                  onClick={() => void switchBranch(b.name)}
-                                >
-                                  <span className="status-branch-check" />
-                                  <span className="status-branch-name">{b.name}</span>
-                                </button>
-                              ))}
+                            {sortedRemote.map((b) => (
+                              <button
+                                key={b.name}
+                                className="status-branch-item"
+                                onClick={() => void switchBranch(b.name)}
+                              >
+                                <span className="status-branch-check" />
+                                <span className="status-branch-name">{b.name}</span>
+                              </button>
+                            ))}
                           </>
                         )}
                       </>
@@ -124,4 +136,4 @@ export function StatusBar({ project, onToast, onGitChanged }: Props) {
       </span>
     </div>
   );
-}
+});

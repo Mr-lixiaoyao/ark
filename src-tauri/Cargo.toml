@@ -37,4 +37,12 @@ portable-pty = "0.8"
 reqwest = { version = "0.13", features = ["json"] }
 # 日志时间戳（锁文件已有同版本，无新增依赖）
 chrono = "0.4"
-keyring = "3"
+
+# keyring v3 不带平台 feature 时会静默用内存 mock 存储（写"成功"但不落盘），
+# 必须按目标平台启用原生后端
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service"] }

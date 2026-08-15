@@ -26,6 +26,7 @@ import {
 } from "../api";
 import { useT } from "../i18n";
 import type { AskFn } from "./QuickInput";
+import { Chevron } from "./Chevron";
 
 const stroke = {
   fill: "none",
@@ -67,6 +68,21 @@ const MoreIcon = () => (
 const PencilIcon = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
     <path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+  </svg>
+);
+const SparkleIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <path d="M8 1.2 9.4 6.6 14.8 8 9.4 9.4 8 14.8 6.6 9.4 1.2 8 6.6 6.6Z" />
+  </svg>
+);
+const ChevronDownIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M4 6l4 4 4-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+const CheckIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M3 8.5 6.5 12 13 4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
@@ -149,14 +165,20 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
   const [commitMsg, setCommitMsg] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [commitMenuOpen, setCommitMenuOpen] = useState(false);
   const [logs, setLogs] = useState<GitLogEntry[] | null>(null);
   const [remotes, setRemotes] = useState<GitRemote[] | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const commitMenuRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef<string | null>(null);
   const setBusyBoth = (v: string | null) => {
     busyRef.current = v;
     setBusy(v);
   };
+  // 分组折叠状态（暂存/更改/最近提交/远程仓库），默认全部展开
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const groupOpen = (key: string) => !collapsed[key];
+  const toggleGroup = (key: string) => setCollapsed((c) => ({ ...c, [key]: !c[key] }));
 
   // 点击别处关闭 ⋯ 菜单
   useEffect(() => {
@@ -168,28 +190,45 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
     return () => window.removeEventListener("mousedown", close);
   }, [menuOpen]);
 
+  // 点击别处关闭提交模式下拉
+  useEffect(() => {
+    if (!commitMenuOpen) return;
+    const close = (e: MouseEvent) => {
+      if (commitMenuRef.current && !commitMenuRef.current.contains(e.target as Node)) {
+        setCommitMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", close);
+    return () => window.removeEventListener("mousedown", close);
+  }, [commitMenuOpen]);
+
+  // 只用原始值做依赖：project 对象身份会随徽标刷新变化，若依赖整个对象会导致
+  // 每次刷新都重置面板（清空正在输入的提交信息）并重复加载
+  const projectPath = project?.path ?? null;
+  const isGit = project?.is_git ?? false;
+
   const loadStatus = useCallback(async () => {
-    if (!project?.is_git) return;
+    if (!projectPath || !isGit) return;
     try {
       setLoading(true);
-      setStatus(await gitStatus(project.path));
+      setStatus(await gitStatus(projectPath));
     } catch (e) {
       onToast(String(e));
     } finally {
       setLoading(false);
     }
-  }, [project, onToast]);
+  }, [projectPath, isGit, onToast]);
 
-  // 选中项目 / 项目 git 状态变化时刷新
+  // 切换项目时重置面板状态
   useEffect(() => {
     setStatus(null);
     setCommitMsg("");
     setLogs(null);
     setRemotes(null);
-    if (project?.is_git) {
+    if (isGit) {
       void loadStatus();
     }
-  }, [project?.id, project?.is_git, loadStatus]);
+  }, [projectPath, isGit, loadStatus]);
 
   const refreshAll = async () => {
     await loadStatus();
@@ -264,13 +303,57 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
     }
   };
 
-  const doCommit = async () => {
+  /** 提交：mode = commit（仅提交）/ push（提交并推送）/ sync（提交并同步 = 拉取 + 推送） */
+  const doCommit = async (mode: "commit" | "push" | "sync" = "commit") => {
     if (!project || !commitMsg.trim()) return;
+    setCommitMenuOpen(false);
+    // VSCode 式行为：无暂存变更时不静默禁用，而是询问是否自动暂存全部后提交
+    if (staged.length === 0) {
+      if (!status || status.files.length === 0) {
+        onToast(t("git.noChanges"));
+        return;
+      }
+      const ok = await ask({ title: t("git.autoStagePrompt"), okText: t("git.autoStageOk") });
+      if (ok === null) return;
+      try {
+        setBusyBoth("stage");
+        await gitStage(project.path, status.files.map((f) => f.path));
+      } catch (e) {
+        onToast(String(e));
+        return;
+      } finally {
+        setBusyBoth(null);
+      }
+    }
     try {
       setBusyBoth("commit");
       const out = await gitCommit(project.path, commitMsg.trim());
       setCommitMsg("");
-      onToast(`${t("git.committed")}${out ? `：${out}` : ""}`);
+      let suffix = "";
+      if (mode !== "commit") {
+        const branch = status?.branch;
+        const configured = !!status?.upstream_configured;
+        if (mode === "sync" && configured) {
+          const pull = await gitPull(project.path);
+          suffix += `${t("git.pullDone")}${pull ? `：${pull}` : ""}`;
+          if (suffix) suffix += " · ";
+        }
+        if (branch && !configured) {
+          // 分支尚未发布：确认后推送并设置上游
+          const ok = await ask({ title: t("git.publishPrompt", { branch }), okText: t("git.publish") });
+          if (ok === null) {
+            onToast(`${t("git.committed")}${out ? `：${out}` : ""}`);
+            await refreshAll();
+            return;
+          }
+          const push = await gitPushUpstream(project.path);
+          suffix += `${t("git.pushUpstreamDone")}${push ? `：${push}` : ""}`;
+        } else {
+          const push = await gitPush(project.path);
+          suffix += `${t("git.pushDone")}${push ? `：${push}` : ""}`;
+        }
+      }
+      onToast(`${t("git.committed")}${out ? `：${out}` : ""}${suffix ? ` — ${suffix}` : ""}`);
       await refreshAll();
     } catch (e) {
       onToast(String(e));
@@ -295,13 +378,37 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
     }
   };
 
+  /** 发布未跟踪分支：VSCode 式引导确认，不静默设置默认上游。返回 true 表示已处理（完成或用户取消） */
+  const publishBranch = async (kind: string): Promise<boolean> => {
+    if (!project) return true;
+    const branch = status?.branch;
+    if (!branch || status?.upstream_configured) return false;
+    const ok = await ask({
+      title: t("git.publishPrompt", { branch }),
+      okText: t("git.publish"),
+    });
+    if (ok === null) return true; // 用户取消，终止操作
+    try {
+      setBusyBoth(kind);
+      const push = await gitPushUpstream(project.path);
+      onToast(`${t("git.pushUpstreamDone")}${push ? ` — ${push}` : ""}`);
+      await refreshAll();
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setBusyBoth(null);
+    }
+    return true;
+  };
+
   const doSync = async () => {
     if (!project) return;
     setMenuOpen(false);
+    // 分支尚未发布：确认后仅推送并设置上游（跳过拉取）
+    if (await publishBranch("sync")) return;
     try {
       setBusyBoth("sync");
-      // 分支尚无上游时跳过拉取，直接推送（后端会自动设置上游）
-      const pull = status?.upstream ? await gitPull(project.path) : "";
+      const pull = await gitPull(project.path);
       const push = await gitPush(project.path);
       onToast(`${t("status.syncDone")}${pull ? ` — ${t("status.pullPart", { msg: pull })}` : ""}${push ? ` — ${t("status.pushPart", { msg: push })}` : ""}`);
       await refreshAll();
@@ -310,6 +417,14 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
     } finally {
       setBusyBoth(null);
     }
+  };
+
+  const doPush = async () => {
+    if (!project) return;
+    setMenuOpen(false);
+    // 分支尚未发布：VSCode 式确认后推送并设置上游
+    if (await publishBranch("push")) return;
+    await run("push", () => gitPush(project.path), t("git.pushDone"));
   };
 
   const doCreateBranch = async () => {
@@ -486,6 +601,8 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
 
   const staged = status?.files.filter((f) => f.staged) ?? [];
   const unstaged = status?.files.filter((f) => !f.staged) ?? [];
+  // 有任意变更即可点击提交（无暂存时走自动暂存确认），完全无变更才禁用
+  const canCommit = staged.length > 0 || unstaged.length > 0;
 
   if (!project) {
     return <div className="sidebar-hint gv-empty">{t("git.selectProject")}</div>;
@@ -525,7 +642,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                 <button
                   className="gv-menu-item"
                   disabled={busy !== null}
-                  onClick={() => void run("push", () => gitPush(project.path), t("git.pushDone"))}
+                  onClick={() => void doPush()}
                 >
                   {t("git.push")}
                 </button>
@@ -584,31 +701,63 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
       </div>
 
       <div className="gv-commit">
-        <textarea
-          className="git-commit-msg"
-          placeholder={t("git.commitPlaceholder")}
-          value={commitMsg}
-          onChange={(e) => setCommitMsg(e.target.value)}
-          onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") void doCommit();
-          }}
-        />
-        <div className="gv-commit-row">
-          <button
-            className="icon-btn ai-btn"
-            title={t("git.aiGen")}
-            onClick={() => void doGenerate()}
-            disabled={busy !== null}
-          >
-            ✨
-          </button>
-          <button
-            className="btn primary gv-commit-btn"
-            onClick={() => void doCommit()}
-            disabled={busy !== null || !commitMsg.trim() || staged.length === 0}
-          >
-            {busy === "commit" ? t("git.committing") : staged.length > 0 ? t("git.commitCount", { n: staged.length }) : t("git.commit")}
-          </button>
+        <div className="gv-commit-box">
+          <textarea
+            className="git-commit-msg"
+            placeholder={t("git.commitPlaceholder", { branch: status?.branch ?? "main" })}
+            value={commitMsg}
+            onChange={(e) => setCommitMsg(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") void doCommit();
+            }}
+          />
+          <div className="gv-commit-bar">
+            <button
+              className="icon-btn ai-btn"
+              title={t("git.aiGen")}
+              onClick={() => void doGenerate()}
+              disabled={busy !== null}
+            >
+              <SparkleIcon />
+            </button>
+            <div
+              className={`gv-commit-split-btn ${busy !== null || !commitMsg.trim() || !canCommit ? "disabled" : ""}`}
+              ref={commitMenuRef}
+            >
+              <button
+                className="gv-commit-main"
+                onClick={() => void doCommit("commit")}
+                disabled={busy !== null || !commitMsg.trim() || !canCommit}
+              >
+                <CheckIcon />
+                <span>
+                  {busy === "commit" ? t("git.committing") : staged.length > 0 ? t("git.commitCount", { n: staged.length }) : t("git.commit")}
+                </span>
+              </button>
+              <span className="gv-commit-divider" />
+              <button
+                className={`gv-commit-caret ${commitMenuOpen ? "open" : ""}`}
+                title={t("git.commitMore")}
+                disabled={busy !== null || !commitMsg.trim() || !canCommit}
+                onClick={() => setCommitMenuOpen((o) => !o)}
+              >
+                <ChevronDownIcon />
+              </button>
+              {commitMenuOpen && (
+                <div className="gv-commit-menu">
+                  <button className="gv-menu-item" onClick={() => void doCommit("commit")}>
+                    {t("git.commit")}
+                  </button>
+                  <button className="gv-menu-item" onClick={() => void doCommit("sync")}>
+                    {t("git.commitSync")}
+                  </button>
+                  <button className="gv-menu-item" onClick={() => void doCommit("push")}>
+                    {t("git.commitPush")}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -623,9 +772,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
           <>
             {staged.length > 0 && (
               <>
-                <div className="gv-group-head">
+                <div className="gv-group-head" onClick={() => toggleGroup("staged")}>
+                  <Chevron open={groupOpen("staged")} size={15} />
                   <span className="gv-group">{t("git.stagedGroup", { n: staged.length })}</span>
-                  <span className="gv-group-actions">
+                  <span className="gv-group-actions" onClick={(e) => e.stopPropagation()}>
                     <button
                       className="icon-btn"
                       title={t("git.unstageAll")}
@@ -636,7 +786,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                     </button>
                   </span>
                 </div>
-                {staged.map((f) => (
+                {groupOpen("staged") && staged.map((f) => (
                   <FileRow
                     key={`s-${f.path}`}
                     f={f}
@@ -650,9 +800,10 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
             )}
             {unstaged.length > 0 && (
               <>
-                <div className="gv-group-head">
+                <div className="gv-group-head" onClick={() => toggleGroup("changes")}>
+                  <Chevron open={groupOpen("changes")} size={15} />
                   <span className="gv-group">{t("git.changesGroup", { n: unstaged.length })}</span>
-                  <span className="gv-group-actions">
+                  <span className="gv-group-actions" onClick={(e) => e.stopPropagation()}>
                     <button
                       className="icon-btn"
                       title={t("git.stageAll")}
@@ -676,7 +827,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                     </button>
                   </span>
                 </div>
-                {unstaged.map((f) => (
+                {groupOpen("changes") && unstaged.map((f) => (
                   <FileRow
                     key={`u-${f.path}`}
                     f={f}
@@ -690,8 +841,11 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
             )}
             {logs && (
               <div className="gv-log">
-                <div className="gv-group">{t("git.recent")}</div>
-                {logs.length === 0 ? (
+                <div className="gv-group-head" onClick={() => toggleGroup("log")}>
+                  <Chevron open={groupOpen("log")} size={15} />
+                  <span className="gv-group">{t("git.recent")}</span>
+                </div>
+                {groupOpen("log") && (logs.length === 0 ? (
                   <div className="sidebar-hint">{t("git.noCommits")}</div>
                 ) : (
                   logs.map((l) => (
@@ -701,14 +855,15 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                       <span className="git-log-meta">{l.author}</span>
                     </div>
                   ))
-                )}
+                ))}
               </div>
             )}
             {remotes && (
               <div className="gv-remotes">
-                <div className="gv-group-head">
+                <div className="gv-group-head" onClick={() => toggleGroup("remotes")}>
+                  <Chevron open={groupOpen("remotes")} size={15} />
                   <span className="gv-group">{t("git.remotesTitle", { n: remotes.length })}</span>
-                  <span className="gv-group-actions">
+                  <span className="gv-group-actions" onClick={(e) => e.stopPropagation()}>
                     <button
                       className="icon-btn"
                       title={t("git.addRemote")}
@@ -719,7 +874,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                     </button>
                   </span>
                 </div>
-                {remotes.length === 0 ? (
+                {groupOpen("remotes") && (remotes.length === 0 ? (
                   <div className="sidebar-hint">{t("git.remotesEmpty")}</div>
                 ) : (
                   remotes.map((r) => (
@@ -750,7 +905,7 @@ export function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Pr
                       </span>
                     </div>
                   ))
-                )}
+                ))}
               </div>
             )}
           </>

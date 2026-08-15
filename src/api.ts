@@ -38,6 +38,7 @@ export interface GitStatus {
   is_git: boolean;
   branch: string | null;
   upstream: string | null;
+  upstream_configured: boolean;
   ahead: number;
   behind: number;
   conflicts: number;
@@ -139,3 +140,12 @@ export const logAdd = (level: string, source: string, message: string) =>
   invoke<void>("log_add", { level, source, message });
 export const logGet = () => invoke<string>("log_get");
 export const logClear = () => invoke<void>("log_clear");
+
+// 系统 keychain 机密存取（AI API Key）
+export const secretGet = (key: string) => invoke<string | null>("secret_get", { key });
+export const secretSet = (key: string, value: string) => invoke<void>("secret_set", { key, value });
+export const secretDelete = (key: string) => invoke<void>("secret_delete", { key });
+
+// 关窗保护：前端挂载完成通知 + 确认退出后销毁窗口
+export const uiReady = () => invoke<void>("ui_ready");
+export const appClose = () => invoke<void>("app_close");

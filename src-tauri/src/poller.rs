@@ -127,16 +127,57 @@ async fn check_project(
     }))
 }
 
+/// 并行检查全部项目（有界并发 4）：串行 fetch 时单个项目最多 120s 超时，
+/// N 个项目最坏 N×2min，期间互斥锁被占、手动检查被拒。失败项目记日志不中断。
+async fn check_all(db: Arc<Mutex<Connection>>, handle: AppHandle) -> Vec<RemoteUpdate> {
+    let projects = match list_projects(&db) {
+        Ok(p) => p,
+        Err(e) => {
+            logger::log(&handle.state::<LoggerState>(), "error", "poller", &format!("读取项目列表失败：{e}"));
+            return Vec::new();
+        }
+    };
+    const CONCURRENCY: usize = 4;
+    let mut updates = Vec::new();
+    for chunk in projects.chunks(CONCURRENCY) {
+        let mut handles = Vec::new();
+        for (id, path, name) in chunk.iter().cloned() {
+            let db = db.clone();
+            let h = handle.clone();
+            let name_for_log = name.clone();
+            handles.push(tauri::async_runtime::spawn(
+                async move { (name_for_log, check_project(&db, &h, id, path, name).await) },
+            ));
+        }
+        for h in handles {
+            match h.await {
+                Ok((_, Ok(Some(u)))) => updates.push(u),
+                Ok((name, Err(e))) => logger::log(
+                    &handle.state::<LoggerState>(),
+                    "warn",
+                    "poller",
+                    &format!("检查失败：{name}：{e}"),
+                ),
+                Ok(_) => {} // Ok(None)：该项目无远程更新，正常
+                Err(e) => logger::log(
+                    &handle.state::<LoggerState>(),
+                    "warn",
+                    "poller",
+                    &format!("检查任务异常：{e}"),
+                ),
+            }
+        }
+    }
+    updates
+}
+
 /// 全量轮询一轮（启动时 + 定时任务 + 手动触发共用）
 pub async fn poll_once(db: Arc<Mutex<Connection>>, handle: AppHandle) -> Result<(), String> {
     // 与手动"立即检查"互斥：已有检查在跑时跳过本轮（避免双倍 fetch 与重复通知）
     let Some(_guard) = try_acquire_poll() else {
         return Ok(());
     };
-    let projects = list_projects(&db)?;
-    for (id, path, name) in projects {
-        let _ = check_project(&db, &handle, id, path, name).await;
-    }
+    check_all(db, handle).await;
     Ok(())
 }
 
@@ -149,14 +190,7 @@ pub async fn check_remotes_now(state: State<'_, AppState>) -> Result<Vec<RemoteU
         let Some(_guard) = try_acquire_poll() else {
             return Err("远程检查正在进行中，请稍后再试".to_string());
         };
-        let projects = list_projects(&db)?;
-        let mut updates = Vec::new();
-        for (id, path, name) in projects {
-            if let Ok(Some(update)) = check_project(&db, &handle, id, path, name).await {
-                updates.push(update);
-            }
-        }
-        Ok(updates)
+        Ok(check_all(db, handle).await)
     })
     .await
     .map_err(|e| e.to_string())?

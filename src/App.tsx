@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listen } from "@tauri-apps/api/event";
 import {
   addProject,
+  appClose,
   checkRemotesNow,
   createDir,
   createFile,
@@ -16,8 +17,12 @@ import {
   readFile,
   removeProject,
   renamePath,
+  secretDelete,
+  secretGet,
+  secretSet,
   setSetting,
   touchProject,
+  uiReady,
   watchProject,
   writeFile,
   type ProjectInfo,
@@ -27,7 +32,11 @@ import { Sidebar, type View } from "./components/Sidebar";
 import { ProjectList } from "./components/ProjectList";
 import { ProjectOverview } from "./components/ProjectOverview";
 import { FileTree } from "./components/FileTree";
-import { EditorArea, type Tab } from "./components/EditorArea";
+import type { Tab } from "./components/EditorArea";
+// 编辑器区（含 Monaco ~4MB）懒加载：项目总览/列表秒开，首次打开文件时才拉取
+const EditorArea = lazy(() =>
+  import("./components/EditorArea").then((m) => ({ default: m.EditorArea })),
+);
 import { GitPanel } from "./components/GitPanel";
 import { LogView } from "./components/LogView";
 import { SettingsModal, DEFAULT_SETTINGS, type AppSettings } from "./components/SettingsModal";
@@ -38,8 +47,8 @@ import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput"
 import { LangProvider, t } from "./i18n";
 import { joinPath } from "./path";
 
-/** AppSettings 字段 → settings 表键名与序列化 */
-const SETTING_KEYS: { [K in keyof AppSettings]: { key: string; ser: (v: AppSettings[K]) => string } } = {
+/** AppSettings 字段 → settings 表键名与序列化（aiApiKey 走系统 keychain，不在此表） */
+const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: AppSettings[K]) => string } }> = {
   theme: { key: "theme", ser: (v) => String(v) },
   language: { key: "language", ser: (v) => String(v) },
   pollInterval: { key: "poll_interval_secs", ser: (v) => String(v) },
@@ -50,7 +59,6 @@ const SETTING_KEYS: { [K in keyof AppSettings]: { key: string; ser: (v: AppSetti
   wordWrap: { key: "editor_word_wrap", ser: (v) => (v ? "1" : "0") },
   sidebarCollapsed: { key: "sidebar_collapsed", ser: (v) => (v ? "1" : "0") },
   aiBaseUrl: { key: "ai_base_url", ser: (v) => v },
-  aiApiKey: { key: "ai_api_key", ser: (v) => v },
   aiModel: { key: "ai_model", ser: (v) => v },
 };
 
@@ -64,7 +72,6 @@ export default function App() {
   const bumpTree = useCallback(() => setTreeVersion((v) => v + 1), []);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [fileLoading, setFileLoading] = useState(false);
   const [listLoading, setListLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [externalModified, setExternalModified] = useState(false);
@@ -130,12 +137,16 @@ export default function App() {
     }, 5000);
   }, []);
 
-  const refreshProjects = useCallback(async () => {
+  /** 刷新项目列表；返回最新列表（调用方需基于返回值继续操作，闭包里的 projects 是旧值） */
+  const refreshProjects = useCallback(async (): Promise<ProjectInfo[] | null> => {
     try {
       setListLoading(true);
-      setProjects(await listProjects());
+      const list = await listProjects();
+      setProjects(list);
+      return list;
     } catch (e) {
       showError(String(e));
+      return null;
     } finally {
       setListLoading(false);
     }
@@ -237,21 +248,53 @@ export default function App() {
     [bumpTree, refreshBadge, pushNav],
   );
 
+  /// 侧栏导航 / ⌘⇧E / ⌘⇧G 统一入口：切换视图（侧栏折叠时自动展开），
+  /// 进入文件浏览时同步启动文件监听与树刷新（与双击项目行为一致）
+  const navigateTo = useCallback(
+    (v: View) => {
+      setView(v);
+      setSidebarOpen(true);
+      pushNav({ view: v, projectId: selectedRef.current?.id ?? null });
+      if (v === "explorer") {
+        const proj = selectedRef.current;
+        if (proj) {
+          bumpTree();
+          void refreshBadge(proj.path);
+          void watchProject(proj.path);
+        }
+      }
+    },
+    [bumpTree, refreshBadge, pushNav],
+  );
+
   /// 侧栏导航：切换视图（侧栏折叠时自动展开）
   const handleViewChange = (v: View) => {
-    setView(v);
-    setSidebarOpen(true);
-    pushNav({ view: v, projectId: selectedRef.current?.id ?? null });
+    navigateTo(v);
   };
 
-  /// 更新设置：合并状态 + 逐项持久化到 settings 表
+  /// 更新设置：合并状态 + 逐项持久化（AI Key 走系统 keychain，其余走 settings 表）
+  const apiKeySaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
     for (const k of Object.keys(patch) as (keyof AppSettings)[]) {
+      if (k === "aiApiKey") {
+        // 钥匙串写入按次收费且并发不保序：逐击键立即写会导致乱序覆盖（存下截断的
+        // key）或瞬时清空误删。防抖 400ms，只对最终值写一次/删一次。
+        const v = String(patch[k] ?? "");
+        if (apiKeySaveTimer.current) clearTimeout(apiKeySaveTimer.current);
+        apiKeySaveTimer.current = setTimeout(() => {
+          apiKeySaveTimer.current = null;
+          // 写入失败要显式提示，避免"填了 key 却存不进去"还不知情
+          if (v) void secretSet("ai_api_key", v).catch((e) => showError(`保存 API Key 失败：${e}`));
+          else void secretDelete("ai_api_key").catch((e) => showError(`删除 API Key 失败：${e}`));
+        }, 400);
+        continue;
+      }
       const meta = SETTING_KEYS[k];
+      if (!meta) continue;
       void setSetting(meta.key, meta.ser(patch[k] as never));
     }
-  }, []);
+  }, [showError]);
 
   /// 折叠/展开侧栏（状态即设置，随用随存）
   const toggleSidebar = useCallback(() => {
@@ -278,15 +321,15 @@ export default function App() {
         setSettingsOpen(true);
       } else if (e.shiftKey && k === "e") {
         e.preventDefault();
-        if (selectedRef.current) setView("explorer");
+        if (selectedRef.current) navigateTo("explorer");
       } else if (e.shiftKey && k === "g") {
         e.preventDefault();
-        if (selectedRef.current) setView("git");
+        if (selectedRef.current) navigateTo("git");
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggleSidebar]);
+  }, [toggleSidebar, navigateTo]);
 
   // 文件树操作：完成后刷新树 + git 徽标
   const afterFsChange = useCallback(async () => {
@@ -362,7 +405,7 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [list, theme, lang, poll, badge, fontSize, tabSize, minimap, wordWrap, collapsed, aiBaseUrl, aiApiKey, aiModel] =
+        const [list, theme, lang, poll, badge, fontSize, tabSize, minimap, wordWrap, collapsed, aiBaseUrl, aiModel] =
           await Promise.all([
             listProjects(),
             getSetting("theme"),
@@ -375,9 +418,30 @@ export default function App() {
             getSetting("editor_word_wrap"),
             getSetting("sidebar_collapsed"),
             getSetting("ai_base_url"),
-            getSetting("ai_api_key"),
             getSetting("ai_model"),
           ]);
+        // AI Key：优先系统 keychain；旧版本明文存在 DB 时迁移过去
+        let aiApiKey: string | null = null;
+        let dbKey: string | null = null;
+        try {
+          aiApiKey = await secretGet("ai_api_key");
+        } catch {
+          aiApiKey = null;
+        }
+        try {
+          dbKey = await getSetting("ai_api_key");
+        } catch {
+          dbKey = null;
+        }
+        if (!aiApiKey && dbKey) {
+          const migrated = await secretSet("ai_api_key", dbKey).then(() => true).catch(() => false);
+          if (migrated) {
+            aiApiKey = dbKey;
+            void setSetting("ai_api_key", "");
+          } else {
+            aiApiKey = dbKey; // keychain 不可用，继续用 DB 兜底
+          }
+        }
         setProjects(list);
         const next: AppSettings = { ...DEFAULT_SETTINGS };
         if (theme === "light" || theme === "dark" || theme === "system") next.theme = theme;
@@ -489,13 +553,42 @@ export default function App() {
     };
   }, []);
 
+  // 关窗保护：前端挂载后收到 close://requested（后端已 prevent_close），
+  // 有未保存标签则弹确认框，否则/确认后销毁窗口真正退出
+  useEffect(() => {
+    void uiReady();
+    let unlisten: (() => void) | undefined;
+    void listen("close://requested", () => {
+      void (async () => {
+        const dirty = tabsRef.current.filter((t) => t.dirty);
+        if (dirty.length === 0) {
+          void appClose();
+          return;
+        }
+        const names = dirty
+          .slice(0, 4)
+          .map((t) => t.name)
+          .join("、");
+        const ok = await ask({ title: tr("app.closeConfirm", { n: dirty.length, names }) });
+        if (ok !== null) void appClose();
+      })();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleAdd = async () => {
     try {
       const dir = await open({ directory: true, multiple: false, title: tr("proj.chooseTitle") });
       if (!dir) return;
       await addProject(dir);
-      await refreshProjects();
-      const added = projects.find((p) => p.path === dir);
+      // 使用 refreshProjects 返回的最新列表（闭包里的 projects 是旧值，找不到新项目）
+      const list = await refreshProjects();
+      const added = list?.find((p) => p.path === dir);
       if (added) {
         setSelectedId(added.id);
         setView("projects");
@@ -509,9 +602,9 @@ export default function App() {
     if (!(await askConfirm(tr("proj.removeConfirm", { name: p.name })))) return;
     try {
       await removeProject(p.id);
-      await refreshProjects();
+      const list = await refreshProjects();
       if (selectedId === p.id) {
-        const first = projects.filter((x) => x.id !== p.id)[0];
+        const first = list?.filter((x) => x.id !== p.id)[0];
         setSelectedId(first?.id ?? null);
       }
     } catch (e) {
@@ -532,7 +625,6 @@ export default function App() {
       { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false },
     ]);
     setActiveTabId(tabId);
-    setFileLoading(true);
     try {
       const fc = await readFile(node.path);
       setTabs((prev) =>
@@ -541,8 +633,6 @@ export default function App() {
     } catch (e) {
       setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
       showError(String(e));
-    } finally {
-      setFileLoading(false);
     }
   };
 
@@ -567,7 +657,9 @@ export default function App() {
   const handleOpenDiff = async (file: string) => {
     const proj = selectedRef.current;
     if (!proj) return;
-    const existing = tabsRef.current.find((t) => t.kind === "diff" && t.path === file);
+    // diff tab 必须存绝对路径：相对路径会导致跨项目 tab 串台、保存时写错位置
+    const absPath = joinPath(proj.path, file);
+    const existing = tabsRef.current.find((t) => t.kind === "diff" && t.path === absPath);
     if (existing) {
       setActiveTabId(existing.tabId);
       return;
@@ -575,17 +667,17 @@ export default function App() {
     try {
       const [head, current] = await Promise.all([
         gitFileAtHead(proj.path, file),
-        readFile(joinPath(proj.path, file)),
+        readFile(absPath),
       ]);
       if (current.binary) {
         showError(tr("ed.binaryDiff"));
         return;
       }
       const name = file.split("/").pop() ?? file;
-      const tabId = `${file}@@diff`;
+      const tabId = `${absPath}@@diff`;
       setTabs((prev) => [
-        ...prev.filter((t) => !(t.kind === "diff" && t.path === file)),
-        { kind: "diff", tabId, name, path: file, head: head ?? "", worktree: current.content, dirty: false },
+        ...prev.filter((t) => !(t.kind === "diff" && t.path === absPath)),
+        { kind: "diff", tabId, name, path: absPath, head: head ?? "", worktree: current.content, dirty: false },
       ]);
       setActiveTabId(tabId);
     } catch (e) {
@@ -593,13 +685,15 @@ export default function App() {
     }
   };
 
-  const handleSave = async () => {
-    if (!activeTab || !activeTab.dirty || activeTab.kind !== "file") return;
+  /// 保存指定标签（编辑器实例各自绑定自己的 tabId，非活动标签也能正确保存）
+  const handleSave = async (tabId: string) => {
+    const tab = tabsRef.current.find((t) => t.tabId === tabId);
+    if (!tab || !tab.dirty || tab.kind !== "file") return;
     try {
-      await writeFile(activeTab.path, activeTab.content ?? "");
-      setTabs((prev) => prev.map((t) => (t.tabId === activeTab.tabId ? { ...t, dirty: false } : t)));
+      await writeFile(tab.path, tab.content ?? "");
+      setTabs((prev) => prev.map((t) => (t.tabId === tabId ? { ...t, dirty: false } : t)));
       setExternalModified(false);
-      showError(tr("ed.saved", { name: activeTab.name }));
+      showError(tr("ed.saved", { name: tab.name }));
       if (selectedRef.current) void refreshBadge(selectedRef.current.path);
     } catch (e) {
       showError(String(e));
@@ -749,26 +843,28 @@ export default function App() {
                 onAdd={() => void handleAdd()}
                 onToast={showError}
                 onGitChanged={handleGitChanged}
+                ask={ask}
               />
             ) : (
-              <EditorArea
-                tabs={tabs}
-                activeTabId={activeTabId}
-                loading={fileLoading}
-                externalModified={externalModified}
-                theme={effectiveTheme}
-                fontSize={settings.fontSize}
-                tabSize={settings.tabSize}
-                minimap={settings.minimap}
-                wordWrap={settings.wordWrap}
-                onSelectTab={setActiveTabId}
-                onCloseTab={handleCloseTab}
-                onEdit={handleEdit}
-                onSave={() => void handleSave()}
-                onSaveDiff={(p, c) => void handleSaveDiff(p, c)}
-                onDiffDirtyChange={handleDiffDirtyChange}
-                onReloadExternal={() => void handleReloadExternal()}
-              />
+              <Suspense fallback={<div className="editor-empty">{tr("ed.loading")}</div>}>
+                <EditorArea
+                  tabs={tabs}
+                  activeTabId={activeTabId}
+                  externalModified={externalModified}
+                  theme={effectiveTheme}
+                  fontSize={settings.fontSize}
+                  tabSize={settings.tabSize}
+                  minimap={settings.minimap}
+                  wordWrap={settings.wordWrap}
+                  onSelectTab={setActiveTabId}
+                  onCloseTab={handleCloseTab}
+                  onEdit={handleEdit}
+                  onSave={(id) => void handleSave(id)}
+                  onSaveDiff={(p, c) => void handleSaveDiff(p, c)}
+                  onDiffDirtyChange={handleDiffDirtyChange}
+                  onReloadExternal={() => void handleReloadExternal()}
+                />
+              </Suspense>
             )}
           </div>
           <div className={`bottom-panel ${panelCollapsed ? "collapsed" : ""}`}>

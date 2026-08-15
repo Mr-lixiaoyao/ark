@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::json;
@@ -18,7 +18,10 @@ pub struct TerminalState {
 pub struct Session {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
-    writer: Box<dyn Write + Send>,
+    /// writer 单独用 Arc<Mutex> 包裹：terminal_input 克隆 Arc 后立刻释放全局
+    /// sessions 锁再写。PTY 写入在子进程不读输入时会阻塞（cat 大文件 / 暂停的
+    /// less），若在全局锁临界区内写会卡死所有会话的 open/close/resize/input
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
 fn spawn_session(
@@ -65,8 +68,10 @@ fn spawn_session(
     // 读线程：PTY 输出 -> terminal://output { id, data } -> 前端对应 xterm。
     // 8KB 块边界可能把一个多字节 UTF-8 字符切成两半，用 carry 缓存不完整序列，
     // 与下一块拼接后再解码，避免中文/emoji 输出出现乱码。
+    // 用独立 OS 线程而非 spawn_blocking：读循环永不返回，spawn_blocking 会永久
+    // 占用 Tokio 阻塞池线程（默认 512），多开会耗尽池子拖垮 DB/git 等阻塞任务
     let handle = handle.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut carry: Vec<u8> = Vec::new();
         loop {
@@ -101,7 +106,7 @@ fn spawn_session(
     Ok(Session {
         master: pair.master,
         child,
-        writer,
+        writer: Arc::new(Mutex::new(writer)),
     })
 }
 
@@ -129,21 +134,24 @@ pub async fn terminal_open(
     Ok(id)
 }
 
-/// 写入终端输入（键盘 / 粘贴）
+/// 写入终端输入（键盘 / 粘贴）。克隆 writer 句柄后立刻释放全局锁，
+/// 阻塞写不再影响其他会话的任何操作
 #[tauri::command]
 pub async fn terminal_input(
     state: State<'_, TerminalState>,
     id: u32,
     data: String,
 ) -> Result<(), String> {
-    let mut guard = state.sessions.lock().map_err(|e| e.to_string())?;
-    let Some(session) = guard.get_mut(&id) else {
+    let writer = {
+        let guard = state.sessions.lock().map_err(|e| e.to_string())?;
+        guard.get(&id).map(|s| s.writer.clone())
+    };
+    let Some(writer) = writer else {
         return Ok(());
     };
-    session
-        .writer
-        .write_all(data.as_bytes())
-        .and_then(|_| session.writer.flush())
+    let mut w = writer.lock().map_err(|e| e.to_string())?;
+    w.write_all(data.as_bytes())
+        .and_then(|_| w.flush())
         .map_err(|e| e.to_string())
 }
 
@@ -185,4 +193,14 @@ pub async fn terminal_close(
         logger::log(&logger, "info", "terminal", &format!("会话 #{id} 关闭"));
     }
     Ok(())
+}
+
+/// 应用退出时回收全部终端子进程（lib.rs 的 app_close 调用）
+pub fn kill_all(state: &TerminalState) {
+    if let Ok(mut guard) = state.sessions.lock() {
+        for (_, mut session) in guard.drain() {
+            let _ = session.child.kill();
+            let _ = session.child.wait();
+        }
+    }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -40,6 +40,7 @@ interface Props {
 interface TermHandle {
   term: Terminal;
   fit: FitAddon;
+  ro: ResizeObserver;
 }
 
 export function baseName(dir: string): string {
@@ -48,7 +49,7 @@ export function baseName(dir: string): string {
   return parts[parts.length - 1] || trimmed || "/";
 }
 
-export function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLastSessionClosed }: Props) {
+export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLastSessionClosed }: Props) {
   const t = useT();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -86,10 +87,14 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLas
     return id;
   }, []);
 
-  /// 关闭会话：杀 PTY + 销毁 xterm
+  /// 关闭会话：杀 PTY + 销毁 xterm + 断开 ResizeObserver
   const closeSession = useCallback((id: number) => {
     void terminalClose(id);
-    handlesRef.current.get(id)?.term.dispose();
+    const h = handlesRef.current.get(id);
+    if (h) {
+      h.ro.disconnect();
+      h.term.dispose();
+    }
     handlesRef.current.delete(id);
     hostRefs.current.delete(id);
     setSplitPair((prev) => (prev && (prev[0] === id || prev[1] === id) ? null : prev));
@@ -180,6 +185,7 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLas
     return () => {
       void unlisten.then((fn) => fn());
       for (const [id, h] of handlesRef.current) {
+        h.ro.disconnect();
         h.term.dispose();
         void terminalClose(id);
       }
@@ -187,10 +193,11 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLas
     };
   }, []);
 
-  /// 会话宿主挂载：创建 xterm 并绑定
+  /// 会话宿主挂载：创建 xterm 并绑定；卸载（node=null）时断开 RO 防泄漏
   const attachHost = useCallback(
     (id: number) => (node: HTMLDivElement | null) => {
-      if (!node || handlesRef.current.has(id)) return;
+      if (!node) return;
+      if (handlesRef.current.has(id)) return;
       hostRefs.current.set(id, node);
       const term = new Terminal({
         fontFamily: "Menlo, Monaco, 'Courier New', monospace",
@@ -210,7 +217,6 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLas
       // 合成期间（中文输入法预编辑）把键盘事件全部交给 IME：否则 xterm 会在 keydown
       // 时同步提交一次、compositionend 再提交一次，切输入法时拼音会重复出现
       term.attachCustomKeyEventHandler((e) => (e.isComposing ? false : true));
-      handlesRef.current.set(id, { term, fit });
 
       const ro = new ResizeObserver(() => {
         try {
@@ -221,8 +227,7 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLas
         }
       });
       ro.observe(node);
-      // ResizeObserver 挂在全局（会话关闭时由 closeSession 清理 term，RO 随 node 移除而失效）
-      (node as unknown as { __ro?: ResizeObserver }).__ro = ro;
+      handlesRef.current.set(id, { term, fit, ro });
     },
     [],
   );
@@ -255,4 +260,4 @@ export function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLas
       </div>
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import Editor, { DiffEditor } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
 import "../monaco-setup";
@@ -15,10 +15,12 @@ export type Tab =
       content: string | null;
       binary: boolean;
       dirty: boolean;
+      /** 外部重载信号：每次自动/手动重载自增，FilePane 监听它 setValue 新内容 */
+      reloadToken: number;
     }
   | {
       kind: "diff";
-      /** 标签唯一标识：diff = 路径 + @@diff（允许与文件标签共存） */
+      /** 标签唯一标识：diff = 路径 + @@diff（绝对路径，跨项目不串台） */
       tabId: string;
       name: string;
       path: string;
@@ -38,9 +40,10 @@ interface Props {
   wordWrap: boolean;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
-  onEdit: (tabId: string, content: string) => void;
-  /** 保存指定标签（编辑器实例各自绑定自己的 tabId，非活动标签也能正确保存） */
-  onSave: (tabId: string) => void;
+  /** 编辑脏标志同步（内容非受控：编辑只改编辑器实例内部状态，保存时才取值） */
+  onDirty: (tabId: string, dirty: boolean) => void;
+  /** 保存指定标签；content 由编辑器实例提供（非活动标签也能正确保存） */
+  onSave: (tabId: string, content: string) => void;
   onSaveDiff: (tabId: string, content: string) => void;
   onDiffDirtyChange: (tabId: string, dirty: boolean) => void;
   onReloadExternal: () => void;
@@ -48,9 +51,82 @@ interface Props {
 
 type EditorInstance = monaco.editor.IStandaloneCodeEditor | monaco.editor.IStandaloneDiffEditor;
 
+const CloseIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M6 6l12 12M18 6 6 18" />
+  </svg>
+);
+
 function isDiff(ed: EditorInstance): ed is monaco.editor.IStandaloneDiffEditor {
   return "getModifiedEditor" in ed;
 }
+
+/** 文件面板：内容非受控（大文件下受控 value 每键触发全树 setState 造成卡顿）。
+ *  编辑只同步 dirty 标志，保存时从编辑器实例取值；外部重载靠 reloadToken 触发 setValue。
+ *  props 全为原始值/稳定引用：dirty 切换、其他 tab 变化都不会重渲染本面板 */
+const FilePane = memo(function FilePane({
+  tabId,
+  path,
+  content,
+  reloadToken,
+  theme,
+  fontSize,
+  tabSize,
+  minimap,
+  wordWrap,
+  editors,
+  onDirty,
+  onSave,
+}: {
+  tabId: string;
+  path: string;
+  content: string;
+  reloadToken: number;
+  theme: "light" | "dark";
+  fontSize: number;
+  tabSize: number;
+  minimap: boolean;
+  wordWrap: boolean;
+  editors: Map<string, EditorInstance>;
+  onDirty: (tabId: string, dirty: boolean) => void;
+  onSave: (tabId: string, content: string) => void;
+}) {
+  const [initial] = useState(content);
+  // dirty 比较基准 = 最近一次落盘/重载的内容（保存成功后 App 会更新 content，
+  // 编辑回退到保存点时 dirty 才能正确变回 false）
+  const savedRef = useRef(content);
+  // 外部重载：token 自增时把新内容写进编辑器（会清 undo 栈，外部覆盖属可接受语义）
+  useEffect(() => {
+    savedRef.current = content;
+    if (reloadToken === 0) return; // 0 = 首次挂载，defaultValue 已带内容
+    const ed = editors.get(tabId);
+    if (ed && !isDiff(ed) && ed.getValue() !== content) ed.setValue(content);
+  }, [content, reloadToken]); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <Editor
+      height="100%"
+      theme={theme === "dark" ? "vs-dark" : "light"}
+      language={langForPath(path)}
+      defaultValue={initial}
+      onChange={(v) => onDirty(tabId, (v ?? "") !== savedRef.current)}
+      onMount={(editor) => {
+        editors.set(tabId, editor);
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+          onSave(tabId, editor.getValue());
+        });
+      }}
+      options={{
+        readOnly: false,
+        fontSize,
+        tabSize,
+        minimap: { enabled: minimap },
+        wordWrap: wordWrap ? "on" : "off",
+        scrollBeyondLastLine: false,
+        automaticLayout: true,
+      }}
+    />
+  );
+});
 
 /** diff 面板：常驻挂载。初始内容只取一次（mount 时），避免编辑期间受控化触发 setValue 光标跳回 */
 function DiffPane({
@@ -83,14 +159,19 @@ function DiffPane({
       theme={theme === "dark" ? "vs-dark" : "light"}
       onMount={(ed) => {
         editors.set(tab.tabId, ed);
-        ed.getModifiedEditor().addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-          onSaveDiff(tab.tabId, ed.getModifiedEditor().getValue());
-        });
-        ed.getModifiedEditor().onDidChangeModelContent(() => {
-          const v = ed.getModifiedEditor().getValue();
-          cache.set(tab.tabId, v);
-          onDiffDirtyChange(tab.tabId, v !== tab.worktree);
-        });
+        const me = ed.getModifiedEditor();
+        // 收集 disposable：dispose 编辑器实例时一并释放命令与监听
+        const disposables: monaco.IDisposable[] = [
+          me.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+            onSaveDiff(tab.tabId, me.getValue());
+          }) as unknown as monaco.IDisposable,
+          me.onDidChangeModelContent(() => {
+            const v = me.getValue();
+            cache.set(tab.tabId, v);
+            onDiffDirtyChange(tab.tabId, v !== tab.worktree);
+          }),
+        ];
+        (ed as unknown as { __disposables?: monaco.IDisposable[] }).__disposables = disposables;
       }}
       options={{
         automaticLayout: true,
@@ -115,7 +196,7 @@ export function EditorArea({
   wordWrap,
   onSelectTab,
   onCloseTab,
-  onEdit,
+  onDirty,
   onSave,
   onSaveDiff,
   onDiffDirtyChange,
@@ -157,16 +238,25 @@ export function EditorArea({
     return () => cancelAnimationFrame(id);
   }, [activeTabId]);
 
-  // 关闭的标签：清理编辑器引用与 diff 内容缓存（避免重新打开读到旧内容）
+  // 关闭的标签：dispose 编辑器实例（重量级对象，不释放会内存泄漏）并清理 diff 缓存。
+  // 依赖用 tabId 集合的字符串指纹：只关心标签集合变化，编辑内容变化无需重跑
+  const tabIdFingerprint = tabs.map((t) => t.tabId).join("\0");
   useEffect(() => {
-    const ids = new Set(tabs.map((t) => t.tabId));
+    const ids = new Set(tabIdFingerprint.split("\0"));
     for (const id of [...editors.current.keys()]) {
-      if (!ids.has(id)) editors.current.delete(id);
+      if (!ids.has(id)) {
+        const ed = editors.current.get(id);
+        // 先释放手动挂的命令/监听（dispose 编辑器不会自动清 addCommand）
+        const ds = (ed as unknown as { __disposables?: monaco.IDisposable[] }).__disposables;
+        ds?.forEach((d) => d.dispose());
+        ed?.dispose();
+        editors.current.delete(id);
+      }
     }
     for (const id of [...diffCache.current.keys()]) {
       if (!ids.has(id)) diffCache.current.delete(id);
     }
-  }, [tabs]);
+  }, [tabIdFingerprint]);
 
   if (tabs.length === 0 || !active) {
     return (
@@ -180,26 +270,31 @@ export function EditorArea({
 
   return (
     <div className="editor-wrap">
-      <div className="tab-bar">
+      <div className="tab-bar" role="tablist">
         {tabs.map((tab) => (
-          <span
+          <button
             key={tab.tabId}
+            type="button"
+            role="tab"
+            aria-selected={tab.tabId === activeTabId}
             className={`tab ${tab.tabId === activeTabId ? "active" : ""}`}
             onClick={() => onSelectTab(tab.tabId)}
           >
             <span className="tab-name">{tab.kind === "diff" ? "⇋ " : ""}{tab.name}</span>
-            {tab.dirty && <span className="tab-dirty" title={t("ed.dirty")}>●</span>}
+            {tab.dirty && <span className="tab-dirty" aria-label={t("ed.dirty")} title={t("ed.dirty")}>●</span>}
             <span
               className="tab-close"
+              role="button"
+              aria-label={t("ed.close")}
               title={t("ed.close")}
               onClick={(e) => {
                 e.stopPropagation();
                 onCloseTab(tab.tabId);
               }}
             >
-              ×
+              <CloseIcon />
             </span>
-          </span>
+          </button>
         ))}
       </div>
       {externalModified && active.kind === "file" && (
@@ -231,25 +326,19 @@ export function EditorArea({
               ) : tab.content === null ? (
                 <div className="editor-empty">{t("ed.loading")}</div>
               ) : (
-                <Editor
-                  height="100%"
-                  theme={theme === "dark" ? "vs-dark" : "light"}
-                  language={langForPath(tab.path)}
-                  value={tab.content}
-                  onChange={(v) => onEdit(tab.tabId, v ?? "")}
-                  onMount={(editor) => {
-                    editors.current.set(tab.tabId, editor);
-                    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => onSave(tab.tabId));
-                  }}
-                  options={{
-                    readOnly: false,
-                    fontSize,
-                    tabSize,
-                    minimap: { enabled: minimap },
-                    wordWrap: wordWrap ? "on" : "off",
-                    scrollBeyondLastLine: false,
-                    automaticLayout: true,
-                  }}
+                <FilePane
+                  tabId={tab.tabId}
+                  path={tab.path}
+                  content={tab.content}
+                  reloadToken={tab.reloadToken}
+                  theme={theme}
+                  fontSize={fontSize}
+                  tabSize={tabSize}
+                  minimap={minimap}
+                  wordWrap={wordWrap}
+                  editors={editors.current}
+                  onDirty={onDirty}
+                  onSave={onSave}
                 />
               )
             ) : (
