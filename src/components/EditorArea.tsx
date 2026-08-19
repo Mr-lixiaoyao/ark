@@ -5,6 +5,7 @@ import "../monaco-setup";
 import { gitDiffFile } from "../api";
 import { langForPath } from "../lang";
 import { useT } from "../i18n";
+import { MarkdownPreview } from "./MarkdownPreview";
 
 export type Tab =
   | {
@@ -56,6 +57,18 @@ interface Props {
   projectRoot: string | null;
   /** 打开文件后定位到指定行（key 自增每次触发） */
   revealRequest: { path: string; line: number; key: number } | null;
+  /** 预览中点击相对链接 → 打开本地文件（markdown 预览用） */
+  onOpenPath?: (path: string) => void;
+}
+
+/** markdown 文件（支持预览切换） */
+export function isMarkdown(path: string): boolean {
+  return /\.(md|markdown|mdown|mkd|mkdn)$/i.test(path);
+}
+
+function dirOf(path: string): string {
+  const i = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return i > 0 ? path.slice(0, i) : path;
 }
 
 /** 与 VS Code 默认手感对齐的编辑器选项（静态部分；动态设置项走 updateOptions） */
@@ -307,12 +320,32 @@ export function EditorArea({
   onCursor,
   projectRoot,
   revealRequest,
+  onOpenPath,
 }: Props) {
   const t = useT();
   const active = tabs.find((t) => t.tabId === activeTabId) ?? null;
   // 每个 tab 一个编辑器实例：常驻挂载（非活动 display:none），保留光标/滚动/撤销栈
   const editors = useRef<Map<string, EditorInstance>>(new Map());
   const diffCache = useRef<Map<string, string>>(new Map());
+  // markdown 预览：tabId → 是否预览模式；预览源（markdown 原文）单独存，
+  // 编辑模式下不重渲染，切到预览时由编辑器实例的实时内容填充
+  const [previewMode, setPreviewMode] = useState<Record<string, boolean>>({});
+  const [previewSrc, setPreviewSrc] = useState<Record<string, string>>({});
+  const inPreview = active ? previewMode[active.tabId] === true : false;
+  const previewActive = active && active.kind === "file" && isMarkdown(active.path) && active.content !== null;
+
+  // 预览模式：从编辑器实例读取实时内容，并订阅后续内容变化（外部重载也能同步）
+  useEffect(() => {
+    if (!active || active.kind !== "file" || previewMode[active.tabId] !== true) return;
+    const ed = editors.current.get(active.tabId);
+    if (!ed || isDiff(ed)) return;
+    const model = ed.getModel();
+    if (!model) return;
+    const sync = () => setPreviewSrc((prev) => ({ ...prev, [active!.tabId]: model.getValue() }));
+    sync();
+    const d = model.onDidChangeContent(sync);
+    return () => d.dispose();
+  }, [active?.tabId, previewMode[active?.tabId ?? ""]]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 设置变更时同步到所有已挂载编辑器（仅改 props 不一定生效）
   useEffect(() => {
@@ -391,6 +424,15 @@ export function EditorArea({
     for (const id of [...diffCache.current.keys()]) {
       if (!ids.has(id)) diffCache.current.delete(id);
     }
+    // 清理已关闭标签的预览状态
+    setPreviewMode((prev) => {
+      const drop = Object.keys(prev).filter((k) => !ids.has(k));
+      return drop.length === 0 ? prev : Object.fromEntries(Object.entries(prev).filter(([k]) => !drop.includes(k)));
+    });
+    setPreviewSrc((prev) => {
+      const drop = Object.keys(prev).filter((k) => !ids.has(k));
+      return drop.length === 0 ? prev : Object.fromEntries(Object.entries(prev).filter(([k]) => !drop.includes(k)));
+    });
   }, [tabIdFingerprint]);
 
   if (tabs.length === 0 || !active) {
@@ -461,6 +503,26 @@ export function EditorArea({
           {t("ed.diffHint")}
         </div>
       )}
+      {previewActive && (
+        <div className="md-toolbar">
+          <div className="md-toggle">
+            <button
+              type="button"
+              className={!inPreview ? "active" : ""}
+              onClick={() => setPreviewMode((prev) => ({ ...prev, [active!.tabId]: false }))}
+            >
+              {t("md.edit")}
+            </button>
+            <button
+              type="button"
+              className={inPreview ? "active" : ""}
+              onClick={() => setPreviewMode((prev) => ({ ...prev, [active!.tabId]: true }))}
+            >
+              {t("md.preview")}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="editor-host">
         {tabs.map((tab) => (
           <div
@@ -477,22 +539,33 @@ export function EditorArea({
               ) : tab.content === null ? (
                 <div className="editor-empty">{t("ed.loading")}</div>
               ) : (
-                <FilePane
-                  tabId={tab.tabId}
-                  path={tab.path}
-                  content={tab.content}
-                  reloadToken={tab.reloadToken}
-                  projectRoot={projectRoot}
-                  gitVersion={tab.gitVersion}
-                  theme={theme}
-                  fontSize={fontSize}
-                  tabSize={tabSize}
-                  minimap={minimap}
-                  wordWrap={wordWrap}
-                  editors={editors.current}
-                  onDirty={onDirty}
-                  onSave={onSave}
-                />
+                <>
+                  <div style={{ display: previewMode[tab.tabId] ? "none" : "block", height: "100%" }}>
+                    <FilePane
+                      tabId={tab.tabId}
+                      path={tab.path}
+                      content={tab.content}
+                      reloadToken={tab.reloadToken}
+                      projectRoot={projectRoot}
+                      gitVersion={tab.gitVersion}
+                      theme={theme}
+                      fontSize={fontSize}
+                      tabSize={tabSize}
+                      minimap={minimap}
+                      wordWrap={wordWrap}
+                      editors={editors.current}
+                      onDirty={onDirty}
+                      onSave={onSave}
+                    />
+                  </div>
+                  {previewMode[tab.tabId] && (
+                    <MarkdownPreview
+                      content={previewSrc[tab.tabId] ?? tab.content}
+                      fileDir={dirOf(tab.path)}
+                      onOpenPath={onOpenPath ?? null}
+                    />
+                  )}
+                </>
               )
             ) : (
               <DiffPane

@@ -114,7 +114,9 @@ pub fn run() {
             match id {
                 menu::MENU_SETTINGS
                 | menu::MENU_TOGGLE_SIDEBAR
-                | menu::MENU_TOGGLE_PANEL => {
+                | menu::MENU_TOGGLE_PANEL
+                | menu::MENU_CLOSE_TAB
+                | menu::MENU_CLOSE_WINDOW => {
                     let _ = app.emit(menu::MENU_EVENT, id);
                 }
                 _ => {}

@@ -1093,6 +1093,152 @@ body[data-platform="macos"] .title-bar {
   min-height: 0;
 }
 
+/* ---------- Markdown 预览 ---------- */
+.md-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.md-toggle {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+.md-toggle button {
+  border: none;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  padding: 3px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.md-toggle button:hover {
+  color: var(--fg);
+}
+.md-toggle button.active {
+  background: var(--bg-elevated);
+  color: var(--fg);
+  box-shadow: var(--shadow-sm);
+}
+.md-preview {
+  height: 100%;
+  overflow-y: auto;
+  padding: 28px 40px 64px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--fg);
+  user-select: text;
+  cursor: auto;
+}
+.md-preview > :first-child {
+  margin-top: 0;
+}
+.md-preview h1,
+.md-preview h2,
+.md-preview h3,
+.md-preview h4,
+.md-preview h5,
+.md-preview h6 {
+  margin: 1.6em 0 0.6em;
+  line-height: 1.35;
+  font-weight: 700;
+}
+.md-preview h1 {
+  font-size: 1.75em;
+  padding-bottom: 0.35em;
+  border-bottom: 1px solid var(--border);
+}
+.md-preview h2 {
+  font-size: 1.4em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border);
+}
+.md-preview h3 {
+  font-size: 1.15em;
+}
+.md-preview p,
+.md-preview ul,
+.md-preview ol,
+.md-preview blockquote,
+.md-preview table,
+.md-preview pre {
+  margin: 0.7em 0;
+}
+.md-preview a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.md-preview a:hover {
+  text-decoration: underline;
+}
+.md-preview code {
+  font-family: "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  background: var(--bg-subtle);
+  padding: 0.15em 0.4em;
+  border-radius: 4px;
+}
+.md-preview pre {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  overflow-x: auto;
+}
+.md-preview pre code {
+  background: transparent;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.md-preview blockquote {
+  margin-left: 0;
+  padding: 2px 14px;
+  border-left: 3px solid var(--border-strong);
+  color: var(--fg-secondary);
+}
+.md-preview img {
+  max-width: 100%;
+  border-radius: var(--radius-sm);
+}
+.md-preview hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 1.6em 0;
+}
+.md-preview table {
+  border-collapse: collapse;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.md-preview th,
+.md-preview td {
+  border: 1px solid var(--border);
+  padding: 6px 12px;
+}
+.md-preview th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+.md-preview input[type="checkbox"] {
+  margin-right: 6px;
+  accent-color: var(--accent);
+}
+.md-preview ul,
+.md-preview ol {
+  padding-left: 1.6em;
+}
+
 /* ---------- 变更视图（侧栏，Source Control 风格） ---------- */
 .git-view {
   display: flex;

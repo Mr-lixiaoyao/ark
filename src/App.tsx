@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   addProject,
   appClose,
@@ -714,26 +715,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 菜单栏动作（后端菜单项 → menu://action）→ 打开设置 / 切换侧栏 / 切换终端面板
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void listen<string>("menu://action", (event) => {
-      const action = event.payload;
-      if (action === "settings") {
-        setSettingsOpen(true);
-      } else if (action === "toggle-sidebar") {
-        toggleSidebar();
-      } else if (action === "toggle-panel") {
-        setPanelCollapsed((c) => !c);
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, [toggleSidebar]);
-
   const handleAdd = useCallback(async () => {
     try {
       const dir = await open({ directory: true, multiple: false, title: tr("proj.chooseTitle") });
@@ -860,6 +841,33 @@ export default function App() {
       setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
     }
   }, [askConfirm, tr]);
+
+  // 菜单栏动作（后端菜单项 → menu://action）→ 打开设置 / 切换侧栏 / 切换终端面板 /
+  // ⌘W 关闭当前标签（无标签时关闭窗口） / 关闭窗口
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<string>("menu://action", (event) => {
+      const action = event.payload;
+      if (action === "settings") {
+        setSettingsOpen(true);
+      } else if (action === "toggle-sidebar") {
+        toggleSidebar();
+      } else if (action === "toggle-panel") {
+        setPanelCollapsed((c) => !c);
+      } else if (action === "close-tab") {
+        const tabId = activeTabIdRef.current;
+        if (tabId) void handleCloseTab(tabId);
+        else void getCurrentWindow().close(); // 无标签时回落到系统行为：关窗口
+      } else if (action === "close-window") {
+        void getCurrentWindow().close();
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [toggleSidebar, handleCloseTab]);
 
   /// 编辑脏标志同步（内容非受控：编辑只改编辑器内部状态，保存时才取值，
   /// 避免每键 setTabs 触发 App 全树重渲染——大文件下明显卡顿）
@@ -1263,6 +1271,10 @@ export default function App() {
                   onCursor={handleCursor}
                   projectRoot={selected?.path ?? null}
                   revealRequest={revealRequest}
+                  onOpenPath={(p) => {
+                    const name = p.split("/").pop() ?? p;
+                    void handleOpenFile({ name, path: p, kind: "file" });
+                  }}
                 />
               </Suspense>
             )}

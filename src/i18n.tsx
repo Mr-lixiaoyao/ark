@@ -176,6 +176,8 @@ const DICT: Record<string, Entry> = {
   "ed.closeConfirm": { zh: "「{name}」有未保存的修改，确定关闭？", en: "\"{name}\" has unsaved changes. Close anyway?" },
   "ed.saved": { zh: "已保存 {name}", en: "Saved {name}" },
   "ed.binaryDiff": { zh: "二进制文件暂不支持 diff", en: "Diff not supported for binary files" },
+  "md.edit": { zh: "编辑", en: "Edit" },
+  "md.preview": { zh: "预览", en: "Preview" },
 
   // ===== 变更视图 =====
   "git.title": { zh: "变更", en: "Changes" },
