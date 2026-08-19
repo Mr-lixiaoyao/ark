@@ -22,6 +22,23 @@ export interface TreeNode {
   status?: string;
 }
 
+export interface GrepMatch {
+  /** 相对项目根的路径（显示用） */
+  path: string;
+  /** 绝对路径（打开文件用） */
+  abs_path: string;
+  /** 1 基行号 */
+  line: number;
+  /** 命中行文本 */
+  text: string;
+}
+
+export interface IndexedFile {
+  /** 绝对路径（注册为 Monaco model 的 URI） */
+  abs_path: string;
+  content: string;
+}
+
 export interface FileContent {
   binary: boolean;
   content: string;
@@ -59,10 +76,26 @@ export interface BranchInfo {
   remote: boolean;
 }
 
+export interface GitGutterLine {
+  /** worktree（编辑器侧）1 基起始行 */
+  start: number;
+  /** 1 基结束行（含） */
+  end: number;
+  /** "added" | "modified" | "deleted" */
+  kind: "added" | "modified" | "deleted";
+}
+
 export interface GitRemote {
   name: string;
   url: string;
   push_url: string;
+}
+
+export interface RepoInfo {
+  /** 仓库根（绝对路径） */
+  root: string;
+  /** 仓库目录名（展示用） */
+  name: string;
 }
 
 export interface RemoteUpdate {
@@ -77,10 +110,20 @@ export const addProject = (path: string) => invoke<ProjectInfo>("add_project", {
 export const removeProject = (id: number) => invoke<void>("remove_project", { id });
 export const touchProject = (id: number) => invoke<void>("touch_project", { id });
 export const getGitInfo = (path: string) => invoke<GitInfo>("get_git_info", { path });
+/** 扫描工作区内的全部 git 仓库根（含项目根自身），支持多仓库工作区 */
+export const discoverRepos = (path: string) => invoke<RepoInfo[]>("discover_repos_cmd", { path });
+/** 判别路径类型：拖放文件/文件夹打开用，返回 "file" | "dir" */
+export const pathType = (path: string) => invoke<"file" | "dir">("path_type", { path });
 export const listDir = (path: string, force?: boolean) =>
   invoke<TreeNode[]>("list_dir", { path, force: force ?? false });
 export const searchFiles = (path: string, query: string, limit?: number) =>
   invoke<TreeNode[]>("search_files", { path, query, limit });
+/** 全局内容搜索（⌘⇧F）：返回命中行列表，按路径+行号排序 */
+export const grepFiles = (path: string, query: string, limit?: number) =>
+  invoke<GrepMatch[]>("grep_files", { path, query, limit });
+/** 项目 TS/JS 源文件索引（带内容，供 Monaco TS worker 跨文件解析） */
+export const indexSourceFiles = (path: string, limit?: number) =>
+  invoke<IndexedFile[]>("index_source_files", { path, limit });
 export const readFile = (path: string) => invoke<FileContent>("read_file", { path });
 export const writeFile = (path: string, content: string) => invoke<void>("write_file", { path, content });
 export const createFile = (parent: string, name: string) => invoke<void>("create_file", { parent, name });
@@ -92,6 +135,9 @@ export const watchProject = (path: string) => invoke<void>("watch_project", { pa
 export const gitStatus = (path: string) => invoke<GitStatus>("git_status_cmd", { path });
 export const gitFileAtHead = (path: string, file: string) =>
   invoke<string | null>("git_file_at_head_cmd", { path, file });
+/** 文件相对 HEAD 的改动行区间（编辑器行内 git 标记） */
+export const gitDiffFile = (path: string, file: string) =>
+  invoke<GitGutterLine[]>("git_diff_file_cmd", { path, file });
 export const gitLog = (path: string, limit?: number) =>
   invoke<GitLogEntry[]>("git_log_cmd", { path, limit });
 export const gitBranches = (path: string) => invoke<BranchInfo[]>("git_branches_cmd", { path });

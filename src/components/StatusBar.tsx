@@ -21,11 +21,17 @@ const BranchIcon = () => (
 
 interface Props {
   project: ProjectInfo | null;
+  /** 活动编辑器光标行列（1 基）；无活动标签时为 null */
+  cursor: { line: number; col: number } | null;
+  /** 活动文件语言 id（Monaco 语言名，如 typescript/rust）；非文件标签为 null */
+  language: string | null;
+  /** 制表符宽度（tabSize 设置值） */
+  indent: string;
   onToast: (msg: string) => void;
   onGitChanged: () => void;
 }
 
-export const StatusBar = memo(function StatusBar({ project, onToast, onGitChanged }: Props) {
+export const StatusBar = memo(function StatusBar({ project, cursor, language, indent, onToast, onGitChanged }: Props) {
   const t = useT();
   const [branchPicker, setBranchPicker] = useState(false);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
@@ -145,6 +151,23 @@ export const StatusBar = memo(function StatusBar({ project, onToast, onGitChange
           )
         ) : (
           <span>{t("status.ready")}</span>
+        )}
+      </span>
+      <span className="status-right">
+        {cursor && (
+          <span className="status-item" title="行:列">
+            {t("status.ln", { l: cursor.line, c: cursor.col })}
+          </span>
+        )}
+        {language && (
+          <span className="status-item" title={t("status.language")}>
+            {language}
+          </span>
+        )}
+        {language && (
+          <span className="status-item" title={t("status.indent")}>
+            {t("status.tabSize", { n: indent })}
+          </span>
         )}
       </span>
     </div>

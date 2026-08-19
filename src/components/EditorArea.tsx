@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import Editor, { DiffEditor } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
 import "../monaco-setup";
+import { gitDiffFile } from "../api";
 import { langForPath } from "../lang";
 import { useT } from "../i18n";
 
@@ -17,6 +18,8 @@ export type Tab =
       dirty: boolean;
       /** 外部重载信号：每次自动/手动重载自增，FilePane 监听它 setValue 新内容 */
       reloadToken: number;
+      /** git gutter 刷新信号：每次保存成功自增，FilePane 重新拉 diff 刷新行内改动标记 */
+      gitVersion: number;
     }
   | {
       kind: "diff";
@@ -47,9 +50,45 @@ interface Props {
   onSaveDiff: (tabId: string, content: string) => void;
   onDiffDirtyChange: (tabId: string, dirty: boolean) => void;
   onReloadExternal: () => void;
+  /** 活动编辑器光标位置上报（行/列，1 基），供状态栏显示 */
+  onCursor: (pos: { line: number; col: number } | null) => void;
+  /** 当前项目根路径：用于面包屑显示相对路径；null 时隐藏面包屑 */
+  projectRoot: string | null;
+  /** 打开文件后定位到指定行（key 自增每次触发） */
+  revealRequest: { path: string; line: number; key: number } | null;
 }
 
+/** 与 VS Code 默认手感对齐的编辑器选项（静态部分；动态设置项走 updateOptions） */
+const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
+  scrollBeyondLastLine: false,
+  automaticLayout: true,
+  bracketPairColorization: { enabled: true },
+  folding: true,
+  foldingHighlight: true,
+  showFoldingControls: "mouseover",
+  smoothScrolling: true,
+  cursorBlinking: "smooth",
+  cursorSmoothCaretAnimation: "on",
+  padding: { top: 10, bottom: 10 },
+  renderLineHighlight: "all",
+  occurrencesHighlight: "singleFile",
+  selectionHighlight: true,
+  links: true,
+  inlineSuggest: { enabled: true },
+  formatOnPaste: true,
+  fontLigatures: true,
+  suggestOnTriggerCharacters: true,
+  acceptSuggestionOnCommitCharacter: true,
+};
+
 type EditorInstance = monaco.editor.IStandaloneCodeEditor | monaco.editor.IStandaloneDiffEditor;
+
+/** git gutter 概览标尺颜色（与 VS Code 一致：新增绿 / 修改琥珀 / 删除红） */
+const GUTTER_COLORS: Record<string, string> = {
+  added: "#2ea043",
+  modified: "#b7950b",
+  deleted: "#f85149",
+};
 
 const CloseIcon = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -69,6 +108,8 @@ const FilePane = memo(function FilePane({
   path,
   content,
   reloadToken,
+  projectRoot,
+  gitVersion,
   theme,
   fontSize,
   tabSize,
@@ -82,6 +123,9 @@ const FilePane = memo(function FilePane({
   path: string;
   content: string;
   reloadToken: number;
+  /** 项目根：算文件相对路径拉 git gutter；null 时不绘制 */
+  projectRoot: string | null;
+  gitVersion: number;
   theme: "light" | "dark";
   fontSize: number;
   tabSize: number;
@@ -92,6 +136,8 @@ const FilePane = memo(function FilePane({
   onSave: (tabId: string, content: string) => void;
 }) {
   const [initial] = useState(content);
+  // git gutter 装饰集合（createDecorationsCollection 可整体 set 替换）
+  const gutterRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   // dirty 比较基准 = 最近一次落盘/重载的内容（保存成功后 App 会更新 content，
   // 编辑回退到保存点时 dirty 才能正确变回 false）
   const savedRef = useRef(content);
@@ -102,6 +148,46 @@ const FilePane = memo(function FilePane({
     const ed = editors.get(tabId);
     if (ed && !isDiff(ed) && ed.getValue() !== content) ed.setValue(content);
   }, [content, reloadToken]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 行内 git 改动标记：mount 与保存（gitVersion 自增）后重新拉 diff 刷新左侧 gutter
+  useEffect(() => {
+    if (!projectRoot || gitVersion === 0) return;
+    const rel = tabId.startsWith(projectRoot + "/") ? tabId.slice(projectRoot.length + 1) : tabId;
+    if (!rel) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const lines = await gitDiffFile(projectRoot, rel);
+        if (cancelled) return;
+        const ed = editors.get(tabId);
+        if (!ed || isDiff(ed)) return;
+        const model = ed.getModel();
+        if (!model) return;
+        if (!gutterRef.current) gutterRef.current = ed.createDecorationsCollection();
+        gutterRef.current.set(
+          lines
+            .filter((l) => l.start <= model.getLineCount())
+            .map((l) => ({
+              range: new monaco.Range(l.start, 1, l.end, 1),
+              options: {
+                isWholeLine: true,
+                linesDecorationsClassName: `git-gutter-${l.kind}`,
+                overviewRuler: {
+                  color: GUTTER_COLORS[l.kind],
+                  position: monaco.editor.OverviewRulerLane.Left,
+                },
+              },
+            })),
+        );
+      } catch {
+        // 非 git 仓库/无 HEAD 等场景静默（没有改动标记即可）
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [tabId, projectRoot, gitVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+
   return (
     <Editor
       height="100%"
@@ -111,18 +197,34 @@ const FilePane = memo(function FilePane({
       onChange={(v) => onDirty(tabId, (v ?? "") !== savedRef.current)}
       onMount={(editor) => {
         editors.set(tabId, editor);
+        // addCommand 返回命令 id（string），命令随编辑器实例销毁，无需手动释放
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
           onSave(tabId, editor.getValue());
         });
+        // ⇧⌥F 格式化（Monaco 内置 TS/JSON/CSS/HTML formatter）
+        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => {
+          void editor.getAction("editor.action.formatDocument")?.run();
+        });
+        // ⌘D 选中下一个相同词（多光标）
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyD, () => {
+          void editor.getAction("editor.action.addSelectionToNextFindMatch")?.run();
+        });
+        // Ctrl+G 跳转行（VS Code 同款；WinCtrl 在 mac 上=Ctrl，避免与 ⌘G“下一个匹配”冲突）
+        editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.KeyG, () => {
+          void editor.getAction("editor.action.gotoLine")?.run();
+        });
+        // ⌘/ 行注释切换
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Slash, () => {
+          void editor.getAction("editor.action.commentLine")?.run();
+        });
       }}
       options={{
+        ...EDITOR_OPTIONS,
         readOnly: false,
         fontSize,
         tabSize,
         minimap: { enabled: minimap },
         wordWrap: wordWrap ? "on" : "off",
-        scrollBeyondLastLine: false,
-        automaticLayout: true,
       }}
     />
   );
@@ -160,11 +262,9 @@ function DiffPane({
       onMount={(ed) => {
         editors.set(tab.tabId, ed);
         const me = ed.getModifiedEditor();
-        // 收集 disposable：dispose 编辑器实例时一并释放命令与监听
+        // 收集 disposable（onDidChangeModelContent 才是真 IDisposable；
+        // addCommand 返回命令 id，随实例销毁，不收集）
         const disposables: monaco.IDisposable[] = [
-          me.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-            onSaveDiff(tab.tabId, me.getValue());
-          }) as unknown as monaco.IDisposable,
           me.onDidChangeModelContent(() => {
             const v = me.getValue();
             cache.set(tab.tabId, v);
@@ -172,9 +272,12 @@ function DiffPane({
           }),
         ];
         (ed as unknown as { __disposables?: monaco.IDisposable[] }).__disposables = disposables;
+        me.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+          onSaveDiff(tab.tabId, me.getValue());
+        });
       }}
       options={{
-        automaticLayout: true,
+        ...EDITOR_OPTIONS,
         fontSize,
         minimap: { enabled: minimap },
         wordWrap: wordWrap ? "on" : "off",
@@ -201,6 +304,9 @@ export function EditorArea({
   onSaveDiff,
   onDiffDirtyChange,
   onReloadExternal,
+  onCursor,
+  projectRoot,
+  revealRequest,
 }: Props) {
   const t = useT();
   const active = tabs.find((t) => t.tabId === activeTabId) ?? null;
@@ -237,6 +343,35 @@ export function EditorArea({
     });
     return () => cancelAnimationFrame(id);
   }, [activeTabId]);
+
+  // 活动编辑器光标位置上报（切换标签/移动光标时更新；diff 用右侧 modified 编辑器）
+  useEffect(() => {
+    if (!activeTabId) return;
+    const ed = editors.current.get(activeTabId);
+    if (!ed) return;
+    const target = isDiff(ed) ? ed.getModifiedEditor() : ed;
+    const fire = () => {
+      const pos = target.getPosition();
+      onCursor(pos ? { line: pos.lineNumber, col: pos.column } : null);
+    };
+    fire();
+    const d = target.onDidChangeCursorPosition(fire);
+    return () => d.dispose();
+  }, [activeTabId, onCursor]);
+
+  // 搜索结果/大纲跳行：定位到指定行并居中（key 变化触发；文件标签 tabId 即路径）
+  useEffect(() => {
+    if (!revealRequest) return;
+    const ed = editors.current.get(revealRequest.path);
+    if (!ed) return;
+    const target = isDiff(ed) ? ed.getModifiedEditor() : ed;
+    const model = target.getModel();
+    if (!model) return;
+    const line = Math.max(1, Math.min(revealRequest.line, model.getLineCount()));
+    target.setPosition({ lineNumber: line, column: 1 });
+    target.revealLineInCenter(line);
+    target.focus();
+  }, [revealRequest]);
 
   // 关闭的标签：dispose 编辑器实例（重量级对象，不释放会内存泄漏）并清理 diff 缓存。
   // 依赖用 tabId 集合的字符串指纹：只关心标签集合变化，编辑内容变化无需重跑
@@ -305,6 +440,22 @@ export function EditorArea({
           </button>
         </div>
       )}
+      {active.kind === "file" && projectRoot && (
+        <div className="breadcrumb-bar" title={active.path}>
+          {(() => {
+            const rel = active.path.startsWith(projectRoot + "/")
+              ? active.path.slice(projectRoot.length + 1)
+              : active.path;
+            const segs = rel.split("/");
+            return segs.map((seg, i) => (
+              <span key={i} className={`bc-seg ${i === segs.length - 1 ? "bc-file" : ""}`}>
+                {i > 0 && <span className="bc-sep">/</span>}
+                {seg}
+              </span>
+            ));
+          })()}
+        </div>
+      )}
       {active.kind === "diff" && (
         <div className="diff-hint">
           {t("ed.diffHint")}
@@ -331,6 +482,8 @@ export function EditorArea({
                   path={tab.path}
                   content={tab.content}
                   reloadToken={tab.reloadToken}
+                  projectRoot={projectRoot}
+                  gitVersion={tab.gitVersion}
                   theme={theme}
                   fontSize={fontSize}
                   tabSize={tabSize}

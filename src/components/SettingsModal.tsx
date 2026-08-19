@@ -16,6 +16,10 @@ export interface AppSettings {
   minimap: boolean;
   wordWrap: boolean;
   sidebarCollapsed: boolean;
+  /** 侧栏宽度 px（可拖拽调整，持久化；折叠态不适用） */
+  sidebarWidth: number;
+  /** 底部面板高度 px（可拖拽调整，持久化） */
+  panelHeight: number;
   /** AI 提交信息：OpenAI 兼容接口 */
   aiBaseUrl: string;
   aiApiKey: string;
@@ -32,6 +36,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   minimap: true,
   wordWrap: false,
   sidebarCollapsed: false,
+  sidebarWidth: 264,
+  panelHeight: 300,
   aiBaseUrl: "https://api.openai.com/v1",
   aiApiKey: "",
   aiModel: "gpt-4o-mini",

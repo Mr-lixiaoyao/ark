@@ -1,7 +1,8 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   addProject,
   appClose,
@@ -9,11 +10,13 @@ import {
   createDir,
   createFile,
   deletePath,
+  discoverRepos,
   getGitInfo,
   getSetting,
   gitFileAtHead,
   listProjects,
   logAdd,
+  pathType,
   readFile,
   removeProject,
   renamePath,
@@ -26,7 +29,9 @@ import {
   watchProject,
   writeFile,
   type ProjectInfo,
+  type RepoInfo,
   type TreeNode,
+  type GitInfo,
 } from "./api";
 import { Sidebar, type View } from "./components/Sidebar";
 import { ProjectList } from "./components/ProjectList";
@@ -45,7 +50,10 @@ import { CheckIcon } from "./components/Chevron";
 import { TerminalPane, baseName, type TermToolbar } from "./components/TerminalPane";
 import { TitleBar } from "./components/TitleBar";
 import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput";
+import { SearchPane } from "./components/SearchPane";
+import { CommandPalette, type CommandItem } from "./components/CommandPalette";
 import { LangProvider, t } from "./i18n";
+import { langForPath } from "./lang";
 import { joinPath } from "./path";
 
 /** AppSettings 字段 → settings 表键名与序列化（aiApiKey 走 ~/.ark/config.json，不在此表） */
@@ -59,6 +67,8 @@ const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: 
   minimap: { key: "editor_minimap", ser: (v) => (v ? "1" : "0") },
   wordWrap: { key: "editor_word_wrap", ser: (v) => (v ? "1" : "0") },
   sidebarCollapsed: { key: "sidebar_collapsed", ser: (v) => (v ? "1" : "0") },
+  sidebarWidth: { key: "sidebar_width", ser: (v) => String(v) },
+  panelHeight: { key: "panel_height", ser: (v) => String(v) },
   aiBaseUrl: { key: "ai_base_url", ser: (v) => v },
   aiModel: { key: "ai_model", ser: (v) => v },
 };
@@ -68,11 +78,27 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  // 多仓库工作区：项目内发现的 git 仓库根列表 + 当前操作仓库 + 其 git 信息
+  const [repos, setRepos] = useState<RepoInfo[]>([]);
+  const [activeRepoPath, setActiveRepoPath] = useState<string | null>(null);
+  const [activeRepoGit, setActiveRepoGit] = useState<GitInfo | null>(null);
+  const activeRepoRef = useRef<string | null>(null);
+  activeRepoRef.current = activeRepoPath;
   // 文件树刷新信号：watcher 事件 / git 操作 / 文件增删改后自增，FileTree 收到后重载
   const [treeVersion, setTreeVersion] = useState(0);
   const bumpTree = useCallback(() => setTreeVersion((v) => v + 1), []);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  // 活动编辑器光标位置（行/列，1 基），状态栏右下角显示
+  const [cursor, setCursor] = useState<{ line: number; col: number } | null>(null);
+  const handleCursor = useCallback((pos: { line: number; col: number } | null) => setCursor(pos), []);
+  // 命令面板（⌘⇧P）
+  const [commandOpen, setCommandOpen] = useState(false);
+  // 全局搜索跳行（搜索结果点击 → 打开文件后定位到行）
+  const revealSeq = useRef(0);
+  const [revealRequest, setRevealRequest] = useState<{ path: string; line: number; key: number } | null>(null);
+  // 搜索 tab 聚焦信号（⌘⇧F 触发时聚焦输入框）
+  const [searchFocusSignal, setSearchFocusSignal] = useState(0);
   const [listLoading, setListLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [externalModified, setExternalModified] = useState(false);
@@ -80,9 +106,13 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [effectiveTheme, setEffectiveTheme] = useState<"light" | "dark">("light");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [panelTab, setPanelTab] = useState<"terminal" | "log">("terminal");
+  const [panelTab, setPanelTab] = useState<"terminal" | "log" | "search">("terminal");
   const [panelCollapsed, setPanelCollapsed] = useState(true);
   const [panelMaximized, setPanelMaximized] = useState(false);
+  // 底部面板高度拖拽（受控 → settings.panelHeight 持久化）
+  const [panelResizing, setPanelResizing] = useState(false);
+  // 拖放打开：Finder 拖文件/文件夹进窗口时的全屏提示
+  const [dropActive, setDropActive] = useState(false);
   const [terminalSignal, setTerminalSignal] = useState<{ dir: string; n: number } | null>(null);
   const [termTb, setTermTb] = useState<TermToolbar | null>(null);
   const [termMenu, setTermMenu] = useState<"new" | "more" | null>(null);
@@ -111,6 +141,7 @@ export default function App() {
   }, []);
 
   const selected = projects.find((p) => p.id === selectedId) ?? null;
+  const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
 
   // 当前语言的翻译函数（App 自身的 toast/确认框）；useCallback 稳定身份，供下游回调依赖
   const tr = useCallback(
@@ -174,6 +205,49 @@ export default function App() {
       }
     },
     [],
+  );
+
+  // ===== 多仓库工作区支持 =====
+  /// 进入项目时发现全部 git 仓库根；保留用户上一轮选择的仓库
+  const ensureRepos = useCallback(async (root: string) => {
+    try {
+      const list = await discoverRepos(root);
+      setRepos(list);
+      const keep =
+        activeRepoRef.current && list.some((r) => r.root === activeRepoRef.current)
+          ? activeRepoRef.current
+          : list[0]?.root ?? null;
+      setActiveRepoPath(keep);
+      if (keep) {
+        try {
+          setActiveRepoGit(await getGitInfo(keep));
+        } catch {
+          setActiveRepoGit(null);
+        }
+      } else {
+        setActiveRepoGit(null);
+      }
+    } catch {
+      setRepos([]);
+      setActiveRepoPath(null);
+      setActiveRepoGit(null);
+    }
+  }, []);
+
+  /// 切换当前操作仓库（多仓库选择器）：切分支/变更视图立即指向新仓库
+  const switchRepo = useCallback(
+    (root: string) => {
+      setActiveRepoPath(root);
+      void (async () => {
+        try {
+          setActiveRepoGit(await getGitInfo(root));
+        } catch {
+          setActiveRepoGit(null);
+        }
+      })();
+      bumpTree(); // 刷新文件树 git 着色
+    },
+    [bumpTree],
   );
 
   // ===== 顶部标题栏：视图导航历史（前进/后退） =====
@@ -245,7 +319,7 @@ export default function App() {
     pushNav({ view: "projects", projectId: p.id });
   }, [pushNav]);
 
-  /// 双击项目：进入项目详情（文件树 + 编辑器），启动文件监听
+  /// 双击项目：进入项目详情（文件树 + 编辑器），启动文件监听，后台索引 TS/JS 源文件
   const openProject = useCallback(
     async (p: ProjectInfo) => {
       setSelectedId(p.id);
@@ -255,9 +329,12 @@ export default function App() {
       bumpTree();
       void refreshBadge(p.path);
       void watchProject(p.path);
+      // 项目级 TS/JS 智能提示：动态加载（monaco 已在编辑器首次使用时加载）
+      void import("./tsProject").then((m) => m.indexProject(p.path));
+      void ensureRepos(p.path);
       pushNav({ view: "explorer", projectId: p.id });
     },
-    [bumpTree, refreshBadge, pushNav],
+    [bumpTree, refreshBadge, pushNav, ensureRepos],
   );
 
   /// 侧栏导航 / ⌘⇧E / ⌘⇧G 统一入口：切换视图（侧栏折叠时自动展开），
@@ -273,10 +350,16 @@ export default function App() {
           bumpTree();
           void refreshBadge(proj.path);
           void watchProject(proj.path);
+          void import("./tsProject").then((m) => m.indexProject(proj.path));
+          void ensureRepos(proj.path);
         }
+      } else if (v === "git") {
+        // 多仓库：进 Git 面板也要发现仓库（否则 repos 是上一个项目的）
+        const proj = selectedRef.current;
+        if (proj) void ensureRepos(proj.path);
       }
     },
-    [bumpTree, refreshBadge, pushNav],
+    [bumpTree, refreshBadge, pushNav, ensureRepos],
   );
 
   /// 侧栏导航：切换视图（侧栏折叠时自动展开）
@@ -319,12 +402,26 @@ export default function App() {
     });
   }, []);
 
-  // 全局快捷键：⌘B 侧栏 / ⌘J 终端 / ⌘, 设置 / ⌘⇧E 文件 / ⌘⇧G 变更
+  // 全局快捷键：⌘B 侧栏 / ⌘J 终端 / ⌘, 设置 / ⌘⇧E 文件 / ⌘⇧G 变更 / ⌘⇧P 命令面板 / ⌘⇧F 全局搜索
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const k = e.key.toLowerCase();
+      if (e.shiftKey && k === "p") {
+        // ⌘⇧P 命令面板（Monaco standalone 未绑定该组合，冒泡到 window 安全）
+        e.preventDefault();
+        setCommandOpen(true);
+        return;
+      }
+      if (e.shiftKey && k === "f") {
+        // ⌘⇧F 全局搜索
+        e.preventDefault();
+        setPanelTab("search");
+        setPanelCollapsed(false);
+        setSearchFocusSignal((s) => s + 1);
+        return;
+      }
       if (k === "b") {
         e.preventDefault();
         toggleSidebar();
@@ -678,7 +775,7 @@ export default function App() {
     const tabId = node.path;
     setTabs((prev) => [
       ...prev,
-      { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0 },
+      { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0, gitVersion: 0 },
     ]);
     setActiveTabId(tabId);
     try {
@@ -691,6 +788,68 @@ export default function App() {
       showError(String(e));
     }
   }, [showError]);
+
+  /// 拖放打开：文件直接打开查看（编辑/保存走绝对路径）；文件夹添加为项目并进入
+  const handleDrop = useCallback(
+    async (paths: string[]) => {
+      setDropActive(false);
+      if (paths.length === 0) return;
+      for (const p of paths) {
+        try {
+          const kind = await pathType(p);
+          if (kind === "dir") {
+            await addProject(p);
+            const list = await refreshProjects();
+            const added = list?.find((x) => x.path === p);
+            if (added) await openProject(added);
+          } else {
+            const name = p.split("/").pop() ?? p;
+            await handleOpenFile({ name, path: p, kind: "file" });
+          }
+        } catch (e) {
+          showError(String(e));
+        }
+      }
+    },
+    [pathType, addProject, refreshProjects, openProject, handleOpenFile, showError],
+  );
+
+  // 监听从 Finder 拖入文件/文件夹：enter 显示提示层，drop 触发打开
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const p = event.payload;
+        if (p.type === "enter") {
+          setDropActive(true);
+        } else if (p.type === "drop") {
+          setDropActive(false);
+          void handleDrop(p.paths);
+        } else if (p.type === "leave") {
+          setDropActive(false);
+        }
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [handleDrop]);
+
+  /// 搜索/大纲等通过绝对路径+行号打开文件：先打开/激活标签，再定位到行
+  const handleOpenFileAtLine = useCallback(
+    (absPath: string, line: number) => {
+      const name = absPath.split("/").pop() ?? absPath;
+      void handleOpenFile({ name, path: absPath, kind: "file" }).then(() => {
+        setRevealRequest({ path: absPath, line, key: ++revealSeq.current });
+      });
+    },
+    [handleOpenFile],
+  );
 
   const handleCloseTab = useCallback(async (tabId: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
@@ -716,15 +875,35 @@ export default function App() {
     if (!proj) return;
     void refreshBadge(proj.path);
     bumpTree();
+    // 当前仓库的 git 信息同步刷新（分支/脏文件数随操作变化）
+    const repoRoot = activeRepoRef.current;
+    if (repoRoot) {
+      void getGitInfo(repoRoot)
+        .then(setActiveRepoGit)
+        .catch(() => {});
+    }
   }, [refreshBadge, bumpTree]);
 
-  /// 点击 Git 面板变更文件：在主编辑区打开 diff tab（左侧 HEAD 只读，右侧工作区可编辑）
+  /// 点击 Git 面板变更文件：新增文件直接打开工作区（无 HEAD 对照，不进 diff）；
+  /// 其余打开 diff tab（左侧 HEAD 只读，右侧工作区可编辑）
   const openingDiffRef = useRef<Set<string>>(new Set());
-  const handleOpenDiff = useCallback(async (file: string) => {
+  const handleOpenDiff = useCallback(async (file: string, kind?: string) => {
+    // diff 文件相对路径以“当前仓库根”为基准（多仓库时不是项目根）
     const proj = selectedRef.current;
-    if (!proj) return;
+    const base = activeRepoRef.current ?? (proj?.is_git ? proj.path : null);
+    if (!base) {
+      showError(tr("git.noRepoForDiff"));
+      return;
+    }
+    // added/untracked：没有 HEAD 侧对照，diff 分区无意义，直接打开文件编辑
+    if (kind === "added") {
+      const absPath = joinPath(base, file);
+      const name = file.split("/").pop() ?? file;
+      await handleOpenFile({ name, path: absPath, kind: "file" });
+      return;
+    }
     // diff tab 必须存绝对路径：相对路径会导致跨项目 tab 串台、保存时写错位置
-    const absPath = joinPath(proj.path, file);
+    const absPath = joinPath(base, file);
     const existing = tabsRef.current.find((t) => t.kind === "diff" && t.path === absPath);
     if (existing) {
       setActiveTabId(existing.tabId);
@@ -735,7 +914,7 @@ export default function App() {
     openingDiffRef.current.add(absPath);
     try {
       const [head, current] = await Promise.all([
-        gitFileAtHead(proj.path, file),
+        gitFileAtHead(base, file),
         readFile(absPath),
       ]);
       if (current.binary) {
@@ -754,7 +933,7 @@ export default function App() {
     } finally {
       openingDiffRef.current.delete(absPath);
     }
-  }, [showError, tr]);
+  }, [showError, tr, handleOpenFile]);
 
   /// 保存指定标签（content 由编辑器实例提供，非活动标签也能正确保存）
   const handleSave = useCallback(async (tabId: string, content: string) => {
@@ -763,8 +942,14 @@ export default function App() {
     try {
       await writeFile(tab.path, content);
       // 同步 tab.content 为已保存内容：作为后续 dirty 比较与外部修改检测的基准
-      // （不 bump reloadToken，避免 setValue 重置光标）
-      setTabs((prev) => prev.map((t) => (t.tabId === tabId ? { ...t, dirty: false, content } : t)));
+      // （不 bump reloadToken，避免 setValue 重置光标）；gitVersion+1 让 gutter 刷新
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.kind === "file" && t.tabId === tabId
+            ? { ...t, dirty: false, content, gitVersion: t.gitVersion + 1 }
+            : t,
+        ),
+      );
       setExternalModified(false);
       showError(tr("ed.saved", { name: tab.name }));
       if (selectedRef.current) void refreshBadge(selectedRef.current.path);
@@ -839,6 +1024,73 @@ export default function App() {
     }
   }, [tr, showError]);
 
+  /// 命令面板动作注册表（⌘⇧P）：标题就地生成展示当前状态，run 触发动作
+  const commands = useMemo<CommandItem[]>(() => {
+    const openSearch = () => {
+      setPanelTab("search");
+      setPanelCollapsed(false);
+      setSearchFocusSignal((s) => s + 1);
+    };
+    const hasProject = !!selectedRef.current;
+    return [
+      {
+        id: "toggle-theme",
+        title: effectiveTheme === "dark" ? tr("cmd.toLight") : tr("cmd.toDark"),
+        run: () => updateSettings({ theme: effectiveTheme === "dark" ? "light" : "dark" }),
+      },
+      {
+        id: "toggle-sidebar",
+        title: sidebarOpen ? tr("cmd.collapseSidebar") : tr("cmd.expandSidebar"),
+        run: toggleSidebar,
+      },
+      {
+        id: "toggle-panel",
+        title: panelCollapsed ? tr("cmd.openPanel") : tr("cmd.closePanel"),
+        run: () => setPanelCollapsed((c) => !c),
+      },
+      { id: "open-settings", title: tr("cmd.settings"), run: () => setSettingsOpen(true) },
+      { id: "global-search", title: tr("cmd.globalSearch"), run: openSearch },
+      {
+        id: "view-explorer",
+        title: tr("cmd.viewExplorer"),
+        enabled: hasProject,
+        run: () => navigateTo("explorer"),
+      },
+      {
+        id: "view-git",
+        title: tr("cmd.viewGit"),
+        enabled: hasProject,
+        run: () => navigateTo("git"),
+      },
+      { id: "view-projects", title: tr("cmd.viewProjects"), run: () => navigateTo("projects") },
+      { id: "check-remotes", title: tr("cmd.checkRemotes"), run: () => void handleCheckRemotes() },
+      {
+        id: "close-all-tabs",
+        title: tr("cmd.closeAllTabs"),
+        enabled: tabs.length > 0,
+        run: () => {
+          if (tabs.some((t) => t.dirty)) {
+            showError(tr("cmd.unsavedBlock"));
+            return;
+          }
+          setTabs([]);
+          setActiveTabId(null);
+        },
+      },
+    ];
+  }, [
+    effectiveTheme,
+    sidebarOpen,
+    panelCollapsed,
+    tabs,
+    tr,
+    updateSettings,
+    toggleSidebar,
+    navigateTo,
+    handleCheckRemotes,
+    showError,
+  ]);
+
   /// 右键"在终端中打开"：发信号让底部终端新开一个会话
   const handleOpenTerminal = useCallback((dirPath: string) => {
     setPanelCollapsed(false);
@@ -852,11 +1104,73 @@ export default function App() {
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const handleLastSessionClosed = useCallback(() => setPanelCollapsed(true), []);
 
+  // ===== 底部面板高度拖拽（顶部手柄）=====
+  const PANEL_MIN_H = 80;
+  const PANEL_MAX_H = 900;
+  const panelDrag = useRef<{ startY: number; startH: number } | null>(null);
+  const startPanelResize = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      panelDrag.current = { startY: e.clientY, startH: settings.panelHeight };
+      setPanelResizing(true);
+      setPanelMaximized(false); // 拖拽即退出最大化
+    },
+    [settings.panelHeight],
+  );
+  const movePanelResize = useCallback(
+    (e: MouseEvent) => {
+      const d = panelDrag.current;
+      if (!d) return;
+      // 向上拖（clientY 减小）→ 面板变高
+      const h = Math.min(PANEL_MAX_H, Math.max(PANEL_MIN_H, d.startH + (d.startY - e.clientY)));
+      updateSettings({ panelHeight: h });
+    },
+    [updateSettings],
+  );
+  const endPanelResize = useCallback(() => {
+    panelDrag.current = null;
+    setPanelResizing(false);
+  }, []);
+  useEffect(() => {
+    if (!panelResizing) return;
+    window.addEventListener("mousemove", movePanelResize);
+    window.addEventListener("mouseup", endPanelResize);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "row-resize";
+    return () => {
+      window.removeEventListener("mousemove", movePanelResize);
+      window.removeEventListener("mouseup", endPanelResize);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [panelResizing, movePanelResize, endPanelResize]);
+
+  // 多仓库：Git 面板 / 状态栏操作的“项目”= 当前仓库视角（找不到时退回项目根自身）
+  const activeRepo: RepoInfo | null = useMemo(() => {
+    if (!selected) return null;
+    return repos.find((r) => r.root === activeRepoPath) ?? repos[0] ?? null;
+  }, [selected, repos, activeRepoPath]);
+  const gitProject: ProjectInfo | null = useMemo(() => {
+    if (!selected) return null;
+    if (!activeRepo) return selected;
+    return {
+      ...selected,
+      path: activeRepo.root,
+      name: activeRepo.name,
+      is_git: true,
+      branch: activeRepoGit?.branch ?? null,
+      dirty_count: activeRepoGit?.dirty_count ?? 0,
+    };
+  }, [selected, activeRepo, activeRepoGit]);
+
   return (
     <LangProvider lang={settings.language}>
     <div className="app">
       <TitleBar
         projectPath={selected?.path ?? null}
+        projectName={selected?.name ?? null}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={toggleSidebar}
         canBack={navCan.back}
         canFwd={navCan.fwd}
         onBack={navBack}
@@ -870,6 +1184,8 @@ export default function App() {
           view={view}
           hasProject={selected !== null}
           collapsed={!sidebarOpen}
+          sidebarWidth={settings.sidebarWidth}
+          onSidebarWidthChange={(w) => updateSettings({ sidebarWidth: w })}
           onViewChange={handleViewChange}
           onToggleCollapse={toggleSidebar}
           onOpenSettings={openSettings}
@@ -888,7 +1204,10 @@ export default function App() {
             />
           ) : view === "git" ? (
             <GitPanel
-              project={selected}
+              project={gitProject}
+              repos={repos}
+              activeRepo={activeRepo?.root ?? ""}
+              onSwitchRepo={switchRepo}
               onToast={showError}
               onGitChanged={handleGitChanged}
               onOpenDiff={handleOpenDiff}
@@ -941,11 +1260,16 @@ export default function App() {
                   onSaveDiff={handleSaveDiff}
                   onDiffDirtyChange={handleDiffDirtyChange}
                   onReloadExternal={handleReloadExternal}
+                  onCursor={handleCursor}
+                  projectRoot={selected?.path ?? null}
+                  revealRequest={revealRequest}
                 />
               </Suspense>
             )}
           </div>
-          <div className={`bottom-panel ${panelCollapsed ? "collapsed" : ""}`}>
+          <div className={`bottom-panel ${panelCollapsed ? "collapsed" : ""} ${panelResizing ? "dragging" : ""}`} style={{ height: settings.panelHeight }}>
+            {/* 顶部拖拽手柄：向上拉高/向下收矮底部面板 */}
+            <span className="panel-resizer" onMouseDown={startPanelResize} data-dragging={panelResizing || undefined} />
             <div className="panel-bar">
               <div className="panel-tabs">
                 <button
@@ -965,6 +1289,17 @@ export default function App() {
                   }}
                 >
                   {tr("panel.log")}
+                </button>
+                <button
+                  className={`panel-tab ${panelTab === "search" ? "active" : ""}`}
+                  title={tr("panel.search")}
+                  onClick={() => {
+                    setPanelTab("search");
+                    setPanelCollapsed(false);
+                    setSearchFocusSignal((s) => s + 1);
+                  }}
+                >
+                  {tr("panel.search")}
                 </button>
               </div>
               <div className="panel-actions">
@@ -1157,12 +1492,23 @@ export default function App() {
               <div className={`panel-view ${panelTab === "log" ? "" : "hidden"}`}>
                 <LogView active={panelTab === "log" && !panelCollapsed} ask={ask} />
               </div>
+              <div className={`panel-view ${panelTab === "search" ? "" : "hidden"}`}>
+                <SearchPane
+                  projectPath={selected?.path ?? null}
+                  focusSignal={searchFocusSignal}
+                  onOpenFile={handleOpenFileAtLine}
+                  onToast={showError}
+                />
+              </div>
             </div>
           </div>
         </div>
       </div>
       <StatusBar
-        project={selected}
+        project={gitProject}
+        cursor={cursor}
+        language={activeTab && activeTab.kind === "file" ? langForPath(activeTab.path) : null}
+        indent={`${settings.tabSize}`}
         onToast={showError}
         onGitChanged={handleGitChanged}
       />
@@ -1173,6 +1519,18 @@ export default function App() {
         onChange={updateSettings}
       />
       <QuickInput config={askCfg} onResolve={resolveAsk} />
+      <CommandPalette open={commandOpen} commands={commands} onClose={() => setCommandOpen(false)} />
+      {dropActive && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-inner">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z" />
+            </svg>
+            <div className="drop-overlay-title">{tr("drop.title")}</div>
+            <div className="drop-overlay-sub">{tr("drop.sub")}</div>
+          </div>
+        </div>
+      )}
       {error && <div className="toast">{error}</div>}
     </div>
     </LangProvider>

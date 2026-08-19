@@ -5,6 +5,11 @@ import { useT } from "../i18n";
 interface Props {
   /** 当前项目路径（搜索范围）；无项目时搜索框禁用 */
   projectPath: string | null;
+  /** 当前项目名：搜索框未输入时显示（需求） */
+  projectName: string | null;
+  /** 侧栏展开状态（右上角折叠按钮用） */
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
   canBack: boolean;
   canFwd: boolean;
   onBack: () => void;
@@ -15,7 +20,7 @@ interface Props {
   onTogglePanel: () => void;
 }
 
-/** VS Code 式顶部标题栏：前进/后退 + 居中文件搜索框 + 右上角面板开关 */
+/** VS Code 式顶部标题栏：前进/后退 + 居中文件搜索框 + 右上角侧栏/面板开关 */
 export const TitleBar = memo(function TitleBar(p: Props) {
   const t = useT();
   const [query, setQuery] = useState("");
@@ -88,7 +93,8 @@ export const TitleBar = memo(function TitleBar(p: Props) {
           <input
             ref={inputRef}
             className="tb-search"
-            placeholder={p.projectPath ? t("tb.searchPlaceholder") : t("tb.searchNoProject")}
+            // 未输入时默认显示当前项目名（需求）；无项目时提示
+            placeholder={p.projectPath ? (p.projectName ?? t("tb.searchPlaceholder")) : t("tb.searchNoProject")}
             disabled={!p.projectPath}
             value={query}
             onChange={(e) => {
@@ -130,6 +136,17 @@ export const TitleBar = memo(function TitleBar(p: Props) {
         </div>
       </div>
       <div className="tb-side right" data-tauri-drag-region>
+        <button
+          className={`tb-btn ${p.sidebarOpen ? "on" : ""}`}
+          onClick={p.onToggleSidebar}
+          title={t("tb.toggleSidebar")}
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" stroke="currentColor" strokeWidth="1.1" />
+            <path d="M5.25 2.75v10.5" stroke="currentColor" strokeWidth="1.1" />
+            <rect x="2.6" y="10.1" width="1.7" height="2.3" rx="0.45" fill="currentColor" opacity={p.sidebarOpen ? 0.55 : 0.15} />
+          </svg>
+        </button>
         <button
           className={`tb-btn ${p.panelOpen ? "on" : ""}`}
           onClick={p.onTogglePanel}

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use git2::{BranchType, Repository, Status};
+use git2::{BranchType, Reference, Repository, Status};
 use serde::Serialize;
 
 // =====================================================================
@@ -38,6 +38,7 @@ pub fn git_info(path: &str) -> GitInfo {
 
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true);
+    opts.recurse_untracked_dirs(true);
     let dirty_count = match repo.statuses(Some(&mut opts)) {
         Ok(statuses) => statuses.len(),
         Err(_) => 0,
@@ -48,6 +49,112 @@ pub fn git_info(path: &str) -> GitInfo {
         branch,
         dirty_count,
     }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct RepoInfo {
+    /// 仓库根（绝对路径）
+    pub root: String,
+    /// 仓库目录名（展示用）
+    pub name: String,
+}
+
+/// 跳过扫描的常见大目录（避免深扫 node_modules 等拖慢仓库发现）。
+/// 注意：绝不能过滤 ".git" —— 它本身就是仓库检测目标。
+fn is_skip_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | "dist"
+            | "build"
+            | "target"
+            | "out"
+            | ".next"
+            | ".nuxt"
+            | "vendor"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".idea"
+            | ".vscode"
+    )
+}
+
+/// 扫描工作区内的全部 git 仓库根（含项目根自身）。
+/// 支持"项目文件夹内嵌多个 git 仓库"（VS Code 多仓库工作区）：
+/// 每找到一个含 .git 的目录即视为一个仓库根。
+pub fn discover_repos(root: &str) -> Vec<RepoInfo> {
+    let root_path = Path::new(root);
+    let mut out: Vec<RepoInfo> = Vec::new();
+    if !root_path.is_dir() {
+        return out;
+    }
+    if root_path.join(".git").exists() {
+        let name = root_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        out.push(RepoInfo {
+            root: root_path.to_string_lossy().into_owned(),
+            name,
+        });
+    }
+    let mut builder = ignore::WalkBuilder::new(root_path);
+    builder
+        .hidden(false)
+        .git_ignore(false)
+        .git_exclude(false)
+        .git_global(false)
+        .ignore(false)
+        .require_git(false)
+        .max_depth(Some(10)) // 防深扫；仓库一般不会比这更深
+        .filter_entry(|e| {
+            e.depth() == 0 || !is_skip_dir(e.file_name().to_string_lossy().as_ref())
+        });
+    for entry in builder.build() {
+        let Ok(entry) = entry else { continue };
+        let Some(ft) = entry.file_type() else { continue };
+        // 命中 .git（目录或 gitdir 文件）→ 父目录是仓库根
+        if !ft.is_dir() && entry.file_name() != ".git" {
+            continue;
+        }
+        if entry.file_name() != ".git" {
+            continue;
+        }
+        let Some(parent) = entry.path().parent() else { continue };
+        // 跳过已在结果中的根（项目根自身）
+        if out.iter().any(|r| r.root == parent.to_string_lossy()) {
+            continue;
+        }
+        let name = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        out.push(RepoInfo {
+            root: parent.to_string_lossy().into_owned(),
+            name,
+        });
+    }
+    // 稳定排序：库根尽量靠前，其余按路径
+    out.sort_by(|a, b| {
+        let a_is_self = a.root == root_path.to_string_lossy();
+        let b_is_self = b.root == root_path.to_string_lossy();
+        match (a_is_self, b_is_self) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.root.cmp(&b.root),
+        }
+    });
+    out
+}
+
+#[tauri::command]
+pub async fn discover_repos_cmd(path: String) -> Result<Vec<RepoInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(discover_repos(&path)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // =====================================================================
@@ -133,6 +240,9 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
 
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true);
+    // 递归展开未跟踪目录：否则整个目录（如 node_modules/）会作为单一条目
+    // 出现在变更列表里，变成一坨"文件夹"且无法逐文件查看/提交
+    opts.recurse_untracked_dirs(true);
     let statuses = repo.statuses(Some(&mut opts)).map_err(|e| e.to_string())?;
 
     let mut files = Vec::new();
@@ -209,6 +319,7 @@ pub fn status_map(root: &str) -> HashMap<String, String> {
     }
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true);
+    opts.recurse_untracked_dirs(true);
     let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
         return map;
     };
@@ -240,6 +351,69 @@ pub fn file_at_head(path: &str, file: &str) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(blob.content()).into_owned())
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct GitGutterLine {
+    /// worktree（编辑器侧）1 基起始行
+    pub start: u32,
+    /// 1 基结束行（含）
+    pub end: u32,
+    /// "added" | "modified" | "deleted"
+    pub kind: String,
+}
+
+/// 文件相对 HEAD 的改动行区间（编辑器左侧 gutter 标记）。新文件（不在 HEAD）整文件为 added。
+pub fn diff_file_gutter(path: &str, file: &str) -> Result<Vec<GitGutterLine>, String> {
+    let repo = Repository::discover(path).map_err(|e| e.to_string())?;
+    let head = repo.head().map_err(|e| e.to_string())?;
+    let tree = head.peel_to_tree().map_err(|e| e.to_string())?;
+    let mut opts = git2::DiffOptions::new();
+    opts.pathspec(file);
+    let diff = repo
+        .diff_tree_to_workdir(Some(&tree), Some(&mut opts))
+        .map_err(|e| e.to_string())?;
+    let mut out: Vec<GitGutterLine> = Vec::new();
+    diff.foreach(
+        &mut |_delta, _progress| true,
+        None,
+        Some(&mut |_delta, hunk: git2::DiffHunk<'_>| {
+            let old_lines = hunk.old_lines();
+            let new_lines = hunk.new_lines();
+            if new_lines == 0 {
+                // 纯删除：new 侧没有这些行，把标记锚定到删除点（new_start 为插入点）
+                let start = if hunk.new_start() == 0 { 1 } else { hunk.new_start() };
+                out.push(GitGutterLine {
+                    start,
+                    end: start,
+                    kind: "deleted".into(),
+                });
+            } else if old_lines == 0 {
+                out.push(GitGutterLine {
+                    start: hunk.new_start(),
+                    end: hunk.new_start() + new_lines - 1,
+                    kind: "added".into(),
+                });
+            } else {
+                out.push(GitGutterLine {
+                    start: hunk.new_start(),
+                    end: hunk.new_start() + new_lines - 1,
+                    kind: "modified".into(),
+                });
+            }
+            true
+        }),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn git_diff_file_cmd(path: String, file: String) -> Result<Vec<GitGutterLine>, String> {
+    tauri::async_runtime::spawn_blocking(move || diff_file_gutter(&path, &file))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -652,15 +826,52 @@ pub fn git_pull(path: &str) -> Result<String, String> {
     git_cli_timeout(path, &["pull"], NETWORK_TIMEOUT)
 }
 
+// =====================================================================
+// 名称校验：进 argv 的分支/远程名必须先过这里
+// =====================================================================
+
+/// 分支名校验：git 的 parse-options 会把 - 开头的参数解析为选项，而 refname
+/// 规则允许 - 开头（git branch -- -foo 可创建），恶意仓库可借分支名注入 git
+/// 选项（如 --force）。先拒绝 - 开头，其余字符规则交给 libgit2 的 refname
+/// 校验（与 git check-ref-format 一致）。
+fn valid_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && Reference::is_valid_name(&format!("refs/heads/{name}"))
+}
+
+/// 远程名校验：作为 config 子段名（remote.<name>.url），无 refname 规则可套用。
+/// 拒绝 - 开头（选项注入）、. 开头与空白/控制字符（config 解析歧义）、反斜杠。
+fn valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !name.contains('\\')
+}
+
+/// 远程地址校验：- 开头会被 git 当选项解析（选项注入）；控制字符（尤其换行）
+/// 会破坏 git credential 的 stdin 协议（可伪造 protocol/host 行，把凭据写向
+/// 别的 host）。
+fn valid_remote_url(url: &str) -> bool {
+    !url.is_empty() && !url.starts_with('-') && !url.chars().any(|c| c.is_control())
+}
+
 /// 切换分支：本地分支直接 switch；远程跟踪分支（origin/x）学 VSCode——
 /// 有同名本地分支则切到它，否则 `switch -c <短名> --track <远程>` 创建跟踪分支
 pub fn git_switch(path: &str, branch: &str) -> Result<String, String> {
+    if !valid_branch_name(branch) {
+        return Err(format!("分支名不合法：{branch}"));
+    }
     let repo = open(path)?;
     if repo.find_branch(branch, BranchType::Local).is_ok() {
         return git_cli(path, &["switch", branch]);
     }
     if repo.find_branch(branch, BranchType::Remote).is_ok() {
         let short = branch.split_once('/').map(|(_, rest)| rest).unwrap_or(branch);
+        if !valid_branch_name(&short) {
+            return Err(format!("分支名不合法：{short}"));
+        }
         if repo.find_branch(short, BranchType::Local).is_ok() {
             return git_cli(path, &["switch", short]);
         }
@@ -671,11 +882,17 @@ pub fn git_switch(path: &str, branch: &str) -> Result<String, String> {
 
 /// 新建分支并切换过去（git switch -c）
 pub fn git_create_branch(path: &str, name: &str) -> Result<String, String> {
+    if !valid_branch_name(name) {
+        return Err(format!("分支名不合法：{name}"));
+    }
     git_cli(path, &["switch", "-c", name])
 }
 
 /// 删除分支（git branch -d，未合并时安全失败）
 pub fn git_delete_branch(path: &str, name: &str) -> Result<String, String> {
+    if !valid_branch_name(name) {
+        return Err(format!("分支名不合法：{name}"));
+    }
     git_cli(path, &["branch", "-d", name])
 }
 
@@ -721,14 +938,29 @@ pub fn git_remotes(path: &str) -> Result<Vec<GitRemote>, String> {
 }
 
 pub fn git_add_remote(path: &str, name: &str, url: &str) -> Result<String, String> {
+    if !valid_remote_name(name) {
+        return Err(format!("远程名不合法：{name}"));
+    }
+    if !valid_remote_url(url) {
+        return Err(format!("远程地址不合法：{url}"));
+    }
     git_cli(path, &["remote", "add", name, url])
 }
 
 pub fn git_remove_remote(path: &str, name: &str) -> Result<String, String> {
+    if !valid_remote_name(name) {
+        return Err(format!("远程名不合法：{name}"));
+    }
     git_cli(path, &["remote", "remove", name])
 }
 
 pub fn git_set_remote_url(path: &str, name: &str, url: &str) -> Result<String, String> {
+    if !valid_remote_name(name) {
+        return Err(format!("远程名不合法：{name}"));
+    }
+    if !valid_remote_url(url) {
+        return Err(format!("远程地址不合法：{url}"));
+    }
     git_cli(path, &["remote", "set-url", name, url])
 }
 
@@ -747,6 +979,9 @@ pub fn git_push_upstream(path: &str) -> Result<String, String> {
 
 /// 重命名分支（git branch -m old new）
 pub fn git_rename_branch(path: &str, old: &str, new: &str) -> Result<String, String> {
+    if !valid_branch_name(old) || !valid_branch_name(new) {
+        return Err(format!("分支名不合法：{old} → {new}"));
+    }
     git_cli(path, &["branch", "-m", old, new])
 }
 
@@ -1181,6 +1416,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 分支/远程名进 argv 前的注入防护：- 开头会被 git 解析为选项
+    #[test]
+    fn name_validation_blocks_option_injection() {
+        // - 开头：选项注入载体（git branch -- -foo 可创建这种分支）
+        assert!(!valid_branch_name("-oProxyCommand=x"));
+        assert!(!valid_branch_name("--force"));
+        assert!(!valid_branch_name("-"));
+        // 空与违反 refname 规则
+        assert!(!valid_branch_name(""));
+        assert!(!valid_branch_name("a..b"));
+        assert!(!valid_branch_name("a b"));
+        assert!(!valid_branch_name("feature.lock"));
+        assert!(!valid_branch_name("a\\b"));
+        // 合法名（含层级、中划线、点号）
+        assert!(valid_branch_name("main"));
+        assert!(valid_branch_name("feature/x"));
+        assert!(valid_branch_name("fix-123"));
+        assert!(valid_branch_name("release/v1.2"));
+
+        // 远程名：选项注入与 config 歧义形态
+        assert!(!valid_remote_name("-x"));
+        assert!(!valid_remote_name(""));
+        assert!(!valid_remote_name(".hidden"));
+        assert!(!valid_remote_name("a b"));
+        assert!(!valid_remote_name("a\\b"));
+        assert!(valid_remote_name("origin"));
+        assert!(valid_remote_name("upstream-2"));
+
+        // 远程地址：- 开头（选项注入）与控制字符（credential stdin 协议伪造）
+        assert!(!valid_remote_url("--upload-pack=evil"));
+        assert!(!valid_remote_url("https://a\nhost=evil\n"));
+        assert!(!valid_remote_url(""));
+        assert!(valid_remote_url("https://github.com/u/r.git"));
+        assert!(valid_remote_url("git@github.com:u/r.git"));
+        assert!(valid_remote_url("/tmp/local-bare.git"));
+    }
+
+    /// 恶意分支名必须被函数入口拦截，而不是拼进 git argv
+    #[test]
+    fn branch_ops_reject_dangerous_names() {
+        let (dir, _repo) = temp_repo();
+        for evil in ["--force", "-oProxyCommand=x", "a..b", "a b"] {
+            let err = git_create_branch(&dir, evil).unwrap_err();
+            assert!(err.contains("分支名不合法"), "{evil} 应被拦截：{err}");
+            let err = git_delete_branch(&dir, evil).unwrap_err();
+            assert!(err.contains("分支名不合法"), "{evil} 应被拦截：{err}");
+            let err = git_rename_branch(&dir, "main", evil).unwrap_err();
+            assert!(err.contains("分支名不合法"), "{evil} 应被拦截：{err}");
+            let err = git_switch(&dir, evil).unwrap_err();
+            assert!(err.contains("分支名不合法"), "{evil} 应被拦截：{err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 恶意远程名/地址必须被函数入口拦截
+    #[test]
+    fn remote_ops_reject_dangerous_names() {
+        let (dir, _repo) = temp_repo();
+        // 远程名选项注入
+        let err = git_add_remote(&dir, "--mirror", "https://e.com/x.git").unwrap_err();
+        assert!(err.contains("远程名不合法"), "应拦截：{err}");
+        // 地址选项注入
+        let err = git_add_remote(&dir, "origin", "--upload-pack=evil").unwrap_err();
+        assert!(err.contains("远程地址不合法"), "应拦截：{err}");
+        // 地址含换行（credential stdin 协议伪造）
+        let err = git_add_remote(&dir, "origin", "https://a\nhost=evil\n").unwrap_err();
+        assert!(err.contains("远程地址不合法"), "应拦截：{err}");
+        // set-url / remove 同样拦截
+        let err = git_set_remote_url(&dir, "origin", "-x").unwrap_err();
+        assert!(err.contains("远程地址不合法"), "应拦截：{err}");
+        let err = git_remove_remote(&dir, "-x").unwrap_err();
+        assert!(err.contains("远程名不合法"), "应拦截：{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parse_http_remote_variants() {
         assert_eq!(
@@ -1200,5 +1510,34 @@ mod tests {
         assert_eq!(parse_http_remote("git@github.com:user/repo.git"), None);
         assert_eq!(parse_http_remote("ssh://git@github.com/user/repo.git"), None);
         assert_eq!(parse_http_remote(""), None);
+    }
+
+    #[test]
+    fn discover_finds_nested_repos() {
+        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("ark-discover-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repoA/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("repoB/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("plain/deep/nested")).unwrap();
+        // 项目根自身也是 git 仓库（最常见场景）
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+
+        let repos = discover_repos(dir.to_string_lossy().as_ref());
+        assert!(
+            repos.iter().any(|r| r.root.ends_with("/repoA")),
+            "应发现内嵌仓库 repoA"
+        );
+        assert!(
+            repos.iter().any(|r| r.root.ends_with("/repoB")),
+            "应发现内嵌仓库 repoB"
+        );
+        assert!(
+            repos.iter().any(|r| r.root == dir.to_string_lossy()),
+            "项目根自身应是仓库"
+        );
+        // plain 目录不是仓库
+        assert!(!repos.iter().any(|r| r.root.contains("/plain")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useT } from "../i18n";
 
 export type View = "projects" | "explorer" | "git";
@@ -84,6 +84,9 @@ interface Props {
   view: View;
   hasProject: boolean;
   collapsed: boolean;
+  /** 侧栏宽度 px（可拖拽调整） */
+  sidebarWidth: number;
+  onSidebarWidthChange: (w: number) => void;
   onViewChange: (v: View) => void;
   onToggleCollapse: () => void;
   onOpenSettings: () => void;
@@ -92,10 +95,16 @@ interface Props {
   children: ReactNode;
 }
 
+/** 侧栏最小/最大宽度 */
+const SIDEBAR_MIN = 180;
+const SIDEBAR_MAX = 480;
+
 export function Sidebar({
   view,
   hasProject,
   collapsed,
+  sidebarWidth,
+  onSidebarWidthChange,
   onViewChange,
   onToggleCollapse,
   onOpenSettings,
@@ -103,6 +112,46 @@ export function Sidebar({
   children,
 }: Props) {
   const t = useT();
+  // 拖拽手柄：按下记录起点，mousemove 实时更新宽度（受控 → 持久化由 App 负责）
+  const dragRef = useRef<{ startX: number; startW: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const onResizeStart = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      dragRef.current = { startX: e.clientX, startW: sidebarWidth };
+      setDragging(true);
+    },
+    [sidebarWidth],
+  );
+  const onResizeMove = useCallback(
+    (e: MouseEvent) => {
+      const d = dragRef.current;
+      if (!d) return;
+      const w = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, d.startW + (e.clientX - d.startX)));
+      onSidebarWidthChange(w);
+    },
+    [onSidebarWidthChange],
+  );
+  const onResizeEnd = useCallback(() => {
+    dragRef.current = null;
+    setDragging(false);
+  }, []);
+
+  // 拖动期间全局监听（handle 只在 mousedown 后启用，松开即停）
+  useEffect(() => {
+    if (!dragging) return;
+    window.addEventListener("mousemove", onResizeMove);
+    window.addEventListener("mouseup", onResizeEnd);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    return () => {
+      window.removeEventListener("mousemove", onResizeMove);
+      window.removeEventListener("mouseup", onResizeEnd);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [dragging, onResizeMove, onResizeEnd]);
+
   if (collapsed) {
     // 折叠态：VSCode 式图标栏
     return (
@@ -152,23 +201,9 @@ export function Sidebar({
   }
 
   return (
-    <div className="sidebar-wrap">
+    <div className={`sidebar-wrap ${dragging ? "dragging" : ""}`} style={{ width: sidebarWidth }}>
       <aside className="sidebar">
-        <div className="sidebar-top">
-          <span className="sidebar-brand">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 3 3 8.5v7L12 21l9-5.5v-7L12 3Z" />
-              <path d="M12 12 3 8.5" />
-              <path d="M12 12v9" />
-              <path d="m12 12 9-3.5" />
-            </svg>
-            Ark
-          </span>
-          <button className="icon-btn" title={t("nav.collapse")} onClick={onToggleCollapse}>
-            <CollapseIcon collapsed={false} />
-          </button>
-        </div>
-
+        {/* 折叠侧栏用 ⌘B 或标题栏布局开关，顶部不再占独立品牌/按钮行 */}
         <nav className="side-nav">
           <button
             className={`side-nav-item ${view === "projects" ? "active" : ""}`}
@@ -211,6 +246,8 @@ export function Sidebar({
           </button>
         </div>
       </aside>
+      {/* 右侧拖拽手柄：拉宽侧栏让深层目录显示完整文件名 */}
+      <span className="drag-handle" onMouseDown={onResizeStart} data-dragging={dragging || undefined} />
     </div>
   );
 }

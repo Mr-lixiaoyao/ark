@@ -3,6 +3,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listDir, searchFiles, type TreeNode } from "../api";
 import { useT } from "../i18n";
 import { Chevron, CollapseAllIcon } from "./Chevron";
+import { FileBadge } from "./FileBadge";
 
 const stroke = {
   fill: "none",
@@ -50,18 +51,33 @@ function FolderIcon({ open }: { open: boolean }) {
   );
 }
 
-function FileIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <path d="M9.5 1H3.5A1.5 1.5 0 0 0 2 2.5v11A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 1zM10 5.5V2.26L13.24 5.5H10z" />
-    </svg>
-  );
-}
-
 interface MenuState {
   x: number;
   y: number;
   node: TreeNode | null; // null = 项目根
+}
+
+/** 路径末段（文件名/目录名） */
+function baseNameOf(p: string): string {
+  const i = p.lastIndexOf("/");
+  return i < 0 ? p : p.slice(i + 1);
+}
+
+/**
+ * Compact Folders（VS Code 同款）：从 start 目录起，若其已加载且恰好只有一个
+ * 子目录，则把路径链压缩显示为 A/B/C。返回链上除 start 外的后续目录路径；
+ * 遇到"未加载 / 子项数≠1 / 子项不是目录"即停。
+ */
+function compactTail(map: Map<string, TreeNode[]>, start: string): string[] {
+  const tail: string[] = [];
+  let cur = start;
+  for (;;) {
+    const kids = map.get(cur);
+    if (!kids || kids.length !== 1 || kids[0].kind !== "dir") break;
+    cur = kids[0].path;
+    tail.push(cur);
+  }
+  return tail;
 }
 
 /** 树节点：memo 化——同层其他目录加载/展开时，未受影响的节点跳过重渲染 */
@@ -72,6 +88,7 @@ const FileNode = memo(function FileNode({
   childrenMap,
   loadingDirs,
   onToggle,
+  onLoad,
   onOpen,
   onContextMenu,
 }: {
@@ -81,6 +98,8 @@ const FileNode = memo(function FileNode({
   childrenMap: Map<string, TreeNode[]>;
   loadingDirs: Set<string>;
   onToggle: (path: string) => void;
+  /** 触加载入一个目录（懒加载层级深处时，自动预载唯一子目录链） */
+  onLoad: (path: string) => void;
   onOpen: (node: TreeNode) => void;
   onContextMenu: (e: React.MouseEvent, node: TreeNode) => void;
 }) {
@@ -89,15 +108,44 @@ const FileNode = memo(function FileNode({
   const isOpen = isDir && expanded.has(node.path);
   const kids = isDir ? childrenMap.get(node.path) : undefined;
   const kidsLoading = isDir && isOpen && loadingDirs.has(node.path);
+
+  // 紧凑折叠：本目录已展开且唯一子项是目录 → 链式压缩显示 A/B/C，
+  // 实际内容渲染链末端目录的 children，避免深层目录逐级点开
+  let compactDisplay: string | null = null;
+  let compactTarget: string | null = null;
+  let compactTitle: string | null = null;
+  if (isDir && isOpen && kids && kids.length === 1 && kids[0].kind === "dir") {
+    const first = kids[0];
+    const tail = compactTail(childrenMap, first.path);
+    // 显示名 = 自身 + 唯一子目录 + 其下的链（tail 从 first 之下开始，first 需手动拼上）
+    compactDisplay = [node.name, first.name, ...tail.map(baseNameOf)].join("/");
+    compactTarget = tail.length > 0 ? tail[tail.length - 1] : first.path;
+    compactTitle = compactTarget;
+  }
+  // 生效的 children 来源：压缩时用链末端，否则用自身
+  const effKids = compactTarget ? childrenMap.get(compactTarget) : kids;
+  const effLoading = compactTarget ? loadingDirs.has(compactTarget) : kidsLoading;
+
+  // 自动预载压缩链末端：处于紧凑折叠且链末端目录未加载时触发加载——
+  // 每层加载完重渲染后继续沿链推进（compactTarget 随 childrenMap 更新而延伸），
+  // 直到链末端出现可显示的内容。修复：不能只看首层唯一子目录，否则链中部加载后
+  // 末端永远不会被加载、内容空白。
+  useEffect(() => {
+    if (!isDir || !isOpen) return;
+    if (compactTarget && !childrenMap.has(compactTarget) && !loadingDirs.has(compactTarget)) {
+      onLoad(compactTarget);
+    }
+  }, [isDir, isOpen, compactTarget, childrenMap, loadingDirs, onLoad]); // eslint-disable-line react-hooks/exhaustive-deps
+
   return (
     <>
       <div
-        className={`tree-node ${isDir ? "tree-dir" : "tree-file"}`}
-        style={{ paddingLeft: depth * 14 + 8 }}
+        className={`tree-node ${isDir ? "tree-dir" : "tree-file"} ${compactTarget ? "tree-compact" : ""}`}
+        style={{ paddingLeft: depth * 10 + 8 }}
         role="button"
         tabIndex={0}
         aria-expanded={isDir ? isOpen : undefined}
-        title={node.path}
+        title={compactTitle ?? node.path}
         onClick={() => (isDir ? onToggle(node.path) : onOpen(node))}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -115,23 +163,23 @@ const FileNode = memo(function FileNode({
           </span>
         ) : (
           <span className="tree-icon">
-            <FileIcon />
+            <FileBadge name={node.name} />
           </span>
         )}
-        <span className="tree-name">{node.name}</span>
+        <span className="tree-name">{compactDisplay ?? node.name}</span>
         {node.status && (
           <span className={`tree-status git-${node.status}`} title={node.status}>
             {node.status}
           </span>
         )}
       </div>
-      {isOpen && kidsLoading && (
-        <div className="tree-node tree-info" style={{ paddingLeft: (depth + 1) * 14 + 8 }}>
+      {isOpen && effLoading && (
+        <div className="tree-node tree-info" style={{ paddingLeft: (depth + 1) * 10 + 8 }}>
           {t("tree.loading")}
         </div>
       )}
       {isOpen &&
-        kids?.map((c) => (
+        effKids?.map((c) => (
           <FileNode
             key={c.path}
             node={c}
@@ -140,6 +188,7 @@ const FileNode = memo(function FileNode({
             childrenMap={childrenMap}
             loadingDirs={loadingDirs}
             onToggle={onToggle}
+            onLoad={onLoad}
             onOpen={onOpen}
             onContextMenu={onContextMenu}
           />
@@ -206,6 +255,9 @@ export const FileTree = memo(function FileTree({
         if (path === projectPath) {
           onError(String(e));
           setRootNodes([]);
+        } else {
+          // 加载失败按空目录缓存：避免紧凑折叠的自动加载 effect 无限重试
+          setChildrenMap((prev) => new Map(prev).set(path, []));
         }
       } finally {
         if (seq === seqRef.current) {
@@ -312,6 +364,9 @@ export const FileTree = memo(function FileTree({
     setMenu({ x: e.clientX, y: e.clientY, node });
   }, []);
 
+  // 紧凑折叠的自动预载入口（loadDir 已 useCallback 稳定，可安全传给 memo 的 FileNode）
+  const handleLoad = useCallback((p: string) => void loadDir(p, false), [loadDir]);
+
   // 预构建菜单项（避免 JSX 内联闭包的 null 收窄问题）
   const menuItems: { label: string; onClick: () => void }[] = [];
   if (menu) {
@@ -356,6 +411,7 @@ export const FileTree = memo(function FileTree({
             childrenMap={childrenMap}
             loadingDirs={loadingDirs}
             onToggle={toggle}
+            onLoad={handleLoad}
             onOpen={onOpenFile}
             onContextMenu={openMenu}
           />
@@ -375,6 +431,7 @@ export const FileTree = memo(function FileTree({
         childrenMap={childrenMap}
         loadingDirs={loadingDirs}
         onToggle={toggle}
+        onLoad={handleLoad}
         onOpen={onOpenFile}
         onContextMenu={openMenu}
       />
@@ -384,9 +441,7 @@ export const FileTree = memo(function FileTree({
   return (
     <div className="sidebar-pane">
       <div className="sidebar-header">
-        <span className="sidebar-title" title={projectPath}>
-          {projectName}
-        </span>
+        {/* 项目名改由搜索框空态展示（见 placeholder），标题行只留操作按钮 */}
         <div className="sidebar-actions">
           <button className="icon-btn" title={t("tree.newFile")} aria-label={t("tree.newFile")} onClick={() => onNewFile(projectPath)}>
             <NewFileIcon />
@@ -416,7 +471,9 @@ export const FileTree = memo(function FileTree({
       <div className="tree-toolbar">
         <input
           className="tree-search"
-          placeholder={t("tree.search")}
+          // 未输入时默认显示当前项目名（需求：搜索框空态即项目名）
+          placeholder={projectName}
+          title={`${t("tree.search")} — ${projectPath}`}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />

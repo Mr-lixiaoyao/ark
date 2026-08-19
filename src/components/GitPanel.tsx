@@ -28,6 +28,7 @@ import { useT } from "../i18n";
 import { withCredentialGuide, withIdentityGuide } from "../gitAuth";
 import type { AskFn } from "./QuickInput";
 import { Chevron } from "./Chevron";
+import { Select } from "./Select";
 
 const stroke = {
   fill: "none",
@@ -95,10 +96,15 @@ const SpinIcon = ({ size = 13 }: { size?: number }) => (
 
 interface Props {
   project: ProjectInfo | null;
+  /** 项目内发现的全部 git 仓库根（多仓库时显示切换器；project 已是当前仓库视角） */
+  repos: { root: string; name: string }[];
+  /** 当前操作仓库根 */
+  activeRepo: string;
+  onSwitchRepo: (root: string) => void;
   onToast: (msg: string) => void;
   onGitChanged: () => void;
-  /** 点击变更文件：在主编辑区打开 diff tab */
-  onOpenDiff: (file: string) => void;
+  /** 点击变更文件：在主编辑区打开 diff tab（新增文件由 App 直接打开工作区） */
+  onOpenDiff: (file: string, kind?: string) => void;
   /** 顶部询问弹层（window.prompt/confirm 不可用，输入与确认都走这里） */
   ask: AskFn;
 }
@@ -122,7 +128,7 @@ const BUSY_KEYS: { key: string; label: string }[] = [
 interface FileRowProps {
   f: { path: string; staged: boolean; worktree: boolean; kind: string };
   busy: boolean;
-  onOpenDiff: (file: string) => void;
+  onOpenDiff: (file: string, kind?: string) => void;
   onStage: (file: string, stage: boolean) => void;
   onDiscard: (file: string) => void;
 }
@@ -142,6 +148,23 @@ const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard 
   const dir = idx > 0 ? f.path.slice(0, idx + 1) : "";
   const base = idx > 0 ? f.path.slice(idx + 1) : f.path;
   const kind = f.staged ? "staged" : f.worktree ? "worktree" : "clean";
+  // git 状态字母：U=未跟踪新增 A=已暂存新增 M=修改 D=删除 R=重命名 C=冲突 T=类型改变
+  const letter =
+    f.kind === "added"
+      ? f.staged
+        ? "A"
+        : "U"
+      : f.kind === "modified"
+        ? "M"
+        : f.kind === "deleted"
+          ? "D"
+          : f.kind === "renamed"
+            ? "R"
+            : f.kind === "conflict"
+              ? "C"
+              : f.kind === "typechange"
+                ? "T"
+                : "";
   return (
     <div className="gv-file" title={`${f.path}（${KIND_LABEL[f.kind] ?? f.kind}）\n${t("git.diffTitle")}`}>
       <span
@@ -149,20 +172,22 @@ const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard 
         aria-label={f.staged ? t("ov.staged") : t("ov.unstaged")}
         title={`${f.staged ? t("ov.staged") : t("ov.unstaged")} · ${KIND_LABEL[f.kind] ?? f.kind}`}
       />
+      <span className={`git-letter git-letter-${kind}`}>{letter}</span>
       <span
         className={`gv-file-name git-status-${kind}`}
         role="button"
         tabIndex={0}
-        onClick={() => onOpenDiff(f.path)}
+        onClick={() => onOpenDiff(f.path, f.kind)}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            onOpenDiff(f.path);
+            onOpenDiff(f.path, f.kind);
           }
         }}
       >
-        {dir && <span className="gv-file-dir">{dir}</span>}
+        {/* 文件名为主，路径作为后面的弱化注释 */}
         {base}
+        {dir && <span className="gv-file-dir">{dir}</span>}
       </span>
       <span className="git-file-actions">
         {!f.staged && f.worktree && (
@@ -194,7 +219,16 @@ const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard 
   );
 });
 
-export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged, onOpenDiff, ask }: Props) {
+export const GitPanel = memo(function GitPanel({
+  project,
+  repos,
+  activeRepo,
+  onSwitchRepo,
+  onToast,
+  onGitChanged,
+  onOpenDiff,
+  ask,
+}: Props) {
   const t = useT();
   const BUSY_LABEL: Record<string, string> = Object.fromEntries(
     BUSY_KEYS.map(({ key, label }) => [key, t(label)]),
@@ -202,6 +236,17 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
+  // 提交消息自动扩充：默认一行，输入多行时按内容增高（上限由 CSS max-height 封顶）
+  const msgRef = useRef<HTMLTextAreaElement>(null);
+  const autoGrowMessage = useCallback(() => {
+    const el = msgRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, []);
+  useEffect(() => {
+    autoGrowMessage();
+  }, [commitMsg, autoGrowMessage]);
   const [busy, setBusy] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [commitMenuOpen, setCommitMenuOpen] = useState(false);
@@ -361,7 +406,12 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
 
   /** 提交：mode = commit（仅提交）/ push（提交并推送）/ sync（提交并同步 = 拉取 + 推送） */
   const doCommit = async (mode: "commit" | "push" | "sync" = "commit") => {
-    if (!project || !commitMsg.trim()) return;
+    if (!project) return;
+    // 按钮不再因空消息置灰：点击时若没写消息给明确提示（VS Code 行为）
+    if (!commitMsg.trim()) {
+      onToast(t("git.msgRequired"));
+      return;
+    }
     setCommitMenuOpen(false);
     // VSCode 式行为：无暂存变更时不静默禁用，而是询问是否自动暂存全部后提交
     if (staged.length === 0) {
@@ -673,6 +723,19 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
 
   return (
     <div className="git-view">
+      {/* 多仓库工作区：仓库切换（单仓库时隐藏） */}
+      {repos.length > 1 && (
+        <div className="gv-repo-bar" title={t("git.chooseRepo")}>
+          <span className="gv-repo-label">{t("git.repo")}</span>
+          <Select
+            className="gv-repo-select"
+            value={activeRepo}
+            options={repos.map((r) => ({ value: r.root, label: r.name }))}
+            onChange={onSwitchRepo}
+            placement="down"
+          />
+        </div>
+      )}
       <div className="gv-header">
         <span className="gv-title">{status && status.files.length > 0 ? t("git.count", { n: status.files.length }) : t("git.title")}</span>
         <span className="gv-actions">
@@ -773,32 +836,40 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
 
       <div className="gv-commit">
         <div className="gv-commit-box">
-          <textarea
-            className="git-commit-msg"
-            placeholder={t("git.commitPlaceholder", { branch: status?.branch ?? "main" })}
-            value={commitMsg}
-            onChange={(e) => setCommitMsg(e.target.value)}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") void doCommit();
-            }}
-          />
-          <div className="gv-commit-bar">
+          <div className="gv-commit-msg-row">
+            <textarea
+              ref={msgRef}
+              rows={1}
+              className="git-commit-msg"
+              placeholder={t("git.commitPlaceholder", { branch: status?.branch ?? "main" })}
+              value={commitMsg}
+              onChange={(e) => {
+                setCommitMsg(e.target.value);
+                autoGrowMessage();
+              }}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") void doCommit();
+              }}
+            />
+            {/* AI 生成提交信息：置于输入框内右上角 */}
             <button
-              className="icon-btn ai-btn"
+              className="icon-btn ai-btn gv-commit-ai"
               title={t("git.aiGen")}
               onClick={() => void doGenerate()}
               disabled={busy !== null}
             >
               {busy === "ai" ? <SpinIcon size={14} /> : <SparkleIcon />}
             </button>
+          </div>
+          <div className="gv-commit-bar">
             <div
-              className={`gv-commit-split-btn ${busy !== null || !commitMsg.trim() || !canCommit ? "disabled" : ""}`}
+              className={`gv-commit-split-btn ${busy !== null || !canCommit ? "disabled" : ""}`}
               ref={commitMenuRef}
             >
               <button
                 className="gv-commit-main"
                 onClick={() => void doCommit("commit")}
-                disabled={busy !== null || !commitMsg.trim() || !canCommit}
+                disabled={busy !== null || !canCommit}
               >
                 {busy === "commit" ? <SpinIcon /> : <CheckIcon />}
                 <span>
@@ -809,7 +880,7 @@ export const GitPanel = memo(function GitPanel({ project, onToast, onGitChanged,
               <button
                 className={`gv-commit-caret ${commitMenuOpen ? "open" : ""}`}
                 title={t("git.commitMore")}
-                disabled={busy !== null || !commitMsg.trim() || !canCommit}
+                disabled={busy !== null || !canCommit}
                 onClick={() => setCommitMenuOpen((o) => !o)}
               >
                 <ChevronDownIcon />

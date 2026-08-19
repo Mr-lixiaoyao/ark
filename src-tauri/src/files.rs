@@ -29,40 +29,57 @@ pub struct FileContent {
     pub content: String,
 }
 
+#[derive(Serialize)]
+pub struct GrepMatch {
+    /// 相对项目根的路径（显示用）
+    pub path: String,
+    /// 绝对路径（打开文件用）
+    pub abs_path: String,
+    /// 1 基行号
+    pub line: usize,
+    /// 命中行文本（超长截断）
+    pub text: String,
+}
+
+#[derive(Serialize)]
+pub struct IndexedFile {
+    /// 绝对路径（注册为 Monaco model 的 URI）
+    pub abs_path: String,
+    pub content: String,
+}
+
 // =====================================================================
 // 文件树懒加载（VSCode 式：展开目录时只读一层）
 // =====================================================================
 
-struct StatusCache {
-    root: PathBuf,
+struct StatusEntry {
     at: Instant,
     /// Arc 包裹：大仓库着色图可能有上万条目，命中时 clone 整个 HashMap 是 O(n)，
     /// clone Arc 只是引用计数 +1
     map: std::sync::Arc<HashMap<String, String>>,
 }
 
-static STATUS_CACHE: OnceLock<Mutex<Option<StatusCache>>> = OnceLock::new();
+/// 按仓库根缓存的 git 状态着色图（支持一个项目内含多个 git 仓库，各自一份缓存）
+static STATUS_CACHE: OnceLock<Mutex<HashMap<PathBuf, StatusEntry>>> = OnceLock::new();
 
-/// 带 TTL 的 git 状态着色缓存；force 时跳过缓存重新全仓扫描
+/// 带 TTL 的 git 状态着色缓存（按仓库根分桶）；force 时跳过缓存重新全仓扫描
 fn status_map_cached(root: &Path, force: bool) -> std::sync::Arc<HashMap<String, String>> {
-    let guard = STATUS_CACHE.get().and_then(|m| m.lock().ok());
-    if let Some(g) = guard.as_ref() {
-        if !force {
-            if let Some(c) = g.as_ref() {
-                if c.root == root && c.at.elapsed() < STATUS_CACHE_TTL {
-                    return c.map.clone();
-                }
+    let mut map_guard = STATUS_CACHE.get_or_init(Default::default).lock().unwrap();
+    if !force {
+        if let Some(e) = map_guard.get(root) {
+            if e.at.elapsed() < STATUS_CACHE_TTL {
+                return e.map.clone();
             }
         }
     }
     let map = std::sync::Arc::new(crate::git::status_map(root.to_string_lossy().as_ref()));
-    if let Some(mut g) = guard {
-        *g = Some(StatusCache {
-            root: root.to_path_buf(),
+    map_guard.insert(
+        root.to_path_buf(),
+        StatusEntry {
             at: Instant::now(),
             map: map.clone(),
-        });
-    }
+        },
+    );
     map
 }
 
@@ -207,9 +224,174 @@ pub async fn search_files(
     .map_err(|e| e.to_string())?
 }
 
+/// 内容搜索跳过大于该大小的文件（避免读大产物/二进制）
+const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// 命中行文本最大展示字符数（超出截断加省略号）
+const MAX_GREP_LINE_CHARS: usize = 240;
+
+/// 全局内容搜索（⌘⇧F）：.gitignore 过滤 + 跳过二进制/大文件，逐行子串匹配（不区分大小写）
+fn grep_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<GrepMatch>, String> {
+    let root_path = PathBuf::from(root);
+    if !root_path.is_dir() {
+        return Err("目录不存在".to_string());
+    }
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return Err("搜索内容为空".to_string());
+    }
+    let builder = walker_for(&root_path, None);
+
+    let mut out = Vec::new();
+    for entry in builder.build() {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let ep = entry.path();
+        let Some(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(rel) = ep.strip_prefix(&root_path) else { continue };
+        if rel.components().any(|c| c.as_os_str() == ".git") {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(ep) else { continue };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(ep) else { continue };
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            continue; // 二进制
+        }
+        let content = String::from_utf8_lossy(&bytes);
+        let rel_path = rel.to_string_lossy().into_owned();
+        let abs_path = ep.to_string_lossy().into_owned();
+        for (i, line_raw) in content.lines().enumerate() {
+            let line = line_raw.trim_end();
+            if line.to_lowercase().contains(&q) {
+                let text: String = if line.chars().count() > MAX_GREP_LINE_CHARS {
+                    let truncated: String = line.chars().take(MAX_GREP_LINE_CHARS).collect();
+                    format!("{truncated}…")
+                } else {
+                    line.to_string()
+                };
+                out.push(GrepMatch {
+                    path: rel_path.clone(),
+                    abs_path: abs_path.clone(),
+                    line: i + 1,
+                    text,
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    Ok(out)
+}
+
 #[tauri::command]
-pub async fn read_file(path: String) -> Result<FileContent, String> {
+pub async fn grep_files(
+    path: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<GrepMatch>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        grep_files_inner(&path, &query, limit.unwrap_or(500))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 参与项目级 TS/JS 智能提示的源文件扩展名
+fn is_indexable_src(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
+    )
+}
+
+/// 索引路径中应跳过的目录（产物/依赖，避免污染 TS 解析）
+fn is_skipped_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules" | ".git" | "dist" | "build" | "target" | ".next" | "out" | "vendor" | "coverage"
+    )
+}
+
+const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_INDEX_TOTAL_BYTES: u64 = 24 * 1024 * 1024;
+
+/// 项目 TS/JS 源文件索引（带内容）：Monaco TS worker 以此为虚拟文件系统，
+/// 让打开文件能跨文件补全/跳转（仅含内容，不含 node_modules 等）。
+fn index_source_files_inner(root: &str, limit: usize) -> Result<Vec<IndexedFile>, String> {
+    let root_path = PathBuf::from(root);
+    if !root_path.is_dir() {
+        return Err("目录不存在".to_string());
+    }
+    let builder = walker_for(&root_path, None);
+    let mut out: Vec<IndexedFile> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in builder.build() {
+        if out.len() >= limit || total >= MAX_INDEX_TOTAL_BYTES {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let ep = entry.path();
+        let Some(ft) = entry.file_type() else { continue };
+        if !ft.is_file() || !is_indexable_src(ep) {
+            continue;
+        }
+        let Ok(rel) = ep.strip_prefix(&root_path) else { continue };
+        if rel.components().any(|c| is_skipped_dir(&c.as_os_str().to_string_lossy())) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(ep) else { continue };
+        if meta.len() > MAX_INDEX_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(ep) else { continue };
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            continue; // 二进制
+        }
+        total += bytes.len() as u64;
+        out.push(IndexedFile {
+            abs_path: ep.to_string_lossy().into_owned(),
+            content: String::from_utf8_lossy(&bytes).into_owned(),
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn index_source_files(
+    path: String,
+    limit: Option<usize>,
+) -> Result<Vec<IndexedFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        index_source_files_inner(&path, limit.unwrap_or(800))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 判别路径类型（拖放文件/文件夹打开用）："file" | "dir"
+#[tauri::command]
+pub fn path_type(path: String) -> Result<String, String> {
+    let p = Path::new(&path);
+    if p.is_dir() {
+        Ok("dir".to_string())
+    } else if p.is_file() {
+        Ok("file".to_string())
+    } else {
+        Err("路径不存在".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn read_file(path: String) -> Result<FileContent, String> {    tauri::async_runtime::spawn_blocking(move || {
         let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件：{e}"))?;
         if !meta.is_file() {
             return Err("不是文件".to_string());
