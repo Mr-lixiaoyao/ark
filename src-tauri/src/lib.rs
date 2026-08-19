@@ -11,18 +11,22 @@ mod storage;
 mod terminal;
 mod watcher;
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::Connection;
 use tauri::{AppHandle, Emitter, Manager};
 
+/// 新建窗口的序号（首窗固定 label "main"，新窗依次 main-2 / main-3 …）
+static WINDOW_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub handle: AppHandle,
-    /// 前端是否已挂载（就绪后关窗才交给前端做未保存确认，避免前端未就绪时无法退出）
-    pub ui_ready: AtomicBool,
+    /// 已就绪（前端挂载完成）的窗口 label 集合。
+    /// 按窗口跟踪而非全局布尔：否则新窗口前端未挂载时关窗会被
+    /// prevent_close 卡死（全局标志已被主窗口置位，事件却无人监听）
+    pub ui_ready: Mutex<std::collections::HashSet<String>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -46,7 +50,7 @@ pub fn run() {
             app.manage(AppState {
                 db: db.clone(),
                 handle: handle.clone(),
-                ui_ready: AtomicBool::new(false),
+                ui_ready: Mutex::new(std::collections::HashSet::new()),
             });
             app.manage(logger::init_logger(&data_dir));
             logger::log(&app.state::<logger::LoggerState>(), "info", "app", "Ark 启动");
@@ -108,33 +112,71 @@ pub fn run() {
 
             Ok(())
         })
-        // 菜单自定义项（设置/切换侧栏/切换面板）→ 转发给前端
+        // 菜单自定义项（设置/切换侧栏/切换面板/关标签/关窗口/新建窗口）。
+        // 多窗口下动作只发给当前聚焦的窗口（回退到首窗），避免两个窗口同时响应
         .on_menu_event(|app, event| {
             let id = event.id().0.as_str();
             match id {
+                menu::MENU_NEW_WINDOW => {
+                    if let Err(e) = open_new_window(app) {
+                        eprintln!("新建窗口失败: {e}");
+                    }
+                }
                 menu::MENU_SETTINGS
                 | menu::MENU_TOGGLE_SIDEBAR
                 | menu::MENU_TOGGLE_PANEL
                 | menu::MENU_CLOSE_TAB
                 | menu::MENU_CLOSE_WINDOW => {
-                    let _ = app.emit(menu::MENU_EVENT, id);
+                    // get_focused_window 需 unstable feature，改为遍历窗口找聚焦者
+                    let target = app
+                        .webview_windows()
+                        .values()
+                        .find(|w| w.is_focused().unwrap_or(false))
+                        .cloned()
+                        .or_else(|| app.get_webview_window("main"));
+                    if let Some(w) = target {
+                        // 同上：window.emit 会广播，必须 emit_to 精确投递，配合前端窗口级监听。
+                        // 注意用 labeled(AnyLabel)：前端 getCurrentWindow().listen 注册的是
+                        // Window target，而 webview_window target 不会与之匹配（事件将丢失）
+                        let _ = w.emit_to(
+                            tauri::EventTarget::labeled(w.label()),
+                            menu::MENU_EVENT,
+                            id,
+                        );
+                    }
                 }
                 _ => {}
             }
         })
         // 关窗保护：前端就绪后，关窗（Cmd+Q / 关闭按钮）先 prevent 并通知前端做未保存确认；
         // 前端确认后调用 app_close 真正销毁窗口。前端未就绪时直接放行，避免卡死无法退出。
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let ready = window
                     .state::<AppState>()
                     .ui_ready
-                    .load(std::sync::atomic::Ordering::Acquire);
+                    .lock()
+                    .map(|s| s.contains(window.label()))
+                    .unwrap_or(false);
                 if ready {
                     api.prevent_close();
-                    let _ = window.emit("close://requested", ());
+                    // 必须精确投递到本窗口：window.emit 是全局广播，
+                    // 会让所有窗口的前端都收到 close://requested 而全部退出。
+                    // 用 labeled(AnyLabel) 匹配前端 Window/WebviewWindow 两种监听方式
+                    let _ = window.emit_to(
+                        tauri::EventTarget::labeled(window.label()),
+                        "close://requested",
+                        (),
+                    );
                 }
             }
+            // 窗口销毁后清理就绪记录，避免集合无限增长
+            tauri::WindowEvent::Destroyed => {
+                if let Ok(mut s) = window.state::<AppState>().ui_ready.lock() {
+                    s.remove(window.label());
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             projects::list_projects,
@@ -201,23 +243,40 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-/// 前端挂载完成通知（关窗保护依赖它）
+/// 前端挂载完成通知（关窗保护依赖它），按窗口记录
 #[tauri::command]
-fn ui_ready(state: tauri::State<'_, AppState>) {
-    state
-        .ui_ready
-        .store(true, std::sync::atomic::Ordering::Release);
+fn ui_ready(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>) {
+    if let Ok(mut s) = state.ui_ready.lock() {
+        s.insert(window.label().to_string());
+    }
 }
 
-/// 前端确认退出后真正销毁窗口（destroy 不触发 CloseRequested，避免死循环）
+/// 前端确认退出后真正销毁窗口（destroy 不触发 CloseRequested，避免死循环）。
+/// 多窗口：销毁发起调用的窗口，而不是固定 "main"
 #[tauri::command]
-fn app_close(handle: AppHandle) {
-    // 退出前主动回收终端子进程：依赖 Drop 的 SIGHUP 顺序不保证，
-    // 不 kill 的话强制退出时可能残留 shell 进程
-    if let Some(term) = handle.try_state::<terminal::TerminalState>() {
-        terminal::kill_all(&term);
+fn app_close(window: tauri::WebviewWindow) {
+    let app = window.app_handle();
+    // 终端会话全局共享：只在关闭最后一个窗口时回收，避免杀掉其他窗口正在用的终端
+    if app.webview_windows().len() <= 1 {
+        if let Some(term) = app.try_state::<terminal::TerminalState>() {
+            terminal::kill_all(&term);
+        }
     }
-    if let Some(w) = handle.get_webview_window("main") {
-        let _ = w.destroy();
-    }
+    let _ = window.destroy();
+}
+
+/// 新建窗口（文件菜单 → 新建窗口，⌘⇧N）：与主窗同尺寸/同标题栏样式
+fn open_new_window(app: &AppHandle) -> tauri::Result<()> {
+    let n = WINDOW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let label = format!("main-{n}");
+    let window = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+        .title("")
+        .inner_size(1200.0, 800.0)
+        .min_inner_size(940.0, 600.0)
+        .accept_first_mouse(true)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .traffic_light_position(tauri::Position::Logical(tauri::LogicalPosition::new(16.0, 14.0)))
+        .build()?;
+    let _ = window.set_focus();
+    Ok(())
 }

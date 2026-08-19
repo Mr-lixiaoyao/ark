@@ -12,6 +12,7 @@ pub const MENU_TOGGLE_SIDEBAR: &str = "toggle-sidebar";
 pub const MENU_TOGGLE_PANEL: &str = "toggle-panel";
 pub const MENU_CLOSE_TAB: &str = "close-tab";
 pub const MENU_CLOSE_WINDOW: &str = "close-window";
+pub const MENU_NEW_WINDOW: &str = "new-window";
 
 /// 菜单动作事件名（payload 为上述 id 字符串）
 pub const MENU_EVENT: &str = "menu://action";
@@ -50,6 +51,12 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<
     // ⌘W 留给"关闭标签页"（前端有标签时关标签，无标签时关窗口）；
     // "关闭窗口"保留 ⌘⇧W，功能不受影响
     let file_menu = SubmenuBuilder::new(app, "文件")
+        .item(
+            &MenuItemBuilder::with_id(MENU_NEW_WINDOW, "新建窗口")
+                .accelerator("CmdOrCtrl+Shift+N")
+                .build(app)?,
+        )
+        .separator()
         .item(
             &MenuItemBuilder::with_id(MENU_CLOSE_TAB, "关闭标签页")
                 .accelerator("CmdOrCtrl+W")

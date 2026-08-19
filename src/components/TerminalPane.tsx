@@ -124,6 +124,8 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
   const select = useCallback((id: number) => {
     setActiveId(id);
     setSplitPair((prev) => (prev && prev[0] !== id && prev[1] !== id ? null : prev));
+    // 等布局完成（display 切换）后再聚焦新会话，让用户直接输入
+    requestAnimationFrame(() => handlesRef.current.get(id)?.term.focus());
   }, []);
 
   const kill = useCallback((id: number) => closeSession(id), [closeSession]);
@@ -166,6 +168,13 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     if (!visible || !defaultDir || sessions.length > 0 || openingRef.current) return;
     void openSession(defaultDir);
   }, [visible, defaultDir, openSession]);
+
+  /// 面板从收起变为可见时，把焦点还给活动终端
+  useEffect(() => {
+    if (!visible) return;
+    const id = activeIdRef.current;
+    if (id != null) handlesRef.current.get(id)?.term.focus();
+  }, [visible]);
 
   /// 最后一个会话被关闭（会话数降到 0）且终端视图可见时，收起底部面板。
   /// 用 prevLen 区分"刚降为 0"与"初始就是 0"（启动/重开面板时 0→自动建，不误收起）。
@@ -228,6 +237,8 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       });
       ro.observe(node);
       handlesRef.current.set(id, { term, fit, ro });
+      // 新会话挂载即聚焦：让用户可以直接输入命令
+      term.focus();
     },
     [],
   );
@@ -247,7 +258,10 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
             key={s.id}
             className={`term-host ${isShown(s.id) ? "active" : ""} ${s.id === activeId ? "focused" : ""}`}
             onMouseDown={() => {
-              if (s.id !== activeIdRef.current) setActiveId(s.id);
+              if (s.id !== activeIdRef.current) {
+                setActiveId(s.id);
+                requestAnimationFrame(() => handlesRef.current.get(s.id)?.term.focus());
+              }
             }}
             ref={attachHost(s.id)}
           />

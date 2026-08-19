@@ -153,6 +153,8 @@ export default function App() {
   // 事件回调里取最新值
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const activeTabIdRef = useRef(activeTabId);
@@ -688,11 +690,12 @@ export default function App() {
   }, []);
 
   // 关窗保护：前端挂载后收到 close://requested（后端已 prevent_close），
-  // 有未保存标签则弹确认框，否则/确认后销毁窗口真正退出
+  // 有未保存标签则弹确认框，否则/确认后销毁窗口真正退出。
+  // 必须用窗口级监听：全局 listen 会收到其他窗口的关闭事件（多窗口下会全关）
   useEffect(() => {
     void uiReady();
     let unlisten: (() => void) | undefined;
-    void listen("close://requested", () => {
+    void getCurrentWindow().listen("close://requested", () => {
       void (async () => {
         const dirty = tabsRef.current.filter((t) => t.dirty);
         if (dirty.length === 0) {
@@ -748,6 +751,9 @@ export default function App() {
 
   const handleOpenFile = useCallback(async (node: TreeNode) => {
     if (node.kind !== "file") return;
+    // 默认文件编辑器行为：项目总览视图下打开外部文件（拖放/搜索等）时
+    // 切到文件浏览视图，让编辑器可见；无需先进入项目
+    if (viewRef.current === "projects") navigateTo("explorer");
     const existing = tabsRef.current.find((t) => t.kind === "file" && t.path === node.path);
     if (existing) {
       setActiveTabId(existing.tabId);
@@ -768,7 +774,7 @@ export default function App() {
       setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
       showError(String(e));
     }
-  }, [showError]);
+  }, [showError, navigateTo]);
 
   /// 拖放打开：文件直接打开查看（编辑/保存走绝对路径）；文件夹添加为项目并进入
   const handleDrop = useCallback(
@@ -843,10 +849,11 @@ export default function App() {
   }, [askConfirm, tr]);
 
   // 菜单栏动作（后端菜单项 → menu://action）→ 打开设置 / 切换侧栏 / 切换终端面板 /
-  // ⌘W 关闭当前标签（无标签时关闭窗口） / 关闭窗口
+  // ⌘W 关闭当前标签（无标签时关闭窗口） / 关闭窗口。
+  // 窗口级监听：全局 listen 会收到其他窗口的菜单动作，两个窗口同时响应
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    void listen<string>("menu://action", (event) => {
+    void getCurrentWindow().listen("menu://action", (event) => {
       const action = event.payload;
       if (action === "settings") {
         setSettingsOpen(true);
@@ -1241,7 +1248,7 @@ export default function App() {
         </Sidebar>
         <div className={`main-col ${panelMaximized && !panelCollapsed ? "panel-max" : ""}`}>
           <div className="main-area">
-            {view === "projects" || !selected ? (
+            {view === "projects" || (!selected && tabs.length === 0) ? (
               <ProjectOverview
                 project={selected}
                 onEnter={openProject}
