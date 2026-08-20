@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { listDir, searchFiles, type TreeNode } from "../api";
+import { listDir, searchFiles, clipboardFilePaths, copyInto, type TreeNode } from "../api";
 import { useT } from "../i18n";
+import { logAdd } from "../api";
 import { Chevron, CollapseAllIcon } from "./Chevron";
 import { FileBadge } from "./FileBadge";
 
@@ -87,21 +88,27 @@ const FileNode = memo(function FileNode({
   expanded,
   childrenMap,
   loadingDirs,
+  highlightPath,
   onToggle,
   onLoad,
   onOpen,
   onContextMenu,
+  onDelete,
 }: {
   node: TreeNode;
   depth: number;
   expanded: Set<string>;
   childrenMap: Map<string, TreeNode[]>;
   loadingDirs: Set<string>;
+  /** 当前激活 tab 对应的文件路径：匹配的节点高亮（reveal 定位） */
+  highlightPath: string | null;
   onToggle: (path: string) => void;
   /** 触加载入一个目录（懒加载层级深处时，自动预载唯一子目录链） */
   onLoad: (path: string) => void;
   onOpen: (node: TreeNode) => void;
   onContextMenu: (e: React.MouseEvent, node: TreeNode) => void;
+  /** 键盘 Delete/Backspace 删除（走 App 的确认框流程） */
+  onDelete: (node: TreeNode) => void;
 }) {
   const t = useT();
   const isDir = node.kind === "dir";
@@ -140,7 +147,8 @@ const FileNode = memo(function FileNode({
   return (
     <>
       <div
-        className={`tree-node ${isDir ? "tree-dir" : "tree-file"} ${compactTarget ? "tree-compact" : ""}`}
+        className={`tree-node ${isDir ? "tree-dir" : "tree-file"} ${compactTarget ? "tree-compact" : ""} ${highlightPath === node.path ? "tree-active" : ""}`}
+        data-path={node.path}
         style={{ paddingLeft: depth * 10 + 8 }}
         role="button"
         tabIndex={0}
@@ -152,6 +160,10 @@ const FileNode = memo(function FileNode({
             e.preventDefault();
             if (isDir) onToggle(node.path);
             else onOpen(node);
+          } else if (e.key === "Delete" || e.key === "Backspace") {
+            // 节点聚焦时按删除键（macOS 键盘 Delete 即 Backspace）
+            e.preventDefault();
+            onDelete(node);
           }
         }}
         onContextMenu={(e) => onContextMenu(e, node)}
@@ -187,10 +199,12 @@ const FileNode = memo(function FileNode({
             expanded={expanded}
             childrenMap={childrenMap}
             loadingDirs={loadingDirs}
+            highlightPath={highlightPath}
             onToggle={onToggle}
             onLoad={onLoad}
             onOpen={onOpen}
             onContextMenu={onContextMenu}
+            onDelete={onDelete}
           />
         ))}
     </>
@@ -201,6 +215,8 @@ export const FileTree = memo(function FileTree({
   projectName,
   projectPath,
   refreshKey,
+  revealPath,
+  externalFiles,
   onOpenFile,
   onRefresh,
   onNewFile,
@@ -215,6 +231,10 @@ export const FileTree = memo(function FileTree({
   projectPath: string;
   /** 外部触发整树刷新时自增（watcher 事件 / git 操作 / 文件增删改） */
   refreshKey: number;
+  /** 当前激活 tab 的文件路径：切换 tab 时自动展开祖先目录并高亮滚动到该文件 */
+  revealPath: string | null;
+  /** 项目外打开的文件（拖入/外部路径）：在树底部"外部文件"分组展示 */
+  externalFiles: { name: string; path: string }[];
   onOpenFile: (node: TreeNode) => void;
   onRefresh: () => void;
   onNewFile: (dirPath: string) => void;
@@ -318,6 +338,8 @@ export const FileTree = memo(function FileTree({
       if (!isOpen && !childrenMapRef.current.has(path) && !loadingDirsRef.current.has(path)) {
         void loadDir(path, false);
       }
+      // 展开的目录作为后续粘贴的目标
+      pasteTargetRef.current = path;
     },
     [loadDir],
   );
@@ -347,6 +369,51 @@ export const FileTree = memo(function FileTree({
     }, 250);
   }, [search, projectPath, onError]);
 
+  // 切换 tab 时自动定位：展开目标文件的全部祖先目录（逐级懒加载，每次目录
+  // 加载完成重渲染后本 effect 重跑推进下一级），高亮并滚动到目标节点。
+  // 项目外的文件（拖入/外部路径）不定位主树，由"外部文件"分组展示。
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!revealPath) return;
+    const inProject =
+      revealPath === projectPath || revealPath.startsWith(projectPath + "/");
+    if (!inProject) return;
+    // 搜索态会替换整棵树的渲染，先退出搜索才能看到定位结果
+    if (search.trim()) {
+      setSearch("");
+      return; // setSearch 触发重渲染后本 effect 重跑继续
+    }
+    // 计算祖先目录链（不含文件本身）：projectPath/a、projectPath/a/b …
+    const rel = revealPath.slice(projectPath.length + 1);
+    const parts = rel.split("/");
+    let cur = projectPath;
+    const dirs: string[] = [];
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = `${cur}/${parts[i]}`;
+      dirs.push(cur);
+    }
+    setExpanded((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const d of dirs) {
+        if (!next.has(d)) {
+          next.add(d);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    for (const d of dirs) {
+      if (!childrenMapRef.current.has(d) && !loadingDirsRef.current.has(d)) {
+        void loadDir(d, false);
+      }
+    }
+    // 节点已在 DOM（祖先均已加载）时滚动到可见；否则等待下次加载完成重试。
+    // 限定在本组件根元素内查询，避免多窗口/搜索结果误匹配
+    const el = rootRef.current?.querySelector(`[data-path="${CSS.escape(revealPath)}"]`);
+    el?.scrollIntoView({ block: "nearest" });
+  }, [revealPath, projectPath, childrenMap, loadingDirs, loadDir, search]);
+
   // 点击/右键别处时关闭菜单
   useEffect(() => {
     const close = () => setMenu(null);
@@ -358,35 +425,103 @@ export const FileTree = memo(function FileTree({
     };
   }, []);
 
+  // 粘贴目标目录：最近一次展开/右键的目录，否则项目根
+  const pasteTargetRef = useRef(projectPath);
+  useEffect(() => {
+    pasteTargetRef.current = projectPath;
+  }, [projectPath]);
+
+  // 把剪贴板中的文件/文件夹复制进 targetDir（全局 ⌘V 或右键菜单粘贴）
+  // pasting：复制大文件夹可能耗时数秒，树顶部显示"粘贴中"提示
+  const [pasting, setPasting] = useState(false);
+  const pasteInto = useCallback(
+    async (targetDir: string) => {
+      let paths: string[];
+      try {
+        paths = await clipboardFilePaths();
+      } catch (err) {
+        void logAdd("error", "ui", `粘贴：读取剪贴板失败 ${err}`);
+        onError(String(err));
+        return;
+      }
+      void logAdd("info", "ui", `粘贴：剪贴板 ${paths.length} 个文件，目标 ${targetDir}`);
+      if (paths.length === 0) return; // 剪贴板没有文件（如纯文本），不打扰
+      setPasting(true);
+      try {
+        const created = await copyInto(targetDir, paths);
+        void logAdd("info", "ui", `粘贴：已创建 ${created.join(", ")}`);
+        if (created.length > 0) onRefresh();
+      } catch (err) {
+        void logAdd("error", "ui", `粘贴失败：${err}`);
+        onError(String(err));
+      } finally {
+        setPasting(false);
+      }
+    },
+    [onError, onRefresh],
+  );
+
+  // 全局 ⌘V：任意位置（Finder 复制文件后）直接粘贴到当前目标目录。
+  // 焦点在文本输入场景（输入框 / Monaco 编辑器）时放行，保留默认文本粘贴。
+  // 600ms 防抖：系统按键重复（keydown repeat）会让一次 ⌘V 触发多次粘贴，
+  // 大文件夹被重复复制多份（实测日志确认过双触发）。
+  const lastPasteRef = useRef(0);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || (e.key !== "v" && e.key !== "V")) return;
+      const el = e.target as HTMLElement | null;
+      if (!el) return;
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable) return;
+      if (el.closest(".monaco-editor")) return; // 编辑器内 ⌘V 粘贴文本
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastPasteRef.current < 600) return;
+      lastPasteRef.current = now;
+      void pasteInto(pasteTargetRef.current);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [pasteInto]);
+
   const openMenu = useCallback((e: React.MouseEvent, node: TreeNode | null) => {
     e.preventDefault();
     e.stopPropagation();
-    setMenu({ x: e.clientX, y: e.clientY, node });
+    if (node?.kind === "dir") pasteTargetRef.current = node.path;
+    // 位置钳制：菜单宽约 220、最高约 8 项（约 280px），
+    // 靠近屏幕右/下边缘时回收，避免菜单溢出到屏幕外
+    setMenu({
+      x: Math.min(e.clientX, window.innerWidth - 230),
+      y: Math.min(e.clientY, window.innerHeight - 300),
+      node,
+    });
   }, []);
 
   // 紧凑折叠的自动预载入口（loadDir 已 useCallback 稳定，可安全传给 memo 的 FileNode）
   const handleLoad = useCallback((p: string) => void loadDir(p, false), [loadDir]);
 
   // 预构建菜单项（避免 JSX 内联闭包的 null 收窄问题）
-  const menuItems: { label: string; onClick: () => void }[] = [];
+  // danger：破坏性操作红字；sep：该项前渲染分隔线
+  const menuItems: { label: string; onClick: () => void; danger?: boolean; sep?: boolean }[] = [];
   if (menu) {
     const node = menu.node;
     if (node && node.kind === "dir") {
       menuItems.push({ label: t("tree.newFile"), onClick: () => onNewFile(node.path) });
       menuItems.push({ label: t("tree.newFolder"), onClick: () => onNewDir(node.path) });
+      menuItems.push({ label: t("tree.paste"), onClick: () => void pasteInto(node.path) });
       menuItems.push({ label: t("tree.rename"), onClick: () => onRename(node) });
-      menuItems.push({ label: t("tree.delete"), onClick: () => onDelete(node) });
-      menuItems.push({ label: t("tree.reveal"), onClick: () => onReveal(node) });
+      menuItems.push({ label: t("tree.delete"), onClick: () => onDelete(node), danger: true });
+      menuItems.push({ label: t("tree.reveal"), onClick: () => onReveal(node), sep: true });
       menuItems.push({ label: t("tree.openTerminal"), onClick: () => onOpenTerminal(node.path) });
     } else if (node) {
       menuItems.push({ label: t("tree.openEditor"), onClick: () => onOpenFile(node) });
       menuItems.push({ label: t("tree.rename"), onClick: () => onRename(node) });
-      menuItems.push({ label: t("tree.delete"), onClick: () => onDelete(node) });
-      menuItems.push({ label: t("tree.reveal"), onClick: () => onReveal(node) });
+      menuItems.push({ label: t("tree.delete"), onClick: () => onDelete(node), danger: true });
+      menuItems.push({ label: t("tree.reveal"), onClick: () => onReveal(node), sep: true });
     } else {
       menuItems.push({ label: t("tree.newFile"), onClick: () => onNewFile(projectPath) });
       menuItems.push({ label: t("tree.newFolder"), onClick: () => onNewDir(projectPath) });
-      menuItems.push({ label: t("tree.reveal"), onClick: () => void revealItemInDir(projectPath) });
+      menuItems.push({ label: t("tree.paste"), onClick: () => void pasteInto(projectPath) });
+      menuItems.push({ label: t("tree.reveal"), onClick: () => void revealItemInDir(projectPath), sep: true });
       menuItems.push({ label: t("tree.openTerminal"), onClick: () => onOpenTerminal(projectPath) });
     }
   }
@@ -410,10 +545,12 @@ export const FileTree = memo(function FileTree({
             expanded={expanded}
             childrenMap={childrenMap}
             loadingDirs={loadingDirs}
+            highlightPath={null}
             onToggle={toggle}
             onLoad={handleLoad}
             onOpen={onOpenFile}
             onContextMenu={openMenu}
+            onDelete={onDelete}
           />
         ))
       );
@@ -430,16 +567,43 @@ export const FileTree = memo(function FileTree({
         expanded={expanded}
         childrenMap={childrenMap}
         loadingDirs={loadingDirs}
+        highlightPath={revealPath}
         onToggle={toggle}
         onLoad={handleLoad}
         onOpen={onOpenFile}
         onContextMenu={openMenu}
+        onDelete={onDelete}
       />
     ));
   }
 
+  // 项目外打开的文件（拖入/外部路径）：主树无法定位，单独分组展示，
+  // 当前激活的外部文件同样高亮
+  const externalSection =
+    !searching && externalFiles.length > 0 ? (
+      <div className="tree-external">
+        <div className="tree-external-title">{t("tree.external")}</div>
+        {externalFiles.map((f) => (
+          <FileNode
+            key={f.path}
+            node={{ name: f.name, path: f.path, kind: "file" }}
+            depth={0}
+            expanded={expanded}
+            childrenMap={childrenMap}
+            loadingDirs={loadingDirs}
+            highlightPath={revealPath}
+            onToggle={toggle}
+            onLoad={handleLoad}
+            onOpen={onOpenFile}
+            onContextMenu={openMenu}
+            onDelete={onDelete}
+          />
+        ))}
+      </div>
+    ) : null;
+
   return (
-    <div className="sidebar-pane">
+    <div className="sidebar-pane" ref={rootRef}>
       <div className="sidebar-header">
         {/* 项目名改由搜索框空态展示（见 placeholder），标题行只留操作按钮 */}
         <div className="sidebar-actions">
@@ -479,24 +643,37 @@ export const FileTree = memo(function FileTree({
         />
       </div>
       <div className="sidebar-body" onContextMenu={(e) => openMenu(e, null)}>
+        {pasting && <div className="tree-pasting">{t("tree.pasting")}</div>}
         {body}
+        {externalSection}
       </div>
       {menu && (
-        <div className="ctx-menu" role="menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()}>
+        <div
+          className="ctx-menu"
+          role="menu"
+          style={{ left: menu.x, top: menu.y }}
+          // 关键：阻断 mousedown 冒泡。window 上的 mousedown 关闭器会在
+          // click 之前把菜单卸载（mousedown → 菜单移除 → click 落空），
+          // 导致所有菜单项点击无效
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
           {menuItems.map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              role="menuitem"
-              className="ctx-item"
-              onClick={(e) => {
-                e.stopPropagation();
-                setMenu(null);
-                item.onClick();
-              }}
-            >
-              {item.label}
-            </button>
+            <div key={item.label} role="presentation" style={{ display: "contents" }}>
+              {item.sep && <div className="ctx-sep" />}
+              <button
+                type="button"
+                role="menuitem"
+                className={`ctx-item ${item.danger ? "danger" : ""}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMenu(null);
+                  item.onClick();
+                }}
+              >
+                {item.label}
+              </button>
+            </div>
           ))}
         </div>
       )}

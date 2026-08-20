@@ -129,7 +129,16 @@ export const writeFile = (path: string, content: string) => invoke<void>("write_
 export const createFile = (parent: string, name: string) => invoke<void>("create_file", { parent, name });
 export const createDir = (parent: string, name: string) => invoke<void>("create_dir", { parent, name });
 export const renamePath = (path: string, newName: string) => invoke<void>("rename_path", { path, newName });
-export const deletePath = (path: string) => invoke<void>("delete_path", { path });
+/** 删除（移入 ~/.Trash），返回废纸篓内路径（供 ⌘Z 撤销） */
+export const deletePath = (path: string) => invoke<string>("delete_path", { path });
+/** ⌘Z 撤销删除：把废纸篓中的项移回原路径，返回恢复后的实际路径 */
+export const restorePath = (trashPath: string, originalPath: string) =>
+  invoke<string>("restore_path", { trashPath, originalPath });
+/** 系统剪贴板中的文件/文件夹绝对路径（Finder 复制产生），无文件时返回空数组 */
+export const clipboardFilePaths = () => invoke<string[]>("clipboard_file_paths");
+/** 把文件/文件夹复制进目标目录（递归，重名自动加序号），返回实际创建路径 */
+export const copyInto = (parent: string, sources: string[]) =>
+  invoke<string[]>("copy_into", { parent, sources });
 export const watchProject = (path: string) => invoke<void>("watch_project", { path });
 
 export const gitStatus = (path: string) => invoke<GitStatus>("git_status_cmd", { path });

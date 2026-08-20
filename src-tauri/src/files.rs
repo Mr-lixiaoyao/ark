@@ -90,7 +90,7 @@ fn repo_workdir(dir: &Path) -> Option<PathBuf> {
         .and_then(|r| r.workdir().map(|w| w.to_path_buf()))
 }
 
-/// 统一 walk 配置：.gitignore 过滤 + 显示点文件（.git 目录另行排除）
+/// 统一 walk 配置：.gitignore 过滤 + 显示点文件（内容搜索 / TS 索引等场景用）
 fn walker_for(root: &Path, max_depth: Option<usize>) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
@@ -106,13 +106,29 @@ fn walker_for(root: &Path, max_depth: Option<usize>) -> WalkBuilder {
     builder
 }
 
-/// 列出单个目录的直接子项（.gitignore 过滤 + git 状态着色）
+/// 文件树 walk：显示全部条目（含 .gitignore 忽略与点文件），仅 .git 目录另行排除
+fn tree_walker(root: &Path, max_depth: Option<usize>) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .git_ignore(false)
+        .git_exclude(false)
+        .git_global(false)
+        .parents(false)
+        .ignore(false);
+    if let Some(d) = max_depth {
+        builder.max_depth(Some(d));
+    }
+    builder
+}
+
+/// 列出单个目录的直接子项（显示全部条目 + git 状态着色）
 fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
     let dir = PathBuf::from(path);
     if !dir.is_dir() {
         return Err("目录不存在".to_string());
     }
-    let builder = walker_for(&dir, Some(1));
+    let builder = tree_walker(&dir, Some(1));
     let repo_root = repo_workdir(&dir);
     let status_map = repo_root
         .as_deref()
@@ -156,14 +172,15 @@ fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
     Ok(nodes)
 }
 
-/// 按文件名搜索（懒加载树的查找入口）：递归遍历，返回匹配的文件（上限 limit）
+/// 按文件名搜索（懒加载树的查找入口）：递归遍历全部条目（含 .gitignore 忽略），
+/// 返回匹配的文件（上限 limit）
 fn search_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<TreeNode>, String> {
     let root_path = PathBuf::from(root);
     if !root_path.is_dir() {
         return Err("目录不存在".to_string());
     }
     let q = query.to_lowercase();
-    let builder = walker_for(&root_path, None);
+    let builder = tree_walker(&root_path, None);
     let repo_root = repo_workdir(&root_path);
     let status_map = repo_root
         .as_deref()
@@ -483,23 +500,136 @@ pub async fn rename_path(path: String, new_name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn delete_path(path: String) -> Result<(), String> {
+/// 删除：移入用户废纸篓（~/.Trash，Finder 可见），返回废纸篓内实际路径
+/// （供前端 ⌘Z 撤销时移回原位置）。同名冲突时追加纳秒时间戳。
+pub async fn delete_path(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let p = Path::new(&path);
-        let result = if p.is_dir() {
-            std::fs::remove_dir_all(&p)
-        } else {
-            std::fs::remove_file(&p)
-        };
-        result.map_err(|e| format!("删除失败：{e}"))
+        let home = std::env::var_os("HOME").ok_or("无法定位用户主目录")?;
+        let trash = Path::new(&home).join(".Trash");
+        move_into_trash(&trash, Path::new(&path)).map(|p| p.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+/// ⌘Z 撤销删除：把废纸篓中的项移回原路径。
+/// 原父目录已被删时自动重建；原位置被新文件占用时按 Finder 习惯追加序号。
+pub async fn restore_path(trash_path: String, original_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        restore_from_trash(Path::new(&trash_path), Path::new(&original_path))
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 把 path 移入指定废纸篓目录，返回废纸篓内的目标路径
+fn move_into_trash(trash: &Path, p: &Path) -> Result<PathBuf, String> {
+    if !p.exists() {
+        return Err(format!("路径不存在：{}", p.display()));
+    }
+    std::fs::create_dir_all(trash).map_err(|e| format!("无法访问废纸篓：{e}"))?;
+    let name = p
+        .file_name()
+        .ok_or("无效路径")?
+        .to_string_lossy()
+        .into_owned();
+    let mut target = trash.join(&name);
+    if target.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        target = trash.join(format!("{name}.{ts}"));
+    }
+    // 同卷 rename 瞬时完成；跨卷（外接盘项目）回退为复制后删除
+    if std::fs::rename(p, &target).is_err() {
+        crate::clipboard::copy_recursive(p, &target).map_err(|e| format!("移入废纸篓失败：{e}"))?;
+        let removed = if p.is_dir() {
+            std::fs::remove_dir_all(p)
+        } else {
+            std::fs::remove_file(p)
+        };
+        removed.map_err(|e| format!("移入废纸篓失败：{e}"))?;
+    }
+    Ok(target)
+}
+
+/// 把废纸篓中的 src 移回 original（父目录缺失自动重建，占用时追加序号）
+fn restore_from_trash(src: &Path, orig: &Path) -> Result<PathBuf, String> {
+    if !src.exists() {
+        return Err("废纸篓中已找不到该项（可能已被清空）".to_string());
+    }
+    let parent = orig.parent().ok_or("无效的原始路径")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法重建原目录：{e}"))?;
+    // 原位置被占用 → "name 2.ext"
+    let name = orig
+        .file_name()
+        .ok_or("无效的原始路径")?
+        .to_string_lossy()
+        .into_owned();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    let mut target = orig.to_path_buf();
+    let mut i = 2;
+    while target.exists() {
+        target = parent.join(format!("{stem} {i}{ext}"));
+        i += 1;
+    }
+    if std::fs::rename(src, &target).is_err() {
+        crate::clipboard::copy_recursive(src, &target).map_err(|e| format!("恢复失败：{e}"))?;
+        let removed = if src.is_dir() {
+            std::fs::remove_dir_all(src)
+        } else {
+            std::fs::remove_file(src)
+        };
+        removed.map_err(|e| format!("恢复失败：{e}"))?;
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_roundtrip_and_name_conflict() {
+        let base = std::env::temp_dir().join(format!("ark-trash-test-{}", std::process::id()));
+        let trash = base.join("trash");
+        let work = base.join("work");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::write(work.join("sub").join("a.txt"), "hello").unwrap();
+
+        // 1) 删除目录项 → 移入 trash
+        let victim = work.join("sub");
+        let in_trash = move_into_trash(&trash, &victim).unwrap();
+        assert!(!victim.exists());
+        assert!(in_trash.join("a.txt").exists());
+
+        // 2) 原父目录被删 → 恢复时自动重建
+        std::fs::remove_dir_all(&work).unwrap();
+        let restored = restore_from_trash(&in_trash, &victim).unwrap();
+        assert_eq!(restored, victim);
+        assert_eq!(std::fs::read_to_string(victim.join("a.txt")).unwrap(), "hello");
+        assert!(!in_trash.exists()); // 已从废纸篓移走
+
+        // 3) 原位置被占用 → 追加 " 2"
+        std::fs::write(work.join("b.txt"), "old").unwrap();
+        let b_trash = move_into_trash(&trash, &work.join("b.txt")).unwrap();
+        std::fs::write(work.join("b.txt"), "new").unwrap();
+        let restored2 = restore_from_trash(&b_trash, &work.join("b.txt")).unwrap();
+        assert!(restored2.ends_with("b 2.txt"));
+        assert_eq!(std::fs::read_to_string(work.join("b.txt")).unwrap(), "new");
+
+        // 4) 废纸篓里的项丢失 → 明确报错
+        assert!(restore_from_trash(&trash.join("none.txt"), &work.join("none.txt")).is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn list_dir_returns_shallow_sorted_children() {

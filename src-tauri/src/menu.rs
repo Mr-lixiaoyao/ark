@@ -69,13 +69,14 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<
         )
         .build()?;
 
+    // 注意：不能加 .paste()——原生菜单会拦截 ⌘V，导致前端文件树无法收到按键
+    // （树内 ⌘V 粘贴文件/文件夹）。文本编辑区的 ⌘V 由 WKWebView 内部处理，不受影响。
     let edit_menu = SubmenuBuilder::new(app, "编辑")
         .undo()
         .redo()
         .separator()
         .cut()
         .copy()
-        .paste()
         .select_all()
         .build()?;
 

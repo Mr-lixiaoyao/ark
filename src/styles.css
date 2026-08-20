@@ -795,6 +795,48 @@ body[data-platform="macos"] .title-bar {
 .tree-node:hover {
   background: var(--bg-hover);
 }
+/* 当前激活 tab 对应的文件：Apple 蓝浅底高亮（reveal 定位） */
+.tree-node.tree-active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.tree-node.tree-active:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+/* 粘贴进行中提示：大文件夹复制耗时数秒，给即时反馈 */
+.tree-pasting {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 8px 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--fg-secondary);
+  background: var(--bg-subtle);
+  border-radius: var(--radius);
+}
+.tree-pasting::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--accent);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+/* 外部文件分组（项目外打开的文件） */
+.tree-external {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.tree-external-title {
+  padding: 2px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+  text-transform: uppercase;
+}
 /* 紧凑折叠行（A/B/C）：目录感更强，斜杠路径不换行 */
 .tree-compact .tree-name {
   font-weight: 600;
@@ -931,9 +973,23 @@ body[data-platform="macos"] .title-bar {
   padding: 5px;
   display: flex;
   flex-direction: column;
+  animation: ctx-in 0.15s var(--ease);
+  transform-origin: top left;
+}
+@keyframes ctx-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-2px);
+  }
+}
+/* 菜单分隔线（系统菜单同款：与文字对齐的浅灰线） */
+.ctx-sep {
+  height: 1px;
+  margin: 5px 10px;
+  background: var(--border);
 }
 .ctx-item {
-  padding: 7px 12px;
+  padding: 6px 12px;
   border: none;
   background: transparent;
   color: var(--fg);
@@ -943,10 +999,19 @@ body[data-platform="macos"] .title-bar {
   width: 100%;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: background-color 0.12s ease;
+  transition: background-color 0.1s ease, color 0.1s ease;
 }
+/* macOS 原生菜单高亮：Apple 蓝底白字 */
 .ctx-item:hover {
-  background: var(--bg-hover);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+/* 破坏性操作（删除）：红字，悬停同高亮 */
+.ctx-item.danger {
+  color: var(--red);
+}
+.ctx-item.danger:hover {
+  color: var(--accent-fg);
 }
 
 /* ---------- 编辑器区域 ---------- */
@@ -985,51 +1050,91 @@ body[data-platform="macos"] .title-bar {
   min-height: 0;
   background: var(--bg);
 }
+/* Safari 式标签栏：凹槽底条 + 圆角顶标签，激活标签与内容区无缝衔接 */
 .tab-bar {
   flex: 0 0 auto;
   display: flex;
-  background: var(--bg);
+  align-items: flex-end;
+  gap: 2px;
+  padding: 6px 8px 0;
+  background: var(--bg-subtle);
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
 }
 .tab {
+  position: relative;
   /* 保持自然宽度，多标签时走 .tab-bar 横向滚动而不是压扁标签 */
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 12px;
+  padding: 6px 10px 7px;
   font-size: 12px;
-  color: var(--fg-secondary);
-  border-right: 1px solid var(--border);
+  color: var(--fg-muted);
+  border: none;
+  background: transparent;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.12s ease;
+  transition: background-color var(--ease), color var(--ease);
 }
 .tab:hover {
   background: var(--bg-hover);
+  color: var(--fg-secondary);
 }
 .tab.active {
-  background: var(--bg-subtle);
+  background: var(--bg);
   color: var(--fg);
-  box-shadow: inset 0 -2px 0 var(--fg);
+}
+/* 连接片：盖住 tab-bar 的底边框，激活标签视觉上与编辑器内容连成一体 */
+.tab.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: var(--bg);
 }
 .tab-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 未保存圆点：默认显示，悬停标签时让位给关闭按钮（Safari 行为） */
 .tab-dirty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
   color: var(--orange);
-  font-size: 10px;
+  font-size: 9px;
+}
+.tab.dirty:hover .tab-dirty {
+  display: none;
 }
 .tab-close {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
   color: var(--fg-muted);
-  border-radius: 4px;
-  padding: 0 3px;
-  line-height: 1;
+  border-radius: 999px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--ease), background-color var(--ease), color var(--ease);
+}
+.tab:hover .tab-close,
+.tab.active .tab-close {
+  opacity: 1;
+  pointer-events: auto;
 }
 .tab-close:hover {
   background: var(--bg-active);

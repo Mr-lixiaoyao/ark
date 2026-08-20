@@ -11,6 +11,7 @@ import {
   createDir,
   createFile,
   deletePath,
+  restorePath,
   discoverRepos,
   getGitInfo,
   getSetting,
@@ -143,6 +144,25 @@ export default function App() {
 
   const selected = projects.find((p) => p.id === selectedId) ?? null;
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
+
+  // 文件树自动定位：当前激活 tab 的文件路径（file/diff 均为绝对路径）
+  const revealPath =
+    activeTab && (activeTab.kind === "file" || activeTab.kind === "diff") ? activeTab.path : null;
+  // 项目外打开的文件（拖入等场景）：文件树单独分组展示
+  const externalFiles = useMemo(
+    () =>
+      selected
+        ? tabs
+            .filter(
+              (t) =>
+                t.kind === "file" &&
+                t.path !== selected.path &&
+                !t.path.startsWith(selected.path + "/"),
+            )
+            .map((t) => ({ name: t.name, path: t.path }))
+        : [],
+    [tabs, selected],
+  );
 
   // 当前语言的翻译函数（App 自身的 toast/确认框）；useCallback 稳定身份，供下游回调依赖
   const tr = useCallback(
@@ -506,12 +526,15 @@ export default function App() {
     }
   }, [ask, tr, showError, afterFsChange]);
 
+  // 删除撤销栈（⌘Z）：删除成功后压入 {原路径, 废纸篓路径}，上限 20 条
+  const undoStackRef = useRef<{ original: string; trash: string; name: string }[]>([]);
   const handleDelete = useCallback(async (node: TreeNode) => {
-    const isDir = node.kind === "dir";
-    if (!(await askConfirm(tr("tree.deleteConfirm", { kind: tr(isDir ? "tree.dir" : "tree.file"), name: node.name })))) return;
+    // 不弹确认框：删除只是移入废纸篓，可 ⌘Z 撤销，提示文案即兜底
     try {
-      await deletePath(node.path);
-      showError(tr("tree.deleted", { name: node.name }));
+      const trashPath = await deletePath(node.path);
+      undoStackRef.current.push({ original: node.path, trash: trashPath, name: node.name });
+      if (undoStackRef.current.length > 20) undoStackRef.current.shift();
+      showError(tr("tree.deletedUndo", { name: node.name }));
       const remaining = tabsRef.current.filter((t) => t.path !== node.path);
       setTabs(remaining);
       if (!remaining.some((t) => t.tabId === activeTabIdRef.current)) {
@@ -521,7 +544,41 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  }, [askConfirm, tr, showError, afterFsChange]);
+  }, [tr, showError, afterFsChange]);
+
+  // ⌘Z 撤销最近一次删除：从废纸篓移回原路径。
+  // 焦点在输入框/Monaco 时放行（那是文本编辑的撤销）。
+  useEffect(() => {
+    let restoring = false; // 恢复中忽略重复按键
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || (e.key !== "z" && e.key !== "Z")) return;
+      const el = e.target as HTMLElement | null;
+      if (!el) return;
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable) return;
+      if (el.closest(".monaco-editor")) return;
+      const entry = undoStackRef.current.pop();
+      if (!entry) return; // 无可撤销项：不拦截，交由系统默认行为
+      e.preventDefault();
+      if (restoring) {
+        undoStackRef.current.push(entry); // 还原栈顶，稍后重试
+        return;
+      }
+      restoring = true;
+      void (async () => {
+        try {
+          await restorePath(entry.trash, entry.original);
+          showError(tr("tree.restored", { name: entry.name }));
+          await afterFsChange();
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          restoring = false;
+        }
+      })();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [tr, afterFsChange]);
 
   // 启动：加载项目列表与全部设置，停留在项目总览（首页）
   useEffect(() => {
@@ -824,6 +881,20 @@ export default function App() {
     return () => {
       cancelled = true;
       unlisten?.();
+    };
+  }, [handleDrop]);
+
+  // Finder「打开方式」/ Dock 图标打开：后端 RunEvent::Opened 转发（冷启动排队补发），
+  // 行为与拖放一致（文件开 tab / 文件夹加为项目并进入）。
+  // 必须用 getCurrentWindow().listen（Window target）：后端 emit_to(AnyLabel)
+  // 只投递给同 label 的 Window/Webview 监听器，默认 listen 的 Any target 收不到
+  useEffect(() => {
+    const un = getCurrentWindow().listen<string[]>("open://paths", (e) => {
+      void logAdd("info", "ui", `open://paths 收到: ${e.payload.join(" | ")}`);
+      void handleDrop(e.payload);
+    });
+    return () => {
+      void un.then((f) => f());
     };
   }, [handleDrop]);
 
@@ -1234,6 +1305,8 @@ export default function App() {
               refreshKey={treeVersion}
               projectName={selected.name}
               projectPath={selected.path}
+              revealPath={revealPath}
+              externalFiles={externalFiles}
               onOpenFile={handleOpenFile}
               onRefresh={afterFsChange}
               onNewFile={handleNewFile}

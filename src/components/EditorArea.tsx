@@ -104,8 +104,18 @@ const GUTTER_COLORS: Record<string, string> = {
 };
 
 const CloseIcon = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M6 6l12 12M18 6 6 18" />
+  </svg>
+);
+
+/** diff 标签前缀图标（双向箭头） */
+const DiffIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M8 3 4 7l4 4" />
+    <path d="M4 7h16" />
+    <path d="m16 21 4-4-4-4" />
+    <path d="M20 17H4" />
   </svg>
 );
 
@@ -454,10 +464,13 @@ export function EditorArea({
             type="button"
             role="tab"
             aria-selected={tab.tabId === activeTabId}
-            className={`tab ${tab.tabId === activeTabId ? "active" : ""}`}
+            className={`tab ${tab.tabId === activeTabId ? "active" : ""} ${tab.dirty ? "dirty" : ""}`}
             onClick={() => onSelectTab(tab.tabId)}
           >
-            <span className="tab-name">{tab.kind === "diff" ? "⇋ " : ""}{tab.name}</span>
+            <span className="tab-name">
+              {tab.kind === "diff" && <DiffIcon />}
+              {tab.name}
+            </span>
             {tab.dirty && <span className="tab-dirty" aria-label={t("ed.dirty")} title={t("ed.dirty")}>●</span>}
             <span
               className="tab-close"

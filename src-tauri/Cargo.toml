@@ -7,6 +7,13 @@ edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+# custom-protocol：release 构建时把前端 dist 嵌入二进制（否则 release 窗口一片空白）。
+# `tauri build` 本会自动注入该 feature，但直接 `cargo build --release`（IDE/手动）不会——
+# 放进 default 后任何方式构建 release 都能正确嵌入；`tauri dev` 会自动剥离它走 vite。
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
@@ -45,6 +52,24 @@ libc = "0.2"
 # 必须按目标平台启用原生后端
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# 读系统剪贴板文件路径（NSPasteboard，与 tauri 锁文件同版本，无新增依赖）
+objc2 = "0.6.4"
+objc2-foundation = "0.3.2"
+# AppKit 类型安全 API：NSEvent 本地监视器（菜单快捷键优先于 WKWebView）、
+# 标记 NSWindowMenu、⌥⌃方向键移动窗口（已在锁文件中，tao 传递依赖）
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSApplication",
+    "NSEvent",
+    "NSGraphicsContext",
+    "NSMenu",
+    "NSMenuItem",
+    "NSScreen",
+    "NSWindow",
+    "NSUserInterfaceItemIdentification",
+    "block2",
+] }
+# NSEvent 本地监视器的 block 支持（已在锁文件中，tao/objc2-foundation 传递依赖）
+block2 = "0.6"
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1,4 +1,5 @@
 mod ai;
+mod clipboard;
 mod files;
 mod git;
 mod logger;
@@ -11,14 +12,23 @@ mod storage;
 mod terminal;
 mod watcher;
 
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use objc2_app_kit::NSEvent;
+use objc2_foundation::MainThreadMarker;
 use rusqlite::Connection;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// 新建窗口的序号（首窗固定 label "main"，新窗依次 main-2 / main-3 …）
 static WINDOW_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+
+/// Finder「打开方式」路径排队：odoc 事件可能在 setup 尚未执行（AppState
+/// 还没 manage）时就到达——此前用 AppState 字段排队会因 state() panic
+/// 导致进程 abort（崩溃栈：application_open_urls → panic_cannot_unwind）。
+/// 静态队列在任意阶段都可用，首窗 ui_ready 后补发。
+static PENDING_OPEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
@@ -32,10 +42,20 @@ pub struct AppState {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        // 单实例：重复启动时聚焦已有窗口
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        // 单实例：重复启动时聚焦已有窗口；若本次启动携带了文件路径
+        // （「打开方式」在 LS 解析异常时可能拉起第二进程），转发给现有实例
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_focus();
+            }
+            let paths: Vec<String> = args
+                .iter()
+                .skip(1)
+                .filter(|a| !a.starts_with('-') && std::path::Path::new(a).exists())
+                .cloned()
+                .collect();
+            if !paths.is_empty() {
+                forward_opened(app, paths);
             }
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -63,6 +83,27 @@ pub fn run() {
 
             // macOS 应用菜单栏（关于 / 设置 / 编辑 / 窗口等标准项）
             app.set_menu(menu::build(app.handle())?)?;
+            // 标记标准"窗口"菜单（见函数注释）：muda 不设置 NSWindowMenu 标识
+            let menu_ok = mark_window_menu();
+            logger::log(
+                &app.state::<logger::LoggerState>(),
+                "info",
+                "app",
+                &format!("窗口菜单标记: {}", if menu_ok { "成功" } else { "未找到「窗口」菜单" }),
+            );
+            // 键事件监视器：菜单快捷键优先于 WKWebView（见函数注释）
+            let monitor_ok = install_menu_key_monitor(app.handle());
+            logger::log(
+                &app.state::<logger::LoggerState>(),
+                "info",
+                "app",
+                &format!("键事件监视器: {}", if monitor_ok { "已安装" } else { "安装失败" }),
+            );
+            // 监视器自检（见函数注释）：post 合成键事件，监视器若工作
+            // 正常，run loop 起来后会记录一条 [keys] keyCode=105 日志
+            if monitor_ok {
+                post_monitor_self_test();
+            }
 
             // 文件变化监听：watcher 回调 -> 通道 -> 后台任务 300ms 批量 emit 到前端。
             // 有界通道（2048）：高频变更（npm install/cargo build）时消费端跟不上也不会
@@ -196,6 +237,9 @@ pub fn run() {
             files::create_dir,
             files::rename_path,
             files::delete_path,
+            files::restore_path,
+            clipboard::clipboard_file_paths,
+            clipboard::copy_into,
             git::git_status_cmd,
             git::git_file_at_head_cmd,
             git::git_diff_file_cmd,
@@ -239,8 +283,276 @@ pub fn run() {
             ui_ready,
             app_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Finder「打开方式」/ 拖文件到 Dock 图标（macOS 转为 open 事件）
+            if let tauri::RunEvent::Opened { urls } = event {
+                let paths: Vec<String> = urls
+                    .iter()
+                    .filter_map(|u| u.to_file_path().ok())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                if !paths.is_empty() {
+                    forward_opened(app, paths);
+                }
+            }
+        });
+}
+
+/// 「打开方式」路径转发：有就绪窗口发给聚焦者（回退首窗），
+/// 冷启动前端未挂载时排队（首窗 ui_ready 补发）。
+/// 注意 odoc 可能在 setup 前到达：必须用 try_state / 静态队列，
+/// 不能用 state()（未 manage 时会 panic，跨 extern "C" 直接 abort）
+fn forward_opened(app: &AppHandle, paths: Vec<String>) {
+    let log = |msg: String| {
+        if let Some(l) = app.try_state::<logger::LoggerState>() {
+            logger::log(&l, "info", "app", &msg);
+        }
+    };
+    let ready = app
+        .try_state::<AppState>()
+        .map(|s| s.ui_ready.lock().map(|s| !s.is_empty()).unwrap_or(false))
+        .unwrap_or(false);
+    if ready {
+        let target = app
+            .webview_windows()
+            .values()
+            .find(|w| w.is_focused().unwrap_or(false))
+            .cloned()
+            .or_else(|| app.get_webview_window("main"));
+        if let Some(w) = target {
+            let _ = w.emit_to(
+                tauri::EventTarget::labeled(w.label()),
+                "open://paths",
+                paths.clone(),
+            );
+            // Finder 在前，Ark 在后：不置前的话用户看不到文件已打开（"没反应"）
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+            log(format!("打开方式转发 → 窗口 {}: {paths:?}", w.label()));
+            return;
+        }
+    }
+    if let Ok(mut q) = PENDING_OPEN.lock() {
+        q.extend(paths.clone());
+    }
+    log(format!("打开方式排队（前端未就绪）: {paths:?}"));
+}
+
+/// 安装 NSEvent 本地监视器：keyDown 事件先交给主菜单做键等效匹配，
+/// 命中即消费。macOS 的键事件派发顺序是"key window（含 WKWebView）优先、
+/// 主菜单其次"，WKWebView 会拦截大量带修饰键的组合（⌥⌃方向键等），
+/// 导致菜单快捷键——尤其是系统注入到"窗口"菜单的「移到 <显示器名>」
+/// 及其用户自定义快捷键——永远收不到键盘事件。
+/// 监视器在事件进入正常派发前拦截，恢复与原生 app 一致的菜单优先级。
+/// 用 objc2-app-kit 官方 API（此前手写 msg_send 传 block 的版本
+/// 安装"成功"但回调从未触发）。
+fn install_menu_key_monitor(app: &AppHandle) -> bool {
+    use objc2_app_kit::{NSEvent, NSEventMask};
+
+    let handle = app.clone();
+    let block: block2::RcBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> =
+        block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            unsafe { menu_key_first(&handle, event) }
+        });
+    unsafe {
+        let ok = NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::KeyDown,
+            &*block,
+        )
+        .is_some();
+        if ok {
+            // 块保活到进程结束（monitor 及 block 拷贝由 AppKit 持有）
+            std::mem::forget(block);
+        }
+        ok
+    }
+}
+
+/// 键事件先走主菜单键等效匹配；返回 null 表示事件已消费。
+/// · ⌘Z / ⇧⌘Z 例外：放行给前端（文件删除撤销）和 WKWebView（文本撤销）
+/// · ⌥⌃←/→：用户在系统设置为「移到 <显示器名>」配置的快捷键——先试
+///   菜单键等效（系统注入项，注入是延迟的），未命中则自行移动窗口
+unsafe fn menu_key_first(handle: &AppHandle, event: NonNull<NSEvent>) -> *mut NSEvent {
+    use objc2_app_kit::{NSApplication, NSEventModifierFlags};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return event.as_ptr();
+    };
+    let ev = unsafe { event.as_ref() };
+    let flags = ev.modifierFlags();
+    let cmd = flags.contains(NSEventModifierFlags::Command);
+    let opt = flags.contains(NSEventModifierFlags::Option);
+    let ctrl = flags.contains(NSEventModifierFlags::Control);
+    let key_code = ev.keyCode();
+
+    // ⌘Z / ⇧⌘Z 放行（仅 ⌘⇧ 修饰）：前端文件删除撤销 + WKWebView 文本撤销
+    if cmd && !opt && !ctrl {
+        let chars = ev.charactersIgnoringModifiers();
+        if let Some(s) = &chars {
+            if s.to_string() == "z" {
+                return event.as_ptr();
+            }
+        }
+    }
+
+    let app = NSApplication::sharedApplication(mtm);
+
+    // ⌥⌃←/→（keyCode 123/124）：窗口移动快捷键，循环切换到相邻显示器。
+    // 不再先试菜单键等效：系统「移到 <显示器>」项是懒注入的（首次打开
+    // 窗口菜单才出现），注入前后行为不一致；且用户在系统设置里给这些
+    // 项配的快捷键引用的显示器名可能已不存在（换显示器后失效），
+    // 键等效永远匹配不上。循环语义下双屏 = 任意方向键都切到另一块屏，
+    // 多屏 = 越过末尾回绕，保证每次按键都有可见反馈
+    if opt && ctrl && !cmd && !shift_only_off(&flags) && (key_code == 123 || key_code == 124) {
+        // 按住不放的自动重复不重复移动（一次按键一次切换）
+        if ev.isARepeat() {
+            return std::ptr::null_mut();
+        }
+        let moved = move_key_window(mtm, key_code == 124);
+        log_keys(
+            handle,
+            key_code,
+            &flags,
+            if moved { "窗口已移动" } else { "无法移动（未找到当前显示器）" },
+        );
+        return std::ptr::null_mut();
+    }
+
+    // 其余按键：主菜单键等效优先于 WKWebView（与原生 app 一致）
+    let handled = app
+        .mainMenu()
+        .map(|m| m.performKeyEquivalent(ev))
+        .unwrap_or(false);
+
+    // 诊断：带 ⌘/⌥/⌃ 的 keyDown 全记录（定位快捷键问题）；无修饰键的打字不记
+    if cmd || opt || ctrl {
+        log_keys(handle, key_code, &flags, if handled { "菜单命中" } else { "放行" });
+    }
+
+    if handled {
+        std::ptr::null_mut()
+    } else {
+        event.as_ptr()
+    }
+}
+
+/// 仅按住 ⇧（可能连带 ⌘）时视为"非纯 ⌥⌃"组合——用于排除 ⇧⌥⌃ 等变体
+fn shift_only_off(flags: &objc2_app_kit::NSEventModifierFlags) -> bool {
+    flags.contains(objc2_app_kit::NSEventModifierFlags::Shift)
+}
+
+/// 键事件诊断日志（keys 频道）
+fn log_keys(handle: &AppHandle, key_code: u16, flags: &objc2_app_kit::NSEventModifierFlags, result: &str) {
+    if let Some(l) = handle.try_state::<logger::LoggerState>() {
+        logger::log(
+            &l,
+            "info",
+            "keys",
+            &format!("keyCode={key_code} flags={flags:?} → {result}"),
+        );
+    }
+}
+
+/// 监视器自检：向事件队列 post 一个合成的 ⌥⌃F13（keyCode 105，无任何
+/// 菜单绑定，无副作用）keyDown。事件经 run loop → sendEvent 时本地监视器
+/// 应能收到——若监视器链路正常，启动后日志会出现一条
+/// `[keys] keyCode=105 flags=… → 放行`；没有该条说明监视器仍未被调用，
+/// 可据此把"监视器未触发"与"快捷键被其他层拦截"两类问题区分开
+fn post_monitor_self_test() {
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
+
+    {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let ev =
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::new(0.0, 0.0),
+                NSEventModifierFlags::Option | NSEventModifierFlags::Control,
+                0.0,
+                0,
+                None,
+                &NSString::from_str(""),
+                &NSString::from_str(""),
+                false,
+                105, // F13
+            );
+        if let Some(ev) = ev {
+            NSApplication::sharedApplication(mtm).postEvent_atStart(&ev, true);
+        }
+    }
+}
+
+/// ⌥⌃←/→：把聚焦窗口循环移到相邻显示器（保持尺寸与相对位置）。
+/// 屏幕按全局坐标 (x, y) 排序（AppKit 坐标：原点在主屏左下，y 向上），
+/// → 取序列中下一块（末尾回绕到首块），← 取上一块（首块回绕到末块）。
+/// 双屏布局（含垂直堆叠）下任意方向键都切换到另一块屏。
+fn move_key_window(mtm: MainThreadMarker, to_right: bool) -> bool {
+    use objc2_app_kit::{NSApplication, NSScreen};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    {
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(win) = app.keyWindow() else { return false };
+        let Some(cur) = win.screen() else { return false };
+        let mut screens: Vec<_> = NSScreen::screens(mtm).into_iter().collect();
+        if screens.len() < 2 {
+            return false;
+        }
+        // (x, y) 双键排序：先左右、再上下，顺序确定（不依赖 screens 返回顺序）
+        screens.sort_by_key(|s| (s.frame().origin.x as i64, s.frame().origin.y as i64));
+        let cur_frame = cur.frame();
+        let Some(idx) = screens.iter().position(|s| s.frame() == cur_frame) else {
+            return false;
+        };
+        // 循环取相邻屏：末尾→首块 / 首块→末尾
+        let n = screens.len();
+        let target = &screens[(idx + if to_right { 1 } else { n - 1 }) % n];
+        let tgt = target.frame();
+        let win_f = win.frame();
+        // 相对位置映射：窗口在原屏的位置比例平移到目标屏
+        let rel_x = (win_f.origin.x - cur_frame.origin.x) / cur_frame.size.width;
+        let rel_y = (win_f.origin.y - cur_frame.origin.y) / cur_frame.size.height;
+        // 尺寸保持（超出目标屏则截到目标屏大小）
+        let size = NSSize::new(
+            win_f.size.width.min(tgt.size.width),
+            win_f.size.height.min(tgt.size.height),
+        );
+        // clamp 保证窗口完整落在目标屏内
+        let x = (tgt.origin.x + rel_x * (tgt.size.width - size.width))
+            .clamp(tgt.origin.x, tgt.origin.x + tgt.size.width - size.width);
+        let y = (tgt.origin.y + rel_y * (tgt.size.height - size.height))
+            .clamp(tgt.origin.y, tgt.origin.y + tgt.size.height - size.height);
+        win.setFrame_display(NSRect::new(NSPoint::new(x, y), size), true);
+        true
+    }
+}
+
+/// 标记标准"窗口"菜单：设置 NSMenu identifier = NSWindowMenu 并赋给
+/// NSApp.windowsMenu。muda（Tauri 菜单底层）不设置该标识，AppKit 无法
+/// 识别自建的"窗口"子菜单，导致系统不会自动注入：
+/// · 「移到 <显示器名>」多屏迁移项
+/// · 窗口平铺 Move & Zoom（macOS 15+）
+/// · 活动窗口列表（自动勾选当前窗口）
+fn mark_window_menu() -> bool {
+    use objc2_app_kit::{NSApplication, NSUserInterfaceItemIdentification};
+    use objc2_foundation::NSString;
+
+    {
+        let Some(mtm) = MainThreadMarker::new() else { return false };
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(main_menu) = app.mainMenu() else { return false };
+        // 菜单标题须与 menu.rs 中子菜单标题一致
+        let title = NSString::from_str("窗口");
+        let Some(item) = main_menu.itemWithTitle(&title) else { return false };
+        let Some(submenu) = item.submenu() else { return false };
+        submenu.setIdentifier(Some(&NSString::from_str("NSWindowMenu")));
+        app.setWindowsMenu(Some(&submenu));
+        true
+    }
 }
 
 /// 前端挂载完成通知（关窗保护依赖它），按窗口记录
@@ -248,6 +560,21 @@ pub fn run() {
 fn ui_ready(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>) {
     if let Ok(mut s) = state.ui_ready.lock() {
         s.insert(window.label().to_string());
+    }
+    // 冷启动期间排队的「打开方式」路径：首窗就绪即补发（静态队列见定义处注释）
+    let mut pending: Vec<String> = Vec::new();
+    if let Ok(mut q) = PENDING_OPEN.lock() {
+        pending.append(&mut q);
+    }
+    if !pending.is_empty() {
+        let _ = window.emit_to(
+            tauri::EventTarget::labeled(window.label()),
+            "open://paths",
+            pending,
+        );
+        // 冷启动排队路径补发后同样置前（启动时 Finder 还挡在前面）
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 
@@ -275,7 +602,9 @@ fn open_new_window(app: &AppHandle) -> tauri::Result<()> {
         .min_inner_size(940.0, 600.0)
         .accept_first_mouse(true)
         .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .traffic_light_position(tauri::Position::Logical(tauri::LogicalPosition::new(16.0, 14.0)))
+        // tao 的 y 语义：红绿灯中心距窗口顶 ≈ y-3（容器高=12+y，按钮距容器底约 9）。
+        // 44px 标题栏中心在 22 → y=25 使红绿灯与导航行/搜索框垂直居中对齐
+        .traffic_light_position(tauri::Position::Logical(tauri::LogicalPosition::new(16.0, 25.0)))
         .build()?;
     let _ = window.set_focus();
     Ok(())

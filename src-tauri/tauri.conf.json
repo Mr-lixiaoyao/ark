@@ -25,9 +25,9 @@
         "transparent": false,
         "acceptFirstMouse": true,
         "trafficLightPosition": {
-          "x": 16,
-          "y": 14
-        }
+      "x": 16,
+      "y": 25
+    }
       }
     ],
     "security": {
@@ -43,6 +43,25 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "DeveloperTool",
+    "fileAssociations": [
+      {
+        "name": "Text File",
+        "description": "Text or source code file",
+        "ext": ["txt", "md", "json", "yml", "yaml", "toml", "js", "ts", "tsx", "jsx", "css", "html", "rs", "py", "sh"],
+        "contentTypes": ["public.text", "public.source-code", "public.data"],
+        "role": "Editor",
+        "rank": "Alternate"
+      },
+      {
+        "name": "Folder",
+        "description": "Open folder as project",
+        "ext": [],
+        "contentTypes": ["public.directory"],
+        "role": "Viewer",
+        "rank": "Alternate"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
