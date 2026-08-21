@@ -55,6 +55,7 @@ const DICT: Record<string, Entry> = {
   // ===== 拖放打开 =====
   "drop.title": { zh: "松开以打开", en: "Drop to open" },
   "drop.sub": { zh: "文件在此查看编辑，文件夹将添加为项目", en: "Files open in the editor; folders are added as projects" },
+  "toast.close": { zh: "关闭通知", en: "Dismiss notification" },
 
   // ===== 全局搜索（⌘⇧F）=====
   "search.placeholder": { zh: "输入要搜索的内容，回车搜索…", en: "Type to search, press Enter…" },
@@ -143,6 +144,13 @@ const DICT: Record<string, Entry> = {
   "ov.welcome": { zh: "欢迎使用 Ark", en: "Welcome to Ark" },
   "ov.welcomeSub": { zh: "一条方舟，装下你所有的 Git 项目", en: "One Ark for all your Git projects" },
   "ov.addDesc": { zh: "选择一个 Git 仓库文件夹开始管理", en: "Choose a Git repository folder to get started" },
+  "ov.clone": { zh: "克隆项目", en: "Clone project" },
+  "ov.cloneDesc": { zh: "从远程地址克隆到本地，并添加为项目", en: "Clone from a remote URL and add as a project" },
+  "ov.clonePrompt": { zh: "输入要克隆的仓库地址：", en: "Enter the repository URL to clone:" },
+  "ov.cloneUrlLabel": { zh: "仓库地址（URL）", en: "Repository URL" },
+  "ov.cloneChooseDir": { zh: "选择克隆保存位置（父目录）", en: "Choose a parent folder to clone into" },
+  "ov.cloning": { zh: "克隆中…", en: "Cloning…" },
+  "ov.cloneDone": { zh: "克隆完成，已添加项目 {name}", en: "Cloned and added project {name}" },
   "ov.heroTitle": { zh: "想在 {name} 中做点什么？", en: "What would you like to do in {name}?" },
   "ov.enter": { zh: "进入项目", en: "Enter project" },
   "ov.enterDesc": { zh: "浏览文件树，使用 Monaco 编辑代码", en: "Browse the file tree and edit code with Monaco" },

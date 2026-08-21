@@ -217,6 +217,7 @@ export const FileTree = memo(function FileTree({
   refreshKey,
   revealPath,
   externalFiles,
+  pasteSignal,
   onOpenFile,
   onRefresh,
   onNewFile,
@@ -231,6 +232,8 @@ export const FileTree = memo(function FileTree({
   projectPath: string;
   /** 外部触发整树刷新时自增（watcher 事件 / git 操作 / 文件增删改） */
   refreshKey: number;
+  /** 菜单栏 ⌘V（菜单拦截后 keydown 收不到）→ 非编辑区时自增，触发文件粘贴 */
+  pasteSignal: number;
   /** 当前激活 tab 的文件路径：切换 tab 时自动展开祖先目录并高亮滚动到该文件 */
   revealPath: string | null;
   /** 项目外打开的文件（拖入/外部路径）：在树底部"外部文件"分组展示 */
@@ -461,8 +464,16 @@ export const FileTree = memo(function FileTree({
     [onError, onRefresh],
   );
 
+  // 菜单栏 ⌘V → menu://action "paste" → App 判定非编辑区后 bump pasteSignal →
+  // 在这里执行文件粘贴（与 keydown 兜底分支同一条 pasteInto 路径）。
+  // 无文件在剪贴板时 pasteInto 直接返回，不打扰
+  useEffect(() => {
+    if (pasteSignal > 0) void pasteInto(pasteTargetRef.current);
+  }, [pasteSignal, pasteInto]);
+
   // 全局 ⌘V：任意位置（Finder 复制文件后）直接粘贴到当前目标目录。
   // 焦点在文本输入场景（输入框 / Monaco 编辑器）时放行，保留默认文本粘贴。
+  // 兜底：正常浏览器路径收到 ⌘V 时（非 macOS 等），keydown 直接处理。
   // 600ms 防抖：系统按键重复（keydown repeat）会让一次 ⌘V 触发多次粘贴，
   // 大文件夹被重复复制多份（实测日志确认过双触发）。
   const lastPasteRef = useRef(0);

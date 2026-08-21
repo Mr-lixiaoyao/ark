@@ -8,6 +8,7 @@ import {
   addProject,
   appClose,
   checkRemotesNow,
+  clipboardText,
   createDir,
   createFile,
   deletePath,
@@ -15,6 +16,7 @@ import {
   discoverRepos,
   getGitInfo,
   getSetting,
+  gitClone,
   gitFileAtHead,
   listProjects,
   logAdd,
@@ -54,6 +56,7 @@ import { TitleBar } from "./components/TitleBar";
 import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput";
 import { SearchPane } from "./components/SearchPane";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
+import { Toast, type ToastKind, type ToastMessage } from "./components/Toast";
 import { LangProvider, t } from "./i18n";
 import { langForPath } from "./lang";
 import { joinPath } from "./path";
@@ -73,6 +76,16 @@ const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: 
   panelHeight: { key: "panel_height", ser: (v) => String(v) },
   aiBaseUrl: { key: "ai_base_url", ser: (v) => v },
   aiModel: { key: "ai_model", ser: (v) => v },
+};
+
+const WORKSPACE_SESSION_KEY = "ark.workspace.v1";
+type WorkspaceSession = {
+  projectPath: string | null;
+  view: View;
+  filePaths: string[];
+  activeFilePath: string | null;
+  panelTab: "terminal" | "log" | "search";
+  panelCollapsed: boolean;
 };
 
 export default function App() {
@@ -102,7 +115,8 @@ export default function App() {
   // 搜索 tab 聚焦信号（⌘⇧F 触发时聚焦输入框）
   const [searchFocusSignal, setSearchFocusSignal] = useState(0);
   const [listLoading, setListLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [sessionReady, setSessionReady] = useState(false);
   const [externalModified, setExternalModified] = useState(false);
   const [updates, setUpdates] = useState<Record<number, number>>({});
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -119,6 +133,8 @@ export default function App() {
   const [termTb, setTermTb] = useState<TermToolbar | null>(null);
   const [termMenu, setTermMenu] = useState<"new" | "more" | null>(null);
   const [navCan, setNavCan] = useState({ back: false, fwd: false });
+  // 克隆项目进行中（总览卡片显示进度并禁用重复触发）
+  const [cloning, setCloning] = useState(false);
 
   // ===== 顶部询问弹层（window.prompt/confirm 在 Tauri macOS 下不可用，全部走 QuickInput） =====
   const [askCfg, setAskCfg] = useState<AskConfig | null>(null);
@@ -183,16 +199,17 @@ export default function App() {
   projectsRef.current = projects;
   const termTbRef = useRef<TermToolbar | null>(null);
 
-  const errSeq = useRef(0);
+  const toastSeq = useRef(0);
   const treeTimer = useRef(0);
+  const showToast = useCallback((msg: string, kind: ToastKind = "info", duration?: number) => {
+    const id = ++toastSeq.current;
+    setToast({ id, message: msg, kind, duration: duration ?? (kind === "error" ? 7000 : 4200) });
+  }, []);
+  const dismissToast = useCallback(() => setToast(null), []);
   const showError = useCallback((msg: string) => {
     void logAdd("error", "ui", msg);
-    const id = ++errSeq.current;
-    setError(msg);
-    setTimeout(() => {
-      if (errSeq.current === id) setError(null);
-    }, 5000);
-  }, []);
+    showToast(msg, "error");
+  }, [showToast]);
 
   /** 刷新项目列表；返回最新列表（调用方需基于返回值继续操作，闭包里的 projects 是旧值） */
   const refreshProjects = useCallback(async (): Promise<ProjectInfo[] | null> => {
@@ -487,12 +504,12 @@ export default function App() {
     if (!name) return;
     try {
       await createFile(dirPath, name);
-      showError(tr("tree.created", { name }));
+      showToast(tr("tree.created", { name }), "success");
       await afterFsChange();
     } catch (e) {
       showError(String(e));
     }
-  }, [ask, tr, showError, afterFsChange]);
+  }, [ask, tr, showError, showToast, afterFsChange]);
 
   const handleNewDir = useCallback(async (dirPath: string) => {
     const vals = await ask({ title: tr("tree.newFolderName"), fields: [{ initial: "new-folder" }] });
@@ -500,12 +517,12 @@ export default function App() {
     if (!name) return;
     try {
       await createDir(dirPath, name);
-      showError(tr("tree.created", { name }));
+      showToast(tr("tree.created", { name }), "success");
       await afterFsChange();
     } catch (e) {
       showError(String(e));
     }
-  }, [ask, tr, showError, afterFsChange]);
+  }, [ask, tr, showError, showToast, afterFsChange]);
 
   const handleRename = useCallback(async (node: TreeNode) => {
     const vals = await ask({ title: tr("tree.renameTo"), fields: [{ initial: node.name }] });
@@ -513,7 +530,7 @@ export default function App() {
     if (!name || name === node.name) return;
     try {
       await renamePath(node.path, name);
-      showError(tr("tree.renamed", { name }));
+      showToast(tr("tree.renamed", { name }), "success");
       // 关闭指向旧路径的标签（内容已失效）
       const remaining = tabsRef.current.filter((t) => t.path !== node.path);
       setTabs(remaining);
@@ -524,7 +541,7 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  }, [ask, tr, showError, afterFsChange]);
+  }, [ask, tr, showError, showToast, afterFsChange]);
 
   // 删除撤销栈（⌘Z）：删除成功后压入 {原路径, 废纸篓路径}，上限 20 条
   const undoStackRef = useRef<{ original: string; trash: string; name: string }[]>([]);
@@ -534,7 +551,7 @@ export default function App() {
       const trashPath = await deletePath(node.path);
       undoStackRef.current.push({ original: node.path, trash: trashPath, name: node.name });
       if (undoStackRef.current.length > 20) undoStackRef.current.shift();
-      showError(tr("tree.deletedUndo", { name: node.name }));
+      showToast(tr("tree.deletedUndo", { name: node.name }), "warning", 6500);
       const remaining = tabsRef.current.filter((t) => t.path !== node.path);
       setTabs(remaining);
       if (!remaining.some((t) => t.tabId === activeTabIdRef.current)) {
@@ -544,7 +561,7 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  }, [tr, showError, afterFsChange]);
+  }, [tr, showError, showToast, afterFsChange]);
 
   // ⌘Z 撤销最近一次删除：从废纸篓移回原路径。
   // 焦点在输入框/Monaco 时放行（那是文本编辑的撤销）。
@@ -567,7 +584,7 @@ export default function App() {
       void (async () => {
         try {
           await restorePath(entry.trash, entry.original);
-          showError(tr("tree.restored", { name: entry.name }));
+          showToast(tr("tree.restored", { name: entry.name }), "success");
           await afterFsChange();
         } catch (err) {
           showError(String(err));
@@ -578,9 +595,9 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [tr, afterFsChange]);
+  }, [tr, afterFsChange, showToast, showError]);
 
-  // 启动：加载项目列表与全部设置，停留在项目总览（首页）
+  // 启动：加载项目列表、设置与上次工作现场。只恢复文件路径，不持久化源码内容。
   useEffect(() => {
     void (async () => {
       try {
@@ -642,15 +659,79 @@ export default function App() {
         if (typeof aiModel === "string" && aiModel.trim()) next.aiModel = aiModel;
         setSettings(next);
         setSidebarOpen(!next.sidebarCollapsed);
-        if (list.length > 0) {
-          setSelectedId(list[0].id);
+        let saved: WorkspaceSession | null = null;
+        try {
+          saved = JSON.parse(localStorage.getItem(WORKSPACE_SESSION_KEY) ?? "null") as WorkspaceSession | null;
+        } catch {
+          localStorage.removeItem(WORKSPACE_SESSION_KEY);
         }
+        const savedProject = saved?.projectPath ? list.find((p) => p.path === saved!.projectPath) : null;
+        const initialProject = savedProject ?? list[0] ?? null;
+        setSelectedId(initialProject?.id ?? null);
+        const restoredView = initialProject && saved && ["projects", "explorer", "git"].includes(saved.view)
+          ? saved.view
+          : "projects";
+        setView(restoredView);
+        if (saved?.panelTab === "terminal" || saved?.panelTab === "log" || saved?.panelTab === "search") {
+          setPanelTab(saved.panelTab);
+        }
+        if (typeof saved?.panelCollapsed === "boolean") setPanelCollapsed(saved.panelCollapsed);
+
+        const paths = Array.isArray(saved?.filePaths)
+          ? [...new Set(saved.filePaths.filter((p): p is string => typeof p === "string"))].slice(0, 20)
+          : [];
+        const restored = await Promise.all(paths.map(async (path): Promise<Tab | null> => {
+          try {
+            const fc = await readFile(path);
+            return {
+              kind: "file", tabId: path, name: path.split("/").pop() ?? path, path,
+              content: fc.content, binary: fc.binary, dirty: false, reloadToken: 0, gitVersion: 0,
+            };
+          } catch {
+            return null;
+          }
+        }));
+        const restoredTabs = restored.filter((tab): tab is Tab => tab !== null);
+        setTabs(restoredTabs);
+        const savedActive = saved?.activeFilePath;
+        setActiveTabId(restoredTabs.some((tab) => tab.tabId === savedActive)
+          ? savedActive ?? null
+          : restoredTabs.length > 0 ? restoredTabs[restoredTabs.length - 1].tabId : null);
+
+        if (initialProject && restoredView !== "projects") {
+          void watchProject(initialProject.path);
+          void ensureRepos(initialProject.path);
+          if (restoredView === "explorer") void import("./tsProject").then((m) => m.indexProject(initialProject.path));
+        }
+        setSessionReady(true);
       } catch (e) {
         showError(String(e));
+        setSessionReady(true);
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 工作现场轻量持久化：项目/视图/文件标签/底部面板。防抖避免频繁写入。
+  useEffect(() => {
+    if (!sessionReady) return;
+    const timer = window.setTimeout(() => {
+      const snapshot: WorkspaceSession = {
+        projectPath: selected?.path ?? null,
+        view,
+        filePaths: tabs.filter((tab) => tab.kind === "file").map((tab) => tab.path).slice(-20),
+        activeFilePath: activeTab?.kind === "file" ? activeTab.path : null,
+        panelTab,
+        panelCollapsed,
+      };
+      try {
+        localStorage.setItem(WORKSPACE_SESSION_KEY, JSON.stringify(snapshot));
+      } catch {
+        // WebView 隐私策略或存储配额异常时不影响主流程，下次启动只是不恢复现场。
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [sessionReady, selected?.path, view, tabs, activeTab, panelTab, panelCollapsed]);
 
   // 主题应用：system 跟随系统偏好；写入 <html data-theme> 驱动 CSS 变量
   useEffect(() => {
@@ -792,6 +873,37 @@ export default function App() {
     }
   }, [tr, refreshProjects, showError]);
 
+  /// 克隆项目：输入仓库地址 → 选择本地父目录 → git clone → 添加为项目
+  const handleClone = useCallback(async () => {
+    if (cloning) return;
+    try {
+      const vals = await ask({
+        title: tr("ov.clonePrompt"),
+        fields: [{ label: tr("ov.cloneUrlLabel"), placeholder: "https://github.com/user/repo.git" }],
+        okText: tr("common.ok"),
+      });
+      if (!vals) return;
+      const url = vals[0]?.trim();
+      if (!url) return;
+      const dir = await open({ directory: true, multiple: false, title: tr("ov.cloneChooseDir") });
+      if (!dir) return;
+      setCloning(true);
+      const path = await gitClone(url, dir);
+      await addProject(path);
+      const list = await refreshProjects();
+      const added = list?.find((p) => p.path === path);
+      if (added) {
+        setSelectedId(added.id);
+        setView("projects");
+      }
+      showToast(tr("ov.cloneDone", { name: added?.name ?? path.split("/").pop() ?? path }));
+    } catch (e) {
+      showError(String(e));
+    } finally {
+      setCloning(false);
+    }
+  }, [cloning, ask, tr, refreshProjects, showToast, showError]);
+
   const handleRemove = useCallback(async (p: ProjectInfo) => {
     if (!(await askConfirm(tr("proj.removeConfirm", { name: p.name })))) return;
     try {
@@ -919,8 +1031,55 @@ export default function App() {
     }
   }, [askConfirm, tr]);
 
+  // ⌘V 文本粘贴（菜单栏"粘贴"→ menu://action "paste"）。
+  // macOS 上 WKWebView 的文本粘贴依赖菜单 Paste 项（tauri #12458），但原生
+  // 菜单项会拦截按键、文件树收不到 ⌘V（树内 ⌘V = 粘贴文件/文件夹），
+  // 故由这里统一分发：剪贴板文本由 Rust 读取，再按焦点位置插入。
+  // 文件树粘贴：非编辑区按 ⌘V 时 bump pasteSignal，FileTree 收到后粘贴文件
+  const [pasteSignal, setPasteSignal] = useState(0);
+  const handlePasteCommand = useCallback(async () => {
+    const el = document.activeElement as HTMLElement | null;
+    const editable =
+      !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+    if (!editable) {
+      setPasteSignal((s) => s + 1);
+      return;
+    }
+    let text = "";
+    try {
+      text = await clipboardText();
+    } catch (err) {
+      showError(String(err));
+      return;
+    }
+    if (!text) return;
+    // Monaco / 终端：焦点在其隐藏 textarea，合成带 clipboardData 的 paste 事件，
+    // 交给各自的粘贴逻辑（多光标、bracketed paste 等）。浏览器不会为合成事件
+    // 自动插入文本，必须靠监听器读取 clipboardData（Monaco/xterm 均如此实现）
+    if (el.closest(".monaco-editor") || el.closest(".xterm")) {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      el.dispatchEvent(
+        new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }),
+      );
+      return;
+    }
+    // 普通 input/textarea：手动在光标处插入。
+    // 用原生 value setter + input 事件，确保受控组件（React）也收到变更
+    const input = el as HTMLInputElement | HTMLTextAreaElement;
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    const next = input.value.slice(0, start) + text + input.value.slice(end);
+    const proto =
+      el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (setter) setter.call(input, next);
+    input.setSelectionRange(start + text.length, start + text.length);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, [showError]);
+
   // 菜单栏动作（后端菜单项 → menu://action）→ 打开设置 / 切换侧栏 / 切换终端面板 /
-  // ⌘W 关闭当前标签（无标签时关闭窗口） / 关闭窗口。
+  // ⌘W 关闭当前标签（无标签时关闭窗口） / 关闭窗口 / ⌘V 粘贴。
   // 窗口级监听：全局 listen 会收到其他窗口的菜单动作，两个窗口同时响应
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -938,6 +1097,8 @@ export default function App() {
         else void getCurrentWindow().close(); // 无标签时回落到系统行为：关窗口
       } else if (action === "close-window") {
         void getCurrentWindow().close();
+      } else if (action === "paste") {
+        void handlePasteCommand();
       }
     }).then((fn) => {
       unlisten = fn;
@@ -945,7 +1106,7 @@ export default function App() {
     return () => {
       unlisten?.();
     };
-  }, [toggleSidebar, handleCloseTab]);
+  }, [toggleSidebar, handleCloseTab, handlePasteCommand]);
 
   /// 编辑脏标志同步（内容非受控：编辑只改编辑器内部状态，保存时才取值，
   /// 避免每键 setTabs 触发 App 全树重渲染——大文件下明显卡顿）
@@ -978,7 +1139,7 @@ export default function App() {
     const proj = selectedRef.current;
     const base = activeRepoRef.current ?? (proj?.is_git ? proj.path : null);
     if (!base) {
-      showError(tr("git.noRepoForDiff"));
+      showToast(tr("git.noRepoForDiff"), "warning");
       return;
     }
     // added/untracked：没有 HEAD 侧对照，diff 分区无意义，直接打开文件编辑
@@ -1004,7 +1165,7 @@ export default function App() {
         readFile(absPath),
       ]);
       if (current.binary) {
-        showError(tr("ed.binaryDiff"));
+        showToast(tr("ed.binaryDiff"), "warning");
         return;
       }
       const name = file.split("/").pop() ?? file;
@@ -1019,7 +1180,7 @@ export default function App() {
     } finally {
       openingDiffRef.current.delete(absPath);
     }
-  }, [showError, tr, handleOpenFile]);
+  }, [showError, showToast, tr, handleOpenFile]);
 
   /// 保存指定标签（content 由编辑器实例提供，非活动标签也能正确保存）
   const handleSave = useCallback(async (tabId: string, content: string) => {
@@ -1037,12 +1198,12 @@ export default function App() {
         ),
       );
       setExternalModified(false);
-      showError(tr("ed.saved", { name: tab.name }));
+      showToast(tr("ed.saved", { name: tab.name }), "success");
       if (selectedRef.current) void refreshBadge(selectedRef.current.path);
     } catch (e) {
       showError(String(e));
     }
-  }, [tr, showError, refreshBadge]);
+  }, [tr, showError, showToast, refreshBadge]);
 
   /// diff tab 保存：内容来自编辑器实例，写回文件后关闭 tab
   const handleSaveDiff = useCallback(async (tabId: string, content: string) => {
@@ -1055,7 +1216,7 @@ export default function App() {
       if (activeTabIdRef.current === tabId) {
         setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
       }
-      showError(tr("ed.saved", { name: tab.name }));
+      showToast(tr("ed.saved", { name: tab.name }), "success");
       if (selectedRef.current) {
         void refreshBadge(selectedRef.current.path);
         void handleGitChanged();
@@ -1063,7 +1224,7 @@ export default function App() {
     } catch (e) {
       showError(String(e));
     }
-  }, [tr, showError, refreshBadge, handleGitChanged]);
+  }, [tr, showError, showToast, refreshBadge, handleGitChanged]);
 
   /// diff tab 编辑：同步 dirty 状态（内容非受控，保存时从编辑器读取）
   const handleDiffDirtyChange = useCallback((tabId: string, dirty: boolean) => {
@@ -1097,18 +1258,19 @@ export default function App() {
       const map: Record<number, number> = {};
       for (const u of result) map[u.project_id] = u.behind;
       setUpdates(map);
-      showError(
+      showToast(
         result.length === 0
           ? tr("common.allSynced")
           : tr("common.remoteUpdates", {
               n: result.length,
               list: result.map((u) => `${u.name} ↓${u.behind}`).join(", "),
             }),
+        result.length === 0 ? "success" : "info",
       );
     } catch (e) {
       showError(String(e));
     }
-  }, [tr, showError]);
+  }, [tr, showError, showToast]);
 
   /// 命令面板动作注册表（⌘⇧P）：标题就地生成展示当前状态，run 触发动作
   const commands = useMemo<CommandItem[]>(() => {
@@ -1156,7 +1318,7 @@ export default function App() {
         enabled: tabs.length > 0,
         run: () => {
           if (tabs.some((t) => t.dirty)) {
-            showError(tr("cmd.unsavedBlock"));
+            showToast(tr("cmd.unsavedBlock"), "warning");
             return;
           }
           setTabs([]);
@@ -1175,6 +1337,7 @@ export default function App() {
     navigateTo,
     handleCheckRemotes,
     showError,
+    showToast,
   ]);
 
   /// 右键"在终端中打开"：发信号让底部终端新开一个会话
@@ -1294,7 +1457,7 @@ export default function App() {
               repos={repos}
               activeRepo={activeRepo?.root ?? ""}
               onSwitchRepo={switchRepo}
-              onToast={showError}
+              onToast={showToast}
               onGitChanged={handleGitChanged}
               onOpenDiff={handleOpenDiff}
               ask={ask}
@@ -1303,6 +1466,7 @@ export default function App() {
             <FileTree
               key={selected.id}
               refreshKey={treeVersion}
+              pasteSignal={pasteSignal}
               projectName={selected.name}
               projectPath={selected.path}
               revealPath={revealPath}
@@ -1326,7 +1490,9 @@ export default function App() {
                 project={selected}
                 onEnter={openProject}
                 onAdd={handleAdd}
-                onToast={showError}
+                onClone={handleClone}
+                cloning={cloning}
+                onToast={showToast}
                 onGitChanged={handleGitChanged}
                 ask={ask}
               />
@@ -1589,7 +1755,7 @@ export default function App() {
                   projectPath={selected?.path ?? null}
                   focusSignal={searchFocusSignal}
                   onOpenFile={handleOpenFileAtLine}
-                  onToast={showError}
+                  onToast={showToast}
                 />
               </div>
             </div>
@@ -1601,7 +1767,7 @@ export default function App() {
         cursor={cursor}
         language={activeTab && activeTab.kind === "file" ? langForPath(activeTab.path) : null}
         indent={`${settings.tabSize}`}
-        onToast={showError}
+        onToast={showToast}
         onGitChanged={handleGitChanged}
       />
       <SettingsModal
@@ -1623,7 +1789,7 @@ export default function App() {
           </div>
         </div>
       )}
-      {error && <div className="toast">{error}</div>}
+      <Toast key={toast?.id ?? 0} toast={toast} onClose={dismissToast} />
     </div>
     </LangProvider>
   );

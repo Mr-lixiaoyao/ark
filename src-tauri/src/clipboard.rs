@@ -26,6 +26,31 @@ pub fn clipboard_file_paths(
     Ok(paths)
 }
 
+/// 读取系统剪贴板中的纯文本（⌘V 文本粘贴用）。
+///
+/// macOS 上 WKWebView 的 ⌘V 文本粘贴依赖菜单中的 Paste 项（tauri #12458），
+/// 而本项目菜单拦截 ⌘V 供前端文件树粘贴文件，因此文本粘贴由前端
+/// 通过本命令读取剪贴板后手动插入。
+#[tauri::command]
+pub fn clipboard_text() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(autoreleasepool(|_pool| {
+            let Some(cls) = AnyClass::get(c"NSPasteboard") else {
+                return String::new();
+            };
+            let pb: Retained<AnyObject> = unsafe { msg_send![cls, generalPasteboard] };
+            let key = NSString::from_str("public.utf8-plain-text");
+            let s: Option<Retained<NSString>> = unsafe { msg_send![&pb, stringForType: &*key] };
+            s.map(|s| s.to_string()).unwrap_or_default()
+        }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(String::new())
+    }
+}
+
 /// 读剪贴板（类型列表 + 文件路径列表），逻辑与命令分离便于单测
 fn clipboard_paths_inner() -> (Vec<String>, Vec<String>) {
     autoreleasepool(|_pool| {

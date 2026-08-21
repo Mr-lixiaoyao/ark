@@ -1,7 +1,7 @@
 //! macOS 应用菜单栏：标准「应用 / 文件 / 编辑 / 显示 / 窗口 / 帮助」菜单。
 //!
-//! 自定义项（设置 / 切换侧栏 / 切换终端面板）通过 `menu://action` 事件转发给前端；
-//! 其余预定义项（关于 / 退出 / 剪切复制粘贴 / 最小化等）由系统自动处理。
+//! 自定义项（设置 / 切换侧栏 / 切换终端面板 / 粘贴）通过 `menu://action` 事件转发给前端；
+//! 其余预定义项（关于 / 退出 / 剪切复制 / 最小化等）由系统自动处理。
 
 use tauri::menu::{AboutMetadata, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Runtime};
@@ -13,6 +13,7 @@ pub const MENU_TOGGLE_PANEL: &str = "toggle-panel";
 pub const MENU_CLOSE_TAB: &str = "close-tab";
 pub const MENU_CLOSE_WINDOW: &str = "close-window";
 pub const MENU_NEW_WINDOW: &str = "new-window";
+pub const MENU_PASTE: &str = "paste";
 
 /// 菜单动作事件名（payload 为上述 id 字符串）
 pub const MENU_EVENT: &str = "menu://action";
@@ -69,14 +70,21 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<
         )
         .build()?;
 
-    // 注意：不能加 .paste()——原生菜单会拦截 ⌘V，导致前端文件树无法收到按键
-    // （树内 ⌘V 粘贴文件/文件夹）。文本编辑区的 ⌘V 由 WKWebView 内部处理，不受影响。
+    // ⌘V 文本粘贴：macOS 上 WKWebView 依赖菜单 Paste 项（tauri #12458），
+    // 但原生 paste: 会抢走按键、前端文件树收不到 ⌘V（树内 ⌘V 粘贴文件/文件夹）。
+    // 折中：自定义「粘贴」项走 menu://action 路由到前端，由前端决定
+    // 文本编辑区（含 Monaco / 终端）手动插入文本、非编辑区触发文件粘贴。
     let edit_menu = SubmenuBuilder::new(app, "编辑")
         .undo()
         .redo()
         .separator()
         .cut()
         .copy()
+        .item(
+            &MenuItemBuilder::with_id(MENU_PASTE, "粘贴")
+                .accelerator("CmdOrCtrl+V")
+                .build(app)?,
+        )
         .select_all()
         .build()?;
 

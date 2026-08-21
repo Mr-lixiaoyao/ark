@@ -905,6 +905,35 @@ pub fn git_fetch(path: &str) -> Result<String, String> {
     git_cli_timeout(path, &["fetch", "--all", "--prune"], NETWORK_TIMEOUT)
 }
 
+/// 克隆仓库：git clone <url> <dest>（dest 为父目录，子目录按仓库名自动创建）。
+/// 返回克隆出的仓库目录绝对路径（前端据此 add_project）。
+pub fn git_clone(url: &str, dest: &str) -> Result<String, String> {
+    if !valid_remote_url(url) {
+        return Err(format!("远程地址不合法：{url}"));
+    }
+    let dest_path = Path::new(dest);
+    if !dest_path.is_dir() {
+        return Err(format!("目标目录不存在：{dest}"));
+    }
+    // 由地址推断默认目录名（git clone 行为一致）：最后一段去掉 .git
+    let name = url
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("repo")
+        .trim_end_matches(".git");
+    if name.is_empty() || name.starts_with('.') {
+        return Err(format!("无法从地址推断仓库名：{url}"));
+    }
+    let target = dest_path.join(name);
+    if target.exists() {
+        return Err(format!("目标目录已存在：{}", target.display()));
+    }
+    // 克隆可能很大：push/pull 的 120s 偏紧，clone 单独放宽到 10 分钟
+    git_cli_timeout(dest, &["clone", url], Duration::from_secs(600))?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
 // =====================================================================
 // 远程仓库管理（列表用 git2 读，增删改用 git CLI）
 // =====================================================================
@@ -1164,6 +1193,23 @@ pub async fn git_fetch_cmd(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn git_clone_cmd(
+    state: tauri::State<'_, crate::logger::LoggerState>,
+    url: String,
+    dest: String,
+) -> Result<String, String> {
+    crate::logger::log(&state, "info", "git", &format!("克隆开始：{url} → {dest}"));
+    let result = tauri::async_runtime::spawn_blocking(move || git_clone(&url, &dest))
+        .await
+        .map_err(|e| e.to_string())?;
+    match &result {
+        Ok(path) => crate::logger::log(&state, "info", "git", &format!("克隆成功：{path}")),
+        Err(e) => crate::logger::log(&state, "error", "git", &format!("克隆失败：{e}")),
+    }
+    result
+}
+
+#[tauri::command]
 pub async fn git_discard_cmd(path: String, files: Vec<String>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || git_discard(&path, &files))
         .await
@@ -1397,6 +1443,70 @@ mod tests {
         assert!(err.contains("未配置远程"), "应给出可读错误，实际：{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 克隆到本地父目录：子目录按仓库名创建，返回实际克隆路径，且克隆的是完整仓库
+    #[test]
+    fn git_clone_roundtrip() {
+        // 远端：本地 bare 仓库
+        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let bare = std::env::temp_dir().join(format!("ark-git-clone-bare-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        let out = Command::new("git")
+            .arg("init")
+            .arg("--bare")
+            .arg(&bare)
+            .output()
+            .expect("git init --bare 失败");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // 新版 git 的 init --bare 默认 HEAD 指向 main，而测试源仓库（libgit2 初始化）默认分支是
+        // master；把 bare HEAD 指回 master，clone 时才能正确检出文件
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .arg("symbolic-ref")
+            .arg("HEAD")
+            .arg("refs/heads/master")
+            .output()
+            .expect("设置 bare HEAD 失败");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // 往 bare 仓库推入一个提交（否则 clone 空仓库无 HEAD）
+        {
+            let (src, repo) = temp_repo();
+            let p = repo.workdir().unwrap();
+            std::fs::write(p.join("a.txt"), "hello").unwrap();
+            git_stage(&src, &["a.txt".to_string()]).unwrap();
+            git_commit(&src, "init").unwrap();
+            git_add_remote(&src, "origin", bare.to_str().unwrap()).unwrap();
+            git_push_upstream(&src).unwrap();
+            let _ = std::fs::remove_dir_all(&src);
+        }
+
+        let dest = std::env::temp_dir().join(format!("ark-git-clone-dest-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let cloned = git_clone(bare.to_str().unwrap(), dest.to_str().unwrap()).unwrap();
+        assert!(Path::new(&cloned).is_dir(), "克隆路径应为目录：{cloned}");
+        let name = Path::new(&cloned).file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            name.as_ref(),
+            bare.file_name().unwrap().to_string_lossy().as_ref(),
+            "子目录应取远端名"
+        );
+
+        // 克隆出的应是可读的 git 仓库，且文件完整
+        let st = git_status(&cloned).unwrap();
+        assert!(st.is_git);
+        assert!(st.files.is_empty(), "刚克隆的仓库应干净");
+        assert_eq!(file_at_head(&cloned, "a.txt").as_deref(), Some("hello"));
+
+        // 目标已存在时应拒绝，避免静默覆盖
+        let err = git_clone(bare.to_str().unwrap(), dest.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("已存在"), "应提示目录已存在，实际：{err}");
+
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     #[test]

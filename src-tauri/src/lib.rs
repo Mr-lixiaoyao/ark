@@ -167,7 +167,8 @@ pub fn run() {
                 | menu::MENU_TOGGLE_SIDEBAR
                 | menu::MENU_TOGGLE_PANEL
                 | menu::MENU_CLOSE_TAB
-                | menu::MENU_CLOSE_WINDOW => {
+                | menu::MENU_CLOSE_WINDOW
+                | menu::MENU_PASTE => {
                     // get_focused_window 需 unstable feature，改为遍历窗口找聚焦者
                     let target = app
                         .webview_windows()
@@ -239,6 +240,7 @@ pub fn run() {
             files::delete_path,
             files::restore_path,
             clipboard::clipboard_file_paths,
+            clipboard::clipboard_text,
             clipboard::copy_into,
             git::git_status_cmd,
             git::git_file_at_head_cmd,
@@ -257,6 +259,7 @@ pub fn run() {
             git::git_delete_branch_cmd,
             git::git_undo_commit_cmd,
             git::git_fetch_cmd,
+            git::git_clone_cmd,
             git::git_discard_cmd,
             git::git_remotes_cmd,
             git::git_add_remote_cmd,

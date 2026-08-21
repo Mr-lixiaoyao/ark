@@ -136,6 +136,8 @@ export const restorePath = (trashPath: string, originalPath: string) =>
   invoke<string>("restore_path", { trashPath, originalPath });
 /** 系统剪贴板中的文件/文件夹绝对路径（Finder 复制产生），无文件时返回空数组 */
 export const clipboardFilePaths = () => invoke<string[]>("clipboard_file_paths");
+/** 系统剪贴板纯文本（⌘V 文本粘贴：菜单拦截后由前端手动插入） */
+export const clipboardText = () => invoke<string>("clipboard_text");
 /** 把文件/文件夹复制进目标目录（递归，重名自动加序号），返回实际创建路径 */
 export const copyInto = (parent: string, sources: string[]) =>
   invoke<string[]>("copy_into", { parent, sources });
@@ -170,6 +172,9 @@ export const gitDeleteBranch = (path: string, name: string) =>
   invoke<string>("git_delete_branch_cmd", { path, name });
 export const gitUndoCommit = (path: string) => invoke<string>("git_undo_commit_cmd", { path });
 export const gitFetch = (path: string) => invoke<string>("git_fetch_cmd", { path });
+/** 克隆仓库：dest 为父目录，仓库子目录按地址自动命名；返回克隆出的仓库路径 */
+export const gitClone = (url: string, dest: string) =>
+  invoke<string>("git_clone_cmd", { url, dest });
 export const gitDiscard = (path: string, files: string[]) =>
   invoke<string>("git_discard_cmd", { path, files });
 export const gitRemotes = (path: string) => invoke<GitRemote[]>("git_remotes_cmd", { path });

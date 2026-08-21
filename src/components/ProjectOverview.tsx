@@ -63,10 +63,24 @@ function PlusIcon() {
   );
 }
 
+function CloneIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+      <path d="M12 3v11" />
+      <path d="m7 10 5 5 5-5" />
+      <path d="M4 21h16" />
+    </svg>
+  );
+}
+
 interface Props {
   project: ProjectInfo | null;
   onEnter: (p: ProjectInfo) => void;
   onAdd: () => void;
+  /** 从远程地址克隆项目（App 提供完整流程） */
+  onClone: () => void;
+  /** 克隆进行中（卡片显示进度并禁用） */
+  cloning?: boolean;
   onToast: (msg: string) => void;
   /** 拉取/推送等操作完成后刷新徽标与文件树（App 提供） */
   onGitChanged?: () => void;
@@ -74,7 +88,7 @@ interface Props {
   ask: AskFn;
 }
 
-export const ProjectOverview = memo(function ProjectOverview({ project, onEnter, onAdd, onToast, onGitChanged, ask }: Props) {
+export const ProjectOverview = memo(function ProjectOverview({ project, onEnter, onAdd, onClone, cloning, onToast, onGitChanged, ask }: Props) {
   const t = useT();
   const KIND_LABEL: Record<string, string> = {
     added: t("git.kindAdded"),
@@ -189,13 +203,20 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
             <div className="ov-hero-title">{t("ov.welcome")}</div>
             <div className="ov-hero-sub">{t("ov.welcomeSub")}</div>
           </div>
-          <div className="quick-cards" style={{ maxWidth: 200, margin: "0 auto", width: "100%" }}>
+          <div className="quick-cards" style={{ maxWidth: 320, margin: "0 auto", width: "100%" }}>
             <button className="quick-card" onClick={onAdd}>
               <span className="quick-card-icon">
                 <PlusIcon />
               </span>
               <span className="quick-card-label">{t("proj.add")}</span>
               <span className="quick-card-desc">{t("ov.addDesc")}</span>
+            </button>
+            <button className="quick-card" onClick={onClone} disabled={cloning}>
+              <span className="quick-card-icon">
+                <CloneIcon />
+              </span>
+              <span className="quick-card-label">{cloning ? t("ov.cloning") : t("ov.clone")}</span>
+              <span className="quick-card-desc">{t("ov.cloneDesc")}</span>
             </button>
           </div>
         </div>
@@ -234,6 +255,13 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
             </span>
             <span className="quick-card-label">{t("ov.refreshGit")}</span>
             <span className="quick-card-desc">{t("ov.refreshGitDesc")}</span>
+          </button>
+          <button className="quick-card" onClick={onClone} disabled={cloning}>
+            <span className="quick-card-icon">
+              <CloneIcon />
+            </span>
+            <span className="quick-card-label">{cloning ? t("ov.cloning") : t("ov.clone")}</span>
+            <span className="quick-card-desc">{t("ov.cloneDesc")}</span>
           </button>
         </div>
 
