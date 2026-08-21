@@ -31,7 +31,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   language: "zh",
   pollInterval: 600,
   badgeInterval: 0,
-  fontSize: 13,
+  fontSize: 14,
   tabSize: 2,
   minimap: true,
   wordWrap: false,

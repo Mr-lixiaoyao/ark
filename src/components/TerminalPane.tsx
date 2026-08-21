@@ -209,10 +209,13 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       if (handlesRef.current.has(id)) return;
       hostRefs.current.set(id, node);
       const term = new Terminal({
-        fontFamily: "Menlo, Monaco, 'Courier New', monospace",
+        fontFamily: "SFMono-Regular, 'JetBrains Mono', Menlo, Monaco, Consolas, monospace",
         fontSize: 13,
+        fontWeight: "400",
+        lineHeight: 1.18,
+        letterSpacing: 0.1,
         cursorBlink: true,
-        theme: { background: "#17171c" },
+        theme: { background: "#111216", foreground: "#eef0f5", cursor: "#8aa0ff", selectionBackground: "#2b355c" },
       });
       const fit = new FitAddon();
       term.loadAddon(fit);

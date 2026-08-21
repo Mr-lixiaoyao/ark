@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import Editor, { DiffEditor } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
 import "../monaco-setup";
-import { gitDiffFile } from "../api";
+import { gitDiffFile, listDir, type TreeNode } from "../api";
 import { langForPath } from "../lang";
 import { useT } from "../i18n";
 import { MarkdownPreview } from "./MarkdownPreview";
@@ -89,6 +89,8 @@ const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
   links: true,
   inlineSuggest: { enabled: true },
   formatOnPaste: true,
+  fontFamily: "SFMono-Regular, 'JetBrains Mono', Menlo, Monaco, Consolas, monospace",
+  fontWeight: "400",
   fontLigatures: true,
   suggestOnTriggerCharacters: true,
   acceptSuggestionOnCommitCharacter: true,
@@ -118,6 +120,33 @@ const DiffIcon = () => (
     <path d="M20 17H4" />
   </svg>
 );
+
+const BreadcrumbChevron = () => (
+  <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="m4.5 2.5 3 3.5-3 3.5" />
+  </svg>
+);
+
+const BreadcrumbFolder = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <path d="M1.5 3.5h4l1.5 2h7.5v7h-13z" opacity="0.88" />
+  </svg>
+);
+
+type BreadcrumbPart = { label: string; path: string; isFile: boolean };
+
+/** 生成可操作的路径层级；项目内优先显示相对路径，根目录项目保留绝对路径语义。 */
+function breadcrumbParts(filePath: string, projectRoot: string): BreadcrumbPart[] {
+  const inProject = projectRoot !== "/" && filePath.startsWith(projectRoot + "/");
+  const shown = inProject ? filePath.slice(projectRoot.length + 1) : filePath.replace(/^\/+/, "");
+  const labels = shown.split(/[\\/]/).filter(Boolean);
+  const absolute = filePath.startsWith("/");
+  let current = inProject ? projectRoot : absolute ? "" : "";
+  return labels.map((label, index) => {
+    current = absolute && !inProject && current === "" ? `/${label}` : `${current}${current ? "/" : ""}${label}`;
+    return { label, path: current, isFile: index === labels.length - 1 };
+  });
+}
 
 function isDiff(ed: EditorInstance): ed is monaco.editor.IStandaloneDiffEditor {
   return "getModifiedEditor" in ed;
@@ -245,6 +274,7 @@ const FilePane = memo(function FilePane({
         ...EDITOR_OPTIONS,
         readOnly: false,
         fontSize,
+        lineHeight: Math.round(fontSize * 1.6),
         tabSize,
         minimap: { enabled: minimap },
         wordWrap: wordWrap ? "on" : "off",
@@ -302,6 +332,7 @@ function DiffPane({
       options={{
         ...EDITOR_OPTIONS,
         fontSize,
+        lineHeight: Math.round(fontSize * 1.6),
         minimap: { enabled: minimap },
         wordWrap: wordWrap ? "on" : "off",
         renderSideBySide: true,
@@ -341,8 +372,48 @@ export function EditorArea({
   // 编辑模式下不重渲染，切到预览时由编辑器实例的实时内容填充
   const [previewMode, setPreviewMode] = useState<Record<string, boolean>>({});
   const [previewSrc, setPreviewSrc] = useState<Record<string, string>>({});
+  const contextBarRef = useRef<HTMLDivElement | null>(null);
+  const breadcrumbRequest = useRef(0);
+  const [breadcrumbMenu, setBreadcrumbMenu] = useState<{
+    path: string;
+    left: number;
+    items: TreeNode[];
+    loading: boolean;
+  } | null>(null);
   const inPreview = active ? previewMode[active.tabId] === true : false;
   const previewActive = active && active.kind === "file" && isMarkdown(active.path) && active.content !== null;
+  const parts = active?.kind === "file" && projectRoot ? breadcrumbParts(active.path, projectRoot) : [];
+
+  const openBreadcrumbMenu = async (path: string, anchor: HTMLElement) => {
+    const seq = ++breadcrumbRequest.current;
+    const bar = contextBarRef.current;
+    const barRect = bar?.getBoundingClientRect();
+    const anchorRect = anchor.getBoundingClientRect();
+    const rawLeft = anchorRect.left - (barRect?.left ?? 0);
+    const left = Math.max(8, Math.min(rawLeft, Math.max(8, (barRect?.width ?? 316) - 308)));
+    setBreadcrumbMenu({ path, left, items: [], loading: true });
+    try {
+      const items = (await listDir(path)).filter((item) => item.kind !== "info");
+      if (seq !== breadcrumbRequest.current) return;
+      setBreadcrumbMenu({ path, left, items, loading: false });
+    } catch {
+      if (seq === breadcrumbRequest.current) setBreadcrumbMenu(null);
+    }
+  };
+
+  useEffect(() => {
+    const close = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (!target.closest(".breadcrumb-menu") && !target.closest(".bc-seg")) setBreadcrumbMenu(null);
+    };
+    window.addEventListener("mousedown", close);
+    return () => window.removeEventListener("mousedown", close);
+  }, []);
+
+  useEffect(() => {
+    breadcrumbRequest.current += 1;
+    setBreadcrumbMenu(null);
+  }, [activeTabId]);
 
   // 预览模式：从编辑器实例读取实时内容，并订阅后续内容变化（外部重载也能同步）
   useEffect(() => {
@@ -361,6 +432,7 @@ export function EditorArea({
   useEffect(() => {
     const opts = {
       fontSize,
+      lineHeight: Math.round(fontSize * 1.6),
       tabSize,
       minimap: { enabled: minimap },
       wordWrap: (wordWrap ? "on" : "off") as "on" | "off",
@@ -495,45 +567,91 @@ export function EditorArea({
           </button>
         </div>
       )}
-      {active.kind === "file" && projectRoot && (
-        <div className="breadcrumb-bar" title={active.path}>
-          {(() => {
-            const rel = active.path.startsWith(projectRoot + "/")
-              ? active.path.slice(projectRoot.length + 1)
-              : active.path;
-            const segs = rel.split("/");
-            return segs.map((seg, i) => (
-              <span key={i} className={`bc-seg ${i === segs.length - 1 ? "bc-file" : ""}`}>
-                {i > 0 && <span className="bc-sep">/</span>}
-                {seg}
-              </span>
-            ));
-          })()}
+      {(parts.length > 0 || previewActive) && (
+        <div className="editor-context-bar" ref={contextBarRef}>
+          {parts.length > 0 && (
+            <nav className="breadcrumb-bar" aria-label="File path" title={active.path}>
+              {parts.map((part, index) => {
+                const menuPath = part.isFile ? dirOf(part.path) : part.path;
+                return (
+                  <span key={part.path} className="bc-part">
+                    {index > 0 && <span className="bc-sep"><BreadcrumbChevron /></span>}
+                    <button
+                      type="button"
+                      className={`bc-seg ${part.isFile ? "bc-file" : ""} ${breadcrumbMenu?.path === menuPath ? "active" : ""}`}
+                      title={part.path}
+                      onClick={(event) => void openBreadcrumbMenu(menuPath, event.currentTarget)}
+                    >
+                      {part.label}
+                    </button>
+                  </span>
+                );
+              })}
+            </nav>
+          )}
+          {previewActive && (
+            <div className="md-toggle" aria-label="Markdown view mode">
+              <button
+                type="button"
+                className={!inPreview ? "active" : ""}
+                onClick={() => {
+                  setBreadcrumbMenu(null);
+                  setPreviewMode((prev) => ({ ...prev, [active!.tabId]: false }));
+                }}
+              >
+                {t("md.edit")}
+              </button>
+              <button
+                type="button"
+                className={inPreview ? "active" : ""}
+                onClick={() => {
+                  setBreadcrumbMenu(null);
+                  setPreviewMode((prev) => ({ ...prev, [active!.tabId]: true }));
+                }}
+              >
+                {t("md.preview")}
+              </button>
+            </div>
+          )}
+          {breadcrumbMenu && (
+            <div className="breadcrumb-menu" style={{ left: breadcrumbMenu.left }} role="menu">
+              <div className="breadcrumb-menu-title" title={breadcrumbMenu.path}>{breadcrumbMenu.path}</div>
+              {breadcrumbMenu.loading ? (
+                <div className="breadcrumb-menu-empty">…</div>
+              ) : breadcrumbMenu.items.length === 0 ? (
+                <div className="breadcrumb-menu-empty">—</div>
+              ) : (
+                breadcrumbMenu.items.map((item) => (
+                  <button
+                    type="button"
+                    key={item.path}
+                    className="breadcrumb-menu-item"
+                    role="menuitem"
+                    onClick={(event) => {
+                      if (item.kind === "dir") {
+                        void openBreadcrumbMenu(item.path, event.currentTarget);
+                      } else {
+                        setBreadcrumbMenu(null);
+                        onOpenPath?.(item.path);
+                      }
+                    }}
+                    title={item.path}
+                  >
+                    <span className={`breadcrumb-item-icon ${item.kind === "dir" ? "folder" : "file"}`}>
+                      {item.kind === "dir" ? <BreadcrumbFolder /> : <span>·</span>}
+                    </span>
+                    <span>{item.name}</span>
+                    {item.kind === "dir" && <span className="breadcrumb-item-next"><BreadcrumbChevron /></span>}
+                  </button>
+                ))
+              )}
+            </div>
+          )}
         </div>
       )}
       {active.kind === "diff" && (
         <div className="diff-hint">
           {t("ed.diffHint")}
-        </div>
-      )}
-      {previewActive && (
-        <div className="md-toolbar">
-          <div className="md-toggle">
-            <button
-              type="button"
-              className={!inPreview ? "active" : ""}
-              onClick={() => setPreviewMode((prev) => ({ ...prev, [active!.tabId]: false }))}
-            >
-              {t("md.edit")}
-            </button>
-            <button
-              type="button"
-              className={inPreview ? "active" : ""}
-              onClick={() => setPreviewMode((prev) => ({ ...prev, [active!.tabId]: true }))}
-            >
-              {t("md.preview")}
-            </button>
-          </div>
         </div>
       )}
       <div className="editor-host">
