@@ -125,6 +125,8 @@ export const grepFiles = (path: string, query: string, limit?: number) =>
 export const indexSourceFiles = (path: string, limit?: number) =>
   invoke<IndexedFile[]>("index_source_files", { path, limit });
 export const readFile = (path: string) => invoke<FileContent>("read_file", { path });
+/** Office 文档原始字节（docx/xlsx/pptx 预览用）：命令返回 tauri::ipc::Response，resolve 为 ArrayBuffer */
+export const readFileBinary = (path: string) => invoke<ArrayBuffer>("read_file_binary", { path });
 export const writeFile = (path: string, content: string) => invoke<void>("write_file", { path, content });
 export const createFile = (parent: string, name: string) => invoke<void>("create_file", { parent, name });
 export const createDir = (parent: string, name: string) => invoke<void>("create_dir", { parent, name });

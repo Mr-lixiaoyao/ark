@@ -6,6 +6,7 @@ import { gitDiffFile, listDir, type TreeNode } from "../api";
 import { langForPath } from "../lang";
 import { useT } from "../i18n";
 import { MarkdownPreview } from "./MarkdownPreview";
+import { BinaryFileView, previewKind } from "./BinaryPreview";
 
 export type Tab =
   | {
@@ -707,7 +708,9 @@ export function EditorArea({
             style={{ display: tab.tabId === activeTabId ? "block" : "none" }}
           >
             {tab.kind === "file" ? (
-              tab.binary ? (
+              previewKind(tab.path) ? (
+                <BinaryFileView path={tab.path} name={tab.name} />
+              ) : tab.binary ? (
                 <div className="editor-empty">
                   <p>{t("ed.binary")}</p>
                   <p className="dim">{tab.path}</p>

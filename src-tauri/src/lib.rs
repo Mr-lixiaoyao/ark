@@ -239,6 +239,7 @@ pub fn run() {
             files::index_source_files,
             files::path_type,
             files::read_file,
+            files::read_file_binary,
             files::write_file,
             files::create_file,
             files::create_dir,

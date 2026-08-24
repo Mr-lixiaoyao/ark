@@ -459,6 +459,31 @@ pub async fn write_file(path: String, content: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Office 文档（docx/xlsx/pptx）预览上限：带嵌入媒体的文档远大于纯文本，放宽到 64 MB
+pub const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 读取文件原始字节（Office 文档预览专用）：走 Tauri 原始 IPC，不经 UTF-8 转换/JSON 字符串
+#[tauri::command]
+pub async fn read_file_binary(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+        if !meta.is_file() {
+            return Err("不是文件".to_string());
+        }
+        if meta.len() > MAX_DOCUMENT_BYTES {
+            return Err(format!(
+                "文件过大（{} MB），文档预览支持不超过 {} MB",
+                meta.len() / 1024 / 1024,
+                MAX_DOCUMENT_BYTES / 1024 / 1024
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+        Ok(tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
 }

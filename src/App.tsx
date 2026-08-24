@@ -42,6 +42,7 @@ import { ProjectList } from "./components/ProjectList";
 import { ProjectOverview } from "./components/ProjectOverview";
 import { FileTree } from "./components/FileTree";
 import type { Tab } from "./components/EditorArea";
+import { previewKind } from "./components/BinaryPreview";
 // 编辑器区（含 Monaco ~4MB）懒加载：项目总览/列表秒开，首次打开文件时才拉取
 const EditorArea = lazy(() =>
   import("./components/EditorArea").then((m) => ({ default: m.EditorArea })),
@@ -81,6 +82,7 @@ const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: 
 const WORKSPACE_SESSION_KEY = "ark.workspace.v1";
 type WorkspaceSession = {
   projectPath: string | null;
+  inspectedProjectPath?: string | null;
   view: View;
   filePaths: string[];
   activeFilePath: string | null;
@@ -92,7 +94,10 @@ export default function App() {
   const [view, setView] = useState<View>("projects");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  // 项目总览当前查看的项目。单击项目只改变它，不切换实际工作区。
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  // 文件树、编辑器、搜索、Git 操作和终端统一绑定到已打开项目。
+  const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   // 多仓库工作区：项目内发现的 git 仓库根列表 + 当前操作仓库 + 其 git 信息
   const [repos, setRepos] = useState<RepoInfo[]>([]);
   const [activeRepoPath, setActiveRepoPath] = useState<string | null>(null);
@@ -158,7 +163,9 @@ export default function App() {
     setAskCfg(null);
   }, []);
 
-  const selected = projects.find((p) => p.id === selectedId) ?? null;
+  const inspectedProject = projects.find((p) => p.id === selectedId) ?? null;
+  // 保留 selected 作为“活动工作区”，避免各操作模块误跟随总览选择。
+  const selected = projects.find((p) => p.id === activeProjectId) ?? null;
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
 
   // 文件树自动定位：当前激活 tab 的文件路径（file/diff 均为绝对路径）
@@ -189,6 +196,8 @@ export default function App() {
   // 事件回调里取最新值
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  const inspectedProjectRef = useRef(inspectedProject);
+  inspectedProjectRef.current = inspectedProject;
   const viewRef = useRef(view);
   viewRef.current = view;
   const tabsRef = useRef(tabs);
@@ -310,16 +319,20 @@ export default function App() {
     (e: NavEntry) => {
       setSelectedId(e.projectId);
       setView(e.view);
-      if (e.view === "explorer") {
+      if (e.view === "explorer" || e.view === "git") {
         const proj = projectsRef.current.find((p) => p.id === e.projectId);
         if (proj) {
-          bumpTree();
-          void refreshBadge(proj.path);
-          void watchProject(proj.path);
+          setActiveProjectId(proj.id);
+          if (e.view === "explorer") {
+            bumpTree();
+            void refreshBadge(proj.path);
+            void watchProject(proj.path);
+          }
+          void ensureRepos(proj.path);
         }
       }
     },
-    [bumpTree, refreshBadge],
+    [bumpTree, refreshBadge, ensureRepos],
   );
 
   const navBack = useCallback(() => {
@@ -363,6 +376,7 @@ export default function App() {
   const openProject = useCallback(
     async (p: ProjectInfo) => {
       setSelectedId(p.id);
+      setActiveProjectId(p.id);
       void touchProject(p.id);
       setView("explorer");
       setSidebarOpen(true);
@@ -383,7 +397,12 @@ export default function App() {
     (v: View) => {
       setView(v);
       setSidebarOpen(true);
-      pushNav({ view: v, projectId: selectedRef.current?.id ?? null });
+      pushNav({
+        view: v,
+        projectId: v === "projects"
+          ? inspectedProjectRef.current?.id ?? null
+          : selectedRef.current?.id ?? null,
+      });
       if (v === "explorer") {
         const proj = selectedRef.current;
         if (proj) {
@@ -685,9 +704,13 @@ export default function App() {
           localStorage.removeItem(WORKSPACE_SESSION_KEY);
         }
         const savedProject = saved?.projectPath ? list.find((p) => p.path === saved!.projectPath) : null;
-        const initialProject = savedProject ?? list[0] ?? null;
-        setSelectedId(initialProject?.id ?? null);
-        const restoredView = initialProject && saved && ["projects", "explorer", "git"].includes(saved.view)
+        const inspectedProject = saved?.inspectedProjectPath
+          ? list.find((p) => p.path === saved!.inspectedProjectPath)
+          : null;
+        const initialInspectedProject = inspectedProject ?? savedProject ?? list[0] ?? null;
+        setSelectedId(initialInspectedProject?.id ?? null);
+        setActiveProjectId(savedProject?.id ?? null);
+        const restoredView = savedProject && saved && ["projects", "explorer", "git"].includes(saved.view)
           ? saved.view
           : "projects";
         setView(restoredView);
@@ -700,6 +723,13 @@ export default function App() {
           ? [...new Set(saved.filePaths.filter((p): p is string => typeof p === "string"))].slice(0, 20)
           : [];
         const restored = await Promise.all(paths.map(async (path): Promise<Tab | null> => {
+          if (previewKind(path)) {
+            // 二进制预览文件无需读内容（恢复时文件可能已超大，readFile 会失败）
+            return {
+              kind: "file", tabId: path, name: path.split("/").pop() ?? path, path,
+              content: "", binary: true, dirty: false, reloadToken: 0, gitVersion: 0,
+            };
+          }
           try {
             const fc = await readFile(path);
             return {
@@ -717,10 +747,10 @@ export default function App() {
           ? savedActive ?? null
           : restoredTabs.length > 0 ? restoredTabs[restoredTabs.length - 1].tabId : null);
 
-        if (initialProject && restoredView !== "projects") {
-          void watchProject(initialProject.path);
-          void ensureRepos(initialProject.path);
-          if (restoredView === "explorer") void import("./tsProject").then((m) => m.indexProject(initialProject.path));
+        if (savedProject && restoredView !== "projects") {
+          void watchProject(savedProject.path);
+          void ensureRepos(savedProject.path);
+          if (restoredView === "explorer") void import("./tsProject").then((m) => m.indexProject(savedProject.path));
         }
         setSessionReady(true);
       } catch (e) {
@@ -737,6 +767,7 @@ export default function App() {
     const timer = window.setTimeout(() => {
       const snapshot: WorkspaceSession = {
         projectPath: selected?.path ?? null,
+        inspectedProjectPath: inspectedProject?.path ?? null,
         view,
         filePaths: tabs.filter((tab) => tab.kind === "file").map((tab) => tab.path).slice(-20),
         activeFilePath: activeTab?.kind === "file" ? activeTab.path : null,
@@ -750,7 +781,7 @@ export default function App() {
       }
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [sessionReady, selected?.path, view, tabs, activeTab, panelTab, panelCollapsed]);
+  }, [sessionReady, selected?.path, inspectedProject?.path, view, tabs, activeTab, panelTab, panelCollapsed]);
 
   // 主题应用：system 跟随系统偏好；写入 <html data-theme> 驱动 CSS 变量
   useEffect(() => {
@@ -795,7 +826,8 @@ export default function App() {
       }
       // 当前打开文件被外部修改（diff tab 使用快照，跳过）
       const activeTabRef = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
-      if (activeTabRef?.kind === "file" && paths.includes(activeTabRef.path)) {
+      // 图片/PDF/音视频/Office 文档标签不可编辑，跳过外部重载检测（预览组件自行拉取最新内容）
+      if (activeTabRef?.kind === "file" && !previewKind(activeTabRef.path) && paths.includes(activeTabRef.path)) {
         const seq = ++reloadSeq;
         void (async () => {
           try {
@@ -928,9 +960,16 @@ export default function App() {
     try {
       await removeProject(p.id);
       const list = await refreshProjects();
-      if (selectedRef.current?.id === p.id) {
+      if (inspectedProjectRef.current?.id === p.id) {
         const first = list?.filter((x) => x.id !== p.id)[0];
         setSelectedId(first?.id ?? null);
+      }
+      if (selectedRef.current?.id === p.id) {
+        setActiveProjectId(null);
+        setRepos([]);
+        setActiveRepoPath(null);
+        setActiveRepoGit(null);
+        setView("projects");
       }
     } catch (e) {
       showError(String(e));
@@ -948,6 +987,16 @@ export default function App() {
       return;
     }
     const tabId = node.path;
+    // 图片/PDF/音视频/Office 文档等二进制预览不走 readFile：前两者 asset 协议直读磁盘，
+    // Office 文档由预览组件经 read_file_binary 拉取解析（均不受文本预览 2MB 上限约束）
+    if (previewKind(node.path)) {
+      setTabs((prev) => [
+        ...prev,
+        { kind: "file", tabId, name: node.name, path: node.path, content: "", binary: true, dirty: false, reloadToken: 0, gitVersion: 0 },
+      ]);
+      setActiveTabId(tabId);
+      return;
+    }
     setTabs((prev) => [
       ...prev,
       { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0, gitVersion: 0 },
@@ -1336,7 +1385,7 @@ export default function App() {
       setPanelCollapsed(false);
       setSearchFocusSignal((s) => s + 1);
     };
-    const hasProject = !!selectedRef.current;
+    const hasProject = activeProjectId !== null;
     return [
       {
         id: "toggle-theme",
@@ -1387,6 +1436,7 @@ export default function App() {
     effectiveTheme,
     sidebarOpen,
     panelCollapsed,
+    activeProjectId,
     tabs,
     tr,
     updateSettings,
@@ -1501,6 +1551,7 @@ export default function App() {
             <ProjectList
               projects={projects}
               selectedId={selectedId}
+              activeProjectId={activeProjectId}
               busy={listLoading}
               updates={updates}
               onSelect={selectProject}
@@ -1544,7 +1595,8 @@ export default function App() {
           <div className="main-area">
             {view === "projects" || (!selected && tabs.length === 0) ? (
               <ProjectOverview
-                project={selected}
+                project={inspectedProject}
+                isActive={inspectedProject?.id === activeProjectId}
                 onEnter={openProject}
                 onAdd={handleAdd}
                 onClone={handleClone}

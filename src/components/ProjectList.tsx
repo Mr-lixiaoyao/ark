@@ -7,6 +7,7 @@ import { useT } from "../i18n";
 interface Props {
   projects: ProjectInfo[];
   selectedId: number | null;
+  activeProjectId: number | null;
   busy: boolean;
   updates: Record<number, number>;
   onSelect: (p: ProjectInfo) => void;
@@ -54,6 +55,7 @@ function subText(
 export const ProjectList = memo(function ProjectList({
   projects,
   selectedId,
+  activeProjectId,
   busy,
   updates,
   onSelect,
@@ -85,14 +87,17 @@ export const ProjectList = memo(function ProjectList({
           projects.map((p) => (
             <div
               key={p.id}
-              className={`project-card ${p.id === selectedId ? "selected" : ""}`}
+              className={`project-card ${p.id === selectedId ? "selected" : ""} ${p.id === activeProjectId ? "active" : ""}`}
               role="button"
               tabIndex={0}
               aria-pressed={p.id === selectedId}
               onClick={() => onSelect(p)}
               onDoubleClick={() => onOpen(p)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  onOpen(p);
+                } else if (e.key === " ") {
                   e.preventDefault();
                   onSelect(p);
                 }
@@ -104,6 +109,15 @@ export const ProjectList = memo(function ProjectList({
                   <FolderIcon size={15} />
                 </span>
                 <span className="project-name">{p.name}</span>
+                {p.id === selectedId && (
+                  <span className="project-inspecting-badge">{t("proj.inspecting")}</span>
+                )}
+                {p.id === activeProjectId && (
+                  <span className="project-active-badge" title={t("proj.activeTitle")}>
+                    <span className="project-active-dot" aria-hidden="true" />
+                    {t("proj.active")}
+                  </span>
+                )}
                 {updates[p.id] > 0 && (
                   <span className="tag remote" title={t("proj.remoteBehind", { n: updates[p.id] })}>
                     <span className="tag-dot" />

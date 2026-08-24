@@ -75,6 +75,7 @@ function CloneIcon() {
 
 interface Props {
   project: ProjectInfo | null;
+  isActive: boolean;
   onEnter: (p: ProjectInfo) => void;
   onAdd: () => void;
   /** 从远程地址克隆项目（App 提供完整流程） */
@@ -88,7 +89,7 @@ interface Props {
   ask: AskFn;
 }
 
-export const ProjectOverview = memo(function ProjectOverview({ project, onEnter, onAdd, onClone, cloning, onToast, onGitChanged, ask }: Props) {
+export const ProjectOverview = memo(function ProjectOverview({ project, isActive, onEnter, onAdd, onClone, cloning, onToast, onGitChanged, ask }: Props) {
   const t = useT();
   const KIND_LABEL: Record<string, string> = {
     added: t("git.kindAdded"),
@@ -113,10 +114,10 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
   /** 进行中的 git 操作（拉取/推送），未选中项目时自动复位 */
   const [op, setOp] = useState<"pull" | "push" | null>(null);
 
-  /// 总览页直接拉取/推送（不必进入项目）；完成后刷新状态、最近提交与徽标。
+  /// 已打开项目的总览页可直接拉取/推送；仅查看其他项目时保持只读。
   /// 认证失败时引导录入凭据（存系统钥匙串）并自动重试一次
   const doOp = async (kind: "pull" | "push") => {
-    if (!project || !project.is_git || op) return;
+    if (!project || !project.is_git || !isActive || op) return;
     const ctx = { projectPath: project.path, ask, onToast, t };
     if (kind === "push" && status?.branch && !status.upstream_configured) {
       // 分支尚未发布：VSCode 式引导确认，而不是静默设置默认上游
@@ -239,8 +240,8 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
             <span className="quick-card-icon">
               <EnterIcon />
             </span>
-            <span className="quick-card-label">{t("ov.enter")}</span>
-            <span className="quick-card-desc">{t("ov.enterDesc")}</span>
+            <span className="quick-card-label">{t(isActive ? "ov.returnToFiles" : "ov.openProject")}</span>
+            <span className="quick-card-desc">{t(isActive ? "ov.returnToFilesDesc" : "ov.enterDesc")}</span>
           </button>
           <button className="quick-card" onClick={() => void revealItemInDir(project.path)}>
             <span className="quick-card-icon">
@@ -277,22 +278,23 @@ export const ProjectOverview = memo(function ProjectOverview({ project, onEnter,
                 <div className="ov-git-actions">
                   <button
                     className="ov-git-btn"
-                    disabled={op !== null}
+                    disabled={!isActive || op !== null}
                     onClick={() => void doOp("pull")}
-                    title={t("git.pull")}
+                    title={t(isActive ? "git.pull" : "ov.openForGitOps")}
                   >
                     {op === "pull" ? t("ov.pulling") : t("git.pull")}
                   </button>
                   <button
                     className="ov-git-btn"
-                    disabled={op !== null}
+                    disabled={!isActive || op !== null}
                     onClick={() => void doOp("push")}
-                    title={t("git.push")}
+                    title={t(isActive ? "git.push" : "ov.openForGitOps")}
                   >
                     {op === "push" ? t("ov.pushing") : t("git.push")}
                   </button>
                 </div>
               </div>
+              {!isActive && <div className="ov-git-readonly-hint">{t("ov.gitReadonlyHint")}</div>}
               {status && (
                 <div className="overview-stats">
                   <span className="tag branch">

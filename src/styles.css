@@ -740,6 +740,33 @@ body[data-platform="macos"] .title-bar {
   flex: 1;
   min-width: 0;
 }
+.project-active-badge,
+.project-inspecting-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  color: var(--fg-secondary);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+}
+.project-active-badge {
+  border: 1px solid color-mix(in srgb, var(--green) 32%, var(--border));
+  background: color-mix(in srgb, var(--green) 8%, var(--bg-sidebar));
+}
+.project-inspecting-badge {
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-sidebar));
+}
+.project-active-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--green);
+}
 .project-actions {
   display: flex;
   gap: 2px;
@@ -1549,6 +1576,166 @@ body[data-platform="macos"] .title-bar {
   padding-left: 1.6em;
 }
 
+/* ---------- 二进制文件预览（图片 / PDF / 音视频） ---------- */
+.bin-preview {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+/* 图片查看区：棋盘格衬底显示透明区域。
+   用 margin:auto 居中（而非 flex centering）：原始尺寸超出容器时不会裁掉起始边 */
+.bin-viewer {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+}
+.bin-viewer.image {
+  background:
+    repeating-conic-gradient(var(--bg-subtle) 0% 25%, transparent 0% 50%) 0 0 / 16px 16px,
+    var(--bg);
+}
+.bin-image {
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+.bin-image.pixel {
+  /* 原始尺寸模式：按固有像素渲染，超出部分滚动查看 */
+  max-width: none;
+  max-height: none;
+  flex: none;
+  image-rendering: pixelated;
+}
+.bin-pdf {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: none;
+  background: #fff;
+}
+.bin-viewer.media {
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 14px;
+}
+.bin-video {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--radius);
+  background: #000;
+}
+.bin-audio {
+  width: min(420px, 86%);
+}
+.bin-media-name {
+  max-width: 90%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+}
+.bin-status {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+.bin-status .bin-name {
+  font-size: 12px;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bin-status .bin-meta {
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+/* Office 文档（docx/xlsx/pptx）：统一滚动容器，内部复用 .md-preview 排版 */
+.bin-doc-scroll {
+  height: 100%;
+  overflow-y: auto;
+}
+.xlsx-sheet {
+  padding-bottom: 8px;
+}
+.xlsx-sheet + .xlsx-sheet {
+  border-top: 1px solid var(--border);
+}
+.xlsx-sheet-name {
+  margin: 0;
+  padding: 10px 40px 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg-secondary);
+}
+.xlsx-sheet .md-preview {
+  padding-top: 10px;
+  /* sheet_to_html 的表格无行高上限，避免单元格文字溢出 */
+  word-break: break-all;
+}
+
+/* pptx：幻灯片大纲卡片流 */
+.pptx-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+}
+.pptx-slide {
+  display: flex;
+  gap: 14px;
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+.pptx-num {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.pptx-body {
+  min-width: 0;
+  flex: 1;
+}
+.pptx-title {
+  margin: 2px 0 6px;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.pptx-body ul {
+  margin: 0;
+  padding-left: 1.4em;
+}
+.pptx-body li {
+  margin: 3px 0;
+  line-height: 1.55;
+}
+
 /* ---------- 变更视图（侧栏，Source Control 风格） ---------- */
 .git-view {
   display: flex;
@@ -2090,6 +2277,11 @@ body[data-platform="macos"] .title-bar {
 .ov-git-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+.ov-git-readonly-hint {
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.4;
 }
 .overview-stats {
   display: flex;
