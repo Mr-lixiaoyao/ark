@@ -904,6 +904,74 @@ body[data-platform="macos"] .title-bar {
 [data-theme="dark"] .tree-file .tree-icon {
   color: var(--fg-muted);
 }
+/* 目录语义色：按工程角色区分，接近 VS Code 图标主题；浅色底让差异不只依赖色相。 */
+.tree-dir .tree-icon {
+  width: 18px;
+  height: 18px;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+}
+.folder-kind-mark {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  padding: 1px;
+  border-radius: 3px;
+  background: var(--bg);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.tree-dir .folder-icon { color: #b78627; }
+.tree-dir .folder-kind-default { background: color-mix(in srgb, #c79a3d 14%, transparent); }
+.tree-dir .folder-source { color: #377fc4; }
+.tree-dir .folder-kind-source { background: color-mix(in srgb, #377fc4 14%, transparent); }
+.tree-dir .folder-dependency { color: #7d61c3; }
+.tree-dir .folder-kind-dependency { background: color-mix(in srgb, #7d61c3 14%, transparent); }
+.tree-dir .folder-config { color: #657180; }
+.tree-dir .folder-kind-config { background: color-mix(in srgb, #657180 13%, transparent); }
+.tree-dir .folder-build { color: #bd682d; }
+.tree-dir .folder-kind-build { background: color-mix(in srgb, #bd682d 14%, transparent); }
+.tree-dir .folder-test { color: #378c55; }
+.tree-dir .folder-kind-test { background: color-mix(in srgb, #378c55 14%, transparent); }
+.tree-dir .folder-docs { color: #278787; }
+.tree-dir .folder-kind-docs { background: color-mix(in srgb, #278787 14%, transparent); }
+.tree-dir .folder-assets { color: #ad5b83; }
+.tree-dir .folder-kind-assets { background: color-mix(in srgb, #ad5b83 14%, transparent); }
+[data-theme="dark"] .tree-dir .folder-icon { color: #e0b65d; }
+[data-theme="dark"] .tree-dir .folder-source { color: #70b0ea; }
+[data-theme="dark"] .tree-dir .folder-dependency { color: #ae94e5; }
+[data-theme="dark"] .tree-dir .folder-config { color: #a5afbc; }
+[data-theme="dark"] .tree-dir .folder-build { color: #e59a62; }
+[data-theme="dark"] .tree-dir .folder-test { color: #75c58e; }
+[data-theme="dark"] .tree-dir .folder-docs { color: #63b9b9; }
+[data-theme="dark"] .tree-dir .folder-assets { color: #dc91b3; }
+/* 点文件/点目录独立于工程分类：保留可见性，但以 VS Code 式低强调层级展示。 */
+.tree-node.tree-hidden {
+  color: var(--fg-muted);
+  opacity: 0.68;
+}
+.tree-node.tree-hidden .tree-name {
+  font-weight: 450;
+}
+.tree-node.tree-hidden .tree-icon,
+.tree-node.tree-hidden .folder-icon {
+  color: var(--fg-muted);
+  filter: saturate(0.2);
+}
+.tree-node.tree-hidden.tree-dir .tree-icon {
+  background: transparent;
+  border: 1px dashed color-mix(in srgb, var(--fg-muted) 48%, transparent);
+}
+.tree-node.tree-hidden .folder-kind-mark {
+  display: none;
+}
+.tree-node.tree-hidden.tree-file .file-badge {
+  filter: grayscale(0.75) saturate(0.35);
+}
 /* IDEA 风格文件类型徽标：彩色圆角底 + 类型缩写（白字，浅底用黑字） */
 .file-badge {
   display: inline-flex;
@@ -2514,11 +2582,47 @@ body[data-platform="macos"] .title-bar {
 /* ---------- 差异视图提示条 ---------- */
 .diff-hint {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 11px;
   color: var(--fg-muted);
-  padding: 4px 12px;
+  min-height: 30px;
+  padding: 3px 7px 3px 12px;
   background: var(--bg);
   border-bottom: 1px solid var(--border);
+}
+.diff-hint-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.diff-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+.diff-nav button {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+.diff-nav button:hover,
+.diff-nav button:focus-visible {
+  color: var(--fg);
+  background: var(--bg-hover);
+  outline: none;
 }
 
 /* ---------- 状态栏按钮与弹层 ---------- */

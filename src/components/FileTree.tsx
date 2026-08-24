@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listDir, searchFiles, clipboardFilePaths, copyInto, type TreeNode } from "../api";
 import { useT } from "../i18n";
@@ -40,13 +40,43 @@ const RefreshIcon = () => (
   </svg>
 );
 
-function FolderIcon({ open }: { open: boolean }) {
+type FolderKind = "source" | "dependency" | "config" | "build" | "test" | "docs" | "assets" | "default";
+
+/** 常见工程目录分类：用于图标颜色 + 形状标记，不改变排序或文件操作。 */
+function folderKind(name: string): FolderKind {
+  const n = name.toLowerCase();
+  if (["src", "source", "sources", "app", "apps", "lib", "libs", "packages", "crates"].includes(n) || /-(adapter|service|api|server|client|web)$/.test(n)) return "source";
+  if (["node_modules", "vendor", "vendors", ".venv", "venv", "deps", "third_party"].includes(n) || n.endsWith("repo") || n.endsWith("-store")) return "dependency";
+  if (["config", "configs", "settings", ".config", ".devcontainer", ".github", ".idea", ".vscode"].includes(n)) return "config";
+  if (["dist", "build", "target", "out", "output", "coverage", ".next", ".turbo", "scripts", "tools", "bin"].includes(n)) return "build";
+  if (["test", "tests", "__tests__", "spec", "specs", "fixtures"].includes(n)) return "test";
+  if (["docs", "doc", "documentation", "examples", "example"].includes(n)) return "docs";
+  if (["public", "assets", "static", "images", "media", "resources"].includes(n)) return "assets";
+  return "default";
+}
+
+/** 目录角色不能只靠颜色区分：叠加一枚小型线框语义标记。 */
+function FolderKindMark({ kind }: { kind: FolderKind }) {
+  if (kind === "default") return null;
+  const paths: Record<Exclude<FolderKind, "default">, React.ReactNode> = {
+    source: <path d="M3 2 1.2 4 3 6M5 2l1.8 2L5 6" />,
+    dependency: <><rect x="1.2" y="1.2" width="2.2" height="2.2" rx=".3" /><rect x="4.6" y="4.6" width="2.2" height="2.2" rx=".3" /><path d="M3.4 2.3h1.1a1 1 0 0 1 1 1v1.3" /></>,
+    config: <><path d="M1.2 2h5.6M1.2 4h5.6M1.2 6h5.6" /><circle cx="3" cy="2" r=".6" /><circle cx="5.2" cy="4" r=".6" /><circle cx="2.4" cy="6" r=".6" /></>,
+    build: <path d="m1.4 6.5 2.2-2.2m.3-.3 1.8-1.8M4.8 1.3l1.9 1.9M1 5.9l1.1 1.1" />,
+    test: <path d="M2.5 1.2h3M3.2 1.2v2L1.5 6a.7.7 0 0 0 .6 1h3.8a.7.7 0 0 0 .6-1L4.8 3.2v-2" />,
+    docs: <path d="M1.5 1.5h5v5h-5zM2.5 2.7h3M2.5 4h3M2.5 5.3h2" />,
+    assets: <><rect x="1.2" y="1.5" width="5.6" height="5" rx=".7" /><circle cx="2.8" cy="3" r=".5" /><path d="m1.8 5.8 1.5-1.5 1 1 1-1 1 1.1" /></>,
+  };
+  return <svg className="folder-kind-mark" viewBox="0 0 8 8" fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[kind]}</svg>;
+}
+
+function FolderIcon({ open, kind }: { open: boolean; kind: FolderKind }) {
   return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <svg className={`folder-icon folder-${kind}`} width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
       {open ? (
-        <path d="M1.5 3.5h4l1.5 2h7.5v7h-13z" />
+        <path d="M1.2 5.2h13.6l-1.35 7.3H2.1L1.2 5.2Z" />
       ) : (
-        <path d="M1.5 3.5h4l1.5 2h7.5v7h-13z" opacity="0.85" />
+        <path d="M1.5 3.5h4l1.5 2h7.5v7h-13z" opacity="0.92" />
       )}
     </svg>
   );
@@ -112,6 +142,8 @@ const FileNode = memo(function FileNode({
 }) {
   const t = useT();
   const isDir = node.kind === "dir";
+  const isHidden = node.name.startsWith(".");
+  const dirKind = isDir ? folderKind(node.name) : null;
   const isOpen = isDir && expanded.has(node.path);
   const kids = isDir ? childrenMap.get(node.path) : undefined;
   const kidsLoading = isDir && isOpen && loadingDirs.has(node.path);
@@ -147,7 +179,7 @@ const FileNode = memo(function FileNode({
   return (
     <>
       <div
-        className={`tree-node ${isDir ? "tree-dir" : "tree-file"} ${compactTarget ? "tree-compact" : ""} ${highlightPath === node.path ? "tree-active" : ""}`}
+        className={`tree-node ${isDir ? "tree-dir" : "tree-file"} ${isHidden ? "tree-hidden" : ""} ${compactTarget ? "tree-compact" : ""} ${highlightPath === node.path ? "tree-active" : ""}`}
         data-path={node.path}
         style={{ paddingLeft: depth * 10 + 8 }}
         role="button"
@@ -170,8 +202,9 @@ const FileNode = memo(function FileNode({
       >
         <span className="tree-arrow">{isDir ? <Chevron open={isOpen} size={15} /> : null}</span>
         {isDir ? (
-          <span className="tree-icon">
-            <FolderIcon open={isOpen} />
+          <span className={`tree-icon folder-kind-${dirKind}`}>
+            <FolderIcon open={isOpen} kind={dirKind ?? "default"} />
+            <FolderKindMark kind={dirKind ?? "default"} />
           </span>
         ) : (
           <span className="tree-icon">
@@ -498,14 +531,20 @@ export const FileTree = memo(function FileTree({
     e.preventDefault();
     e.stopPropagation();
     if (node?.kind === "dir") pasteTargetRef.current = node.path;
-    // 位置钳制：菜单宽约 220、最高约 8 项（约 280px），
-    // 靠近屏幕右/下边缘时回收，避免菜单溢出到屏幕外
-    setMenu({
-      x: Math.min(e.clientX, window.innerWidth - 230),
-      y: Math.min(e.clientY, window.innerHeight - 300),
-      node,
-    });
+    // 先记录真实点击点；菜单挂载后再按实际尺寸精确钳制，避免短菜单也被
+    // 以 300px 的假定高度大幅上移，出现菜单与被右键文件相距很远的问题。
+    setMenu({ x: e.clientX, y: e.clientY, node });
   }, []);
+
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (!menu || !menuRef.current) return;
+    const margin = 8;
+    const rect = menuRef.current.getBoundingClientRect();
+    const x = Math.max(margin, Math.min(menu.x, window.innerWidth - rect.width - margin));
+    const y = Math.max(margin, Math.min(menu.y, window.innerHeight - rect.height - margin));
+    if (x !== menu.x || y !== menu.y) setMenu((prev) => (prev ? { ...prev, x, y } : prev));
+  }, [menu]);
 
   // 紧凑折叠的自动预载入口（loadDir 已 useCallback 稳定，可安全传给 memo 的 FileNode）
   const handleLoad = useCallback((p: string) => void loadDir(p, false), [loadDir]);
@@ -660,6 +699,7 @@ export const FileTree = memo(function FileTree({
       </div>
       {menu && (
         <div
+          ref={menuRef}
           className="ctx-menu"
           role="menu"
           style={{ left: menu.x, top: menu.y }}

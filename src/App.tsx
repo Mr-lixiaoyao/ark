@@ -442,9 +442,28 @@ export default function App() {
     });
   }, []);
 
-  // 全局快捷键：⌘B 侧栏 / ⌘J 终端 / ⌘, 设置 / ⌘⇧E 文件 / ⌘⇧G 变更 / ⌘⇧P 命令面板 / ⌘⇧F 全局搜索
+  // WebView 兜底快捷键。macOS 原生菜单已注册的组合会先通过 menu://action；
+  // 这里覆盖开发模式/非 macOS，并补 VS Code 的 Ctrl+` 与 Ctrl+Tab。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Ctrl+Tab / Ctrl+Shift+Tab：循环切换打开的编辑器（VS Code 默认）。
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Tab") {
+        const openTabs = tabsRef.current;
+        if (openTabs.length < 2) return;
+        e.preventDefault();
+        const current = openTabs.findIndex((tab) => tab.tabId === activeTabIdRef.current);
+        const delta = e.shiftKey ? -1 : 1;
+        const next = (Math.max(0, current) + delta + openTabs.length) % openTabs.length;
+        setActiveTabId(openTabs[next].tabId);
+        return;
+      }
+      // Ctrl+`：显示/隐藏底部终端面板。
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === "Backquote") {
+        e.preventDefault();
+        setPanelTab("terminal");
+        setPanelCollapsed((c) => !c);
+        return;
+      }
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const k = e.key.toLowerCase();
@@ -474,7 +493,7 @@ export default function App() {
       } else if (e.shiftKey && k === "e") {
         e.preventDefault();
         if (selectedRef.current) navigateTo("explorer");
-      } else if (e.shiftKey && k === "g") {
+      } else if (e.ctrlKey && !e.metaKey && e.shiftKey && k === "g") {
         e.preventDefault();
         if (selectedRef.current) navigateTo("git");
       }
@@ -1078,8 +1097,32 @@ export default function App() {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }, [showError]);
 
-  // 菜单栏动作（后端菜单项 → menu://action）→ 打开设置 / 切换侧栏 / 切换终端面板 /
-  // ⌘W 关闭当前标签（无标签时关闭窗口） / 关闭窗口 / ⌘V 粘贴。
+  // ⌘A 不能依赖 WKWebView 的原生 selectAll: 转发：Monaco/xterm 都使用
+  // 隐藏 textarea，AppKit 会“命中菜单但没有选中模型”。按焦点显式分发。
+  const handleSelectAllCommand = useCallback(() => {
+    const el = document.activeElement as HTMLElement | null;
+    if (el?.closest(".monaco-editor")) {
+      window.dispatchEvent(new CustomEvent("ark://editor-command", { detail: "select-all" }));
+      return;
+    }
+    if (el?.closest(".xterm")) {
+      window.dispatchEvent(new Event("ark://terminal-select-all"));
+      return;
+    }
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      el.select();
+      return;
+    }
+    if (el?.isContentEditable) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    }
+  }, []);
+
+  // 菜单栏动作（后端菜单项 → menu://action）→ 工作区命令。
   // 窗口级监听：全局 listen 会收到其他窗口的菜单动作，两个窗口同时响应
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -1099,6 +1142,20 @@ export default function App() {
         void getCurrentWindow().close();
       } else if (action === "paste") {
         void handlePasteCommand();
+      } else if (action === "save") {
+        window.dispatchEvent(new CustomEvent("ark://editor-command", { detail: "save" }));
+      } else if (action === "command-palette") {
+        setCommandOpen(true);
+      } else if (action === "view-explorer") {
+        if (selectedRef.current) navigateTo("explorer");
+      } else if (action === "view-git") {
+        if (selectedRef.current) navigateTo("git");
+      } else if (action === "global-search") {
+        setPanelTab("search");
+        setPanelCollapsed(false);
+        setSearchFocusSignal((s) => s + 1);
+      } else if (action === "select-all") {
+        handleSelectAllCommand();
       }
     }).then((fn) => {
       unlisten = fn;
@@ -1106,7 +1163,7 @@ export default function App() {
     return () => {
       unlisten?.();
     };
-  }, [toggleSidebar, handleCloseTab, handlePasteCommand]);
+  }, [toggleSidebar, handleCloseTab, handlePasteCommand, handleSelectAllCommand, navigateTo]);
 
   /// 编辑脏标志同步（内容非受控：编辑只改编辑器内部状态，保存时才取值，
   /// 避免每键 setTabs 触发 App 全树重渲染——大文件下明显卡顿）

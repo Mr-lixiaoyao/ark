@@ -176,6 +176,16 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     if (id != null) handlesRef.current.get(id)?.term.focus();
   }, [visible]);
 
+  // 原生菜单 ⌘A：xterm 的 textarea 只是输入代理，需调用缓冲区全选 API。
+  useEffect(() => {
+    const selectAll = () => {
+      const id = activeIdRef.current;
+      if (id != null) handlesRef.current.get(id)?.term.selectAll();
+    };
+    window.addEventListener("ark://terminal-select-all", selectAll);
+    return () => window.removeEventListener("ark://terminal-select-all", selectAll);
+  }, []);
+
   /// 最后一个会话被关闭（会话数降到 0）且终端视图可见时，收起底部面板。
   /// 用 prevLen 区分"刚降为 0"与"初始就是 0"（启动/重开面板时 0→自动建，不误收起）。
   const prevLen = useRef(sessions.length);

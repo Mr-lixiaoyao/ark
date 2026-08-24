@@ -122,6 +122,16 @@ fn tree_walker(root: &Path, max_depth: Option<usize>) -> WalkBuilder {
     builder
 }
 
+/// VS Code Explorer 默认排除项 + 常见操作系统资源分支文件。
+/// 点文件本身不在这里过滤（例如 .env/.gitignore），它们仍需显示但由前端弱化样式。
+fn is_tree_excluded_name(name: &str, is_dir: bool) -> bool {
+    if is_dir && matches!(name, ".git" | ".svn" | ".hg" | "CVS") {
+        return true;
+    }
+    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".AppleDouble" | ".LSOverride" | "Icon\r")
+        || name.starts_with("._")
+}
+
 /// 列出单个目录的直接子项（显示全部条目 + git 状态着色）
 fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
     let dir = PathBuf::from(path);
@@ -145,7 +155,8 @@ fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
             continue;
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir && entry.file_name().to_string_lossy() == ".git" {
+        let name = entry.file_name().to_string_lossy();
+        if is_tree_excluded_name(&name, is_dir) {
             continue;
         }
         let status = if is_dir {
@@ -157,7 +168,7 @@ fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
                 .and_then(|r| status_map.get(&r.to_string_lossy().into_owned()).cloned())
         };
         nodes.push(TreeNode {
-            name: entry.file_name().to_string_lossy().into_owned(),
+            name: name.into_owned(),
             path: ep.to_string_lossy().into_owned(),
             kind: if is_dir { "dir" } else { "file" }.to_string(),
             status,
@@ -198,7 +209,10 @@ fn search_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<TreeN
         if rel.as_os_str().is_empty() {
             continue;
         }
-        if rel.components().any(|c| c.as_os_str() == ".git") {
+        if rel.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            is_tree_excluded_name(&name, true) || is_tree_excluded_name(&name, false)
+        }) {
             continue;
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -639,12 +653,24 @@ mod tests {
         // 顶层节点不应包含 root 自身或 .git
         assert!(nodes.iter().all(|n| !(n.kind == "dir" && n.path == root)));
         assert!(!nodes.iter().any(|n| n.name == ".git"));
+        assert!(!nodes.iter().any(|n| n.name == ".DS_Store"));
         // 目录在前
         let first_file = nodes.iter().position(|n| n.kind == "file").unwrap();
         assert!(nodes[..first_file].iter().all(|n| n.kind == "dir"));
         // 模拟 tauri IPC 序列化
         let json = serde_json::to_string(&nodes).unwrap();
         assert!(!json.is_empty());
+    }
+
+    #[test]
+    fn tree_excludes_vscode_and_os_junk_but_keeps_dotfiles() {
+        assert!(is_tree_excluded_name(".git", true));
+        assert!(is_tree_excluded_name(".svn", true));
+        assert!(is_tree_excluded_name(".DS_Store", false));
+        assert!(is_tree_excluded_name("Thumbs.db", false));
+        assert!(is_tree_excluded_name("._README.md", false));
+        assert!(!is_tree_excluded_name(".env", false));
+        assert!(!is_tree_excluded_name(".vscode", true));
     }
 
     #[test]

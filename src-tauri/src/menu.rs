@@ -14,6 +14,12 @@ pub const MENU_CLOSE_TAB: &str = "close-tab";
 pub const MENU_CLOSE_WINDOW: &str = "close-window";
 pub const MENU_NEW_WINDOW: &str = "new-window";
 pub const MENU_PASTE: &str = "paste";
+pub const MENU_SAVE: &str = "save";
+pub const MENU_COMMAND_PALETTE: &str = "command-palette";
+pub const MENU_VIEW_EXPLORER: &str = "view-explorer";
+pub const MENU_VIEW_GIT: &str = "view-git";
+pub const MENU_GLOBAL_SEARCH: &str = "global-search";
+pub const MENU_SELECT_ALL: &str = "select-all";
 
 /// 菜单动作事件名（payload 为上述 id 字符串）
 pub const MENU_EVENT: &str = "menu://action";
@@ -59,6 +65,12 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<
         )
         .separator()
         .item(
+            &MenuItemBuilder::with_id(MENU_SAVE, "保存")
+                .accelerator("CmdOrCtrl+S")
+                .build(app)?,
+        )
+        .separator()
+        .item(
             &MenuItemBuilder::with_id(MENU_CLOSE_TAB, "关闭标签页")
                 .accelerator("CmdOrCtrl+W")
                 .build(app)?,
@@ -85,10 +97,36 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<
                 .accelerator("CmdOrCtrl+V")
                 .build(app)?,
         )
-        .select_all()
+        .item(
+            &MenuItemBuilder::with_id(MENU_SELECT_ALL, "全选")
+                .accelerator("CmdOrCtrl+A")
+                .build(app)?,
+        )
         .build()?;
 
     let view_menu = SubmenuBuilder::new(app, "显示")
+        .item(
+            &MenuItemBuilder::with_id(MENU_COMMAND_PALETTE, "命令面板…")
+                .accelerator("CmdOrCtrl+Shift+P")
+                .build(app)?,
+        )
+        .separator()
+        .item(
+            &MenuItemBuilder::with_id(MENU_VIEW_EXPLORER, "资源管理器")
+                .accelerator("CmdOrCtrl+Shift+E")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id(MENU_VIEW_GIT, "源代码管理")
+                .accelerator("Ctrl+Shift+G")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id(MENU_GLOBAL_SEARCH, "在文件中查找")
+                .accelerator("CmdOrCtrl+Shift+F")
+                .build(app)?,
+        )
+        .separator()
         .item(
             &MenuItemBuilder::with_id(MENU_TOGGLE_SIDEBAR, "切换侧栏")
                 .accelerator("CmdOrCtrl+B")

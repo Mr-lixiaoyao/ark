@@ -121,6 +121,12 @@ const DiffIcon = () => (
   </svg>
 );
 
+const DiffNavIcon = ({ direction }: { direction: "previous" | "next" }) => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {direction === "previous" ? <path d="m4 10 4-4 4 4" /> : <path d="m4 6 4 4 4-4" />}
+  </svg>
+);
+
 const BreadcrumbChevron = () => (
   <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="m4.5 2.5 3 3.5-3 3.5" />
@@ -474,6 +480,29 @@ export function EditorArea({
     return () => d.dispose();
   }, [activeTabId, onCursor]);
 
+  // 原生菜单的 ⌘S 在 AppKit 层消费，通过窗口事件把“保存活动编辑器”
+  // 精确送回 Monaco；无论焦点在文件树、标签栏还是编辑器内都能保存。
+  useEffect(() => {
+    const run = (event: Event) => {
+      const command = (event as CustomEvent<string>).detail;
+      if (!activeTabId || (command !== "save" && command !== "select-all")) return;
+      const ed = editors.current.get(activeTabId);
+      if (!ed) return;
+      const target = isDiff(ed) ? ed.getModifiedEditor() : ed;
+      if (command === "select-all") {
+        const model = target.getModel();
+        if (model) target.setSelection(model.getFullModelRange());
+        target.focus();
+      } else if (isDiff(ed)) {
+        onSaveDiff(activeTabId, target.getValue());
+      } else {
+        onSave(activeTabId, target.getValue());
+      }
+    };
+    window.addEventListener("ark://editor-command", run);
+    return () => window.removeEventListener("ark://editor-command", run);
+  }, [activeTabId, onSave, onSaveDiff]);
+
   // 搜索结果/大纲跳行：定位到指定行并居中（key 变化触发；文件标签 tabId 即路径）
   useEffect(() => {
     if (!revealRequest) return;
@@ -516,6 +545,14 @@ export function EditorArea({
       return drop.length === 0 ? prev : Object.fromEntries(Object.entries(prev).filter(([k]) => !drop.includes(k)));
     });
   }, [tabIdFingerprint]);
+
+  const navigateDiff = (direction: "previous" | "next") => {
+    if (!active || active.kind !== "diff") return;
+    const ed = editors.current.get(active.tabId);
+    if (!ed || !isDiff(ed)) return;
+    ed.goToDiff(direction);
+    ed.getModifiedEditor().focus();
+  };
 
   if (tabs.length === 0 || !active) {
     return (
@@ -651,7 +688,15 @@ export function EditorArea({
       )}
       {active.kind === "diff" && (
         <div className="diff-hint">
-          {t("ed.diffHint")}
+          <span className="diff-hint-text">{t("ed.diffHint")}</span>
+          <div className="diff-nav" aria-label={t("ed.diffNav")}>
+            <button type="button" onClick={() => navigateDiff("previous")} title={`${t("ed.diffPrevious")} (⇧F7)`} aria-label={t("ed.diffPrevious")}>
+              <DiffNavIcon direction="previous" />
+            </button>
+            <button type="button" onClick={() => navigateDiff("next")} title={`${t("ed.diffNext")} (F7)`} aria-label={t("ed.diffNext")}>
+              <DiffNavIcon direction="next" />
+            </button>
+          </div>
         </div>
       )}
       <div className="editor-host">

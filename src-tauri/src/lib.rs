@@ -168,7 +168,13 @@ pub fn run() {
                 | menu::MENU_TOGGLE_PANEL
                 | menu::MENU_CLOSE_TAB
                 | menu::MENU_CLOSE_WINDOW
-                | menu::MENU_PASTE => {
+                | menu::MENU_PASTE
+                | menu::MENU_SAVE
+                | menu::MENU_COMMAND_PALETTE
+                | menu::MENU_VIEW_EXPLORER
+                | menu::MENU_VIEW_GIT
+                | menu::MENU_GLOBAL_SEARCH
+                | menu::MENU_SELECT_ALL => {
                     // get_focused_window 需 unstable feature，改为遍历窗口找聚焦者
                     let target = app
                         .webview_windows()
@@ -391,11 +397,14 @@ unsafe fn menu_key_first(handle: &AppHandle, event: NonNull<NSEvent>) -> *mut NS
     let ctrl = flags.contains(NSEventModifierFlags::Control);
     let key_code = ev.keyCode();
 
-    // ⌘Z / ⇧⌘Z 放行（仅 ⌘⇧ 修饰）：前端文件删除撤销 + WKWebView 文本撤销
+    // 文本编辑快捷键交回 WKWebView/Monaco。若在这里通过主菜单执行，
+    // AppKit 会把事件标记为已处理，但 Monaco 的隐藏 textarea 收不到命令；
+    // 典型表现就是 ⌘A 菜单命中却无法全选。粘贴 ⌘V 仍走自定义菜单路由，
+    // 因为非编辑区需要把 Finder 文件粘贴到文件树。
     if cmd && !opt && !ctrl {
         let chars = ev.charactersIgnoringModifiers();
         if let Some(s) = &chars {
-            if s.to_string() == "z" {
+            if matches!(s.to_string().as_str(), "c" | "x" | "z" | "f" | "g") {
                 return event.as_ptr();
             }
         }
