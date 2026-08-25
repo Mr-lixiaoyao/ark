@@ -484,6 +484,44 @@ pub async fn read_file_binary(path: String) -> Result<tauri::ipc::Response, Stri
     .map_err(|e| e.to_string())?
 }
 
+/// 旧版 Office 文档（.doc/.rtf/.odt）转 HTML：调用 macOS 自带 textutil（零依赖）。
+/// mammoth 只认 .docx 的 zip 结构，老式二进制格式由系统工具兜底
+#[tauri::command]
+pub async fn doc_to_html(path: String) -> Result<String, String> {
+    let ext_ok = Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "doc" | "rtf" | "odt"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("不支持的文档格式".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+        if !meta.is_file() {
+            return Err("不是文件".to_string());
+        }
+        if meta.len() > MAX_DOCUMENT_BYTES {
+            return Err(format!(
+                "文件过大（{} MB），文档预览支持不超过 {} MB",
+                meta.len() / 1024 / 1024,
+                MAX_DOCUMENT_BYTES / 1024 / 1024
+            ));
+        }
+        let out = std::process::Command::new("/usr/bin/textutil")
+            .args(["-convert", "html", "-stdout", &path])
+            .output()
+            .map_err(|e| format!("textutil 启动失败：{e}"))?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if msg.is_empty() { "textutil 转换失败".to_string() } else { msg });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
 }

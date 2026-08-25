@@ -1,24 +1,25 @@
 import { useEffect, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import DOMPurify from "dompurify";
-import { readFileBinary } from "../api";
+import { docToHtml, readFileBinary } from "../api";
 import { useT } from "../i18n";
 
-/** 二进制可预览类型：图片/PDF/音视频走 asset 协议直读；Office 文档走 read_file_binary 解析 */
-export type BinaryPreviewKind = "image" | "pdf" | "video" | "audio" | "docx" | "xlsx" | "pptx";
+/** 二进制可预览类型：图片/PDF/音视频走 asset 协议直读；Office 文档走 read_file_binary / textutil 解析 */
+export type BinaryPreviewKind = "image" | "pdf" | "video" | "audio" | "docx" | "doc" | "xlsx" | "pptx";
 
 const IMAGE_EXTS = /\.(png|jpe?g|gif|webp|bmp|ico|icns|avif|svg)$/i;
 const VIDEO_EXTS = /\.(mp4|m4v|webm|mov|ogv)$/i;
 const AUDIO_EXTS = /\.(mp3|wav|ogg|oga|flac|m4a|aac|opus)$/i;
 
 /** 返回该路径可用的二进制预览类型；null = 无内置预览（走原有文本/占位逻辑）。
- *  注意：不支持旧版二进制格式 .doc/.xls/.ppt */
+ *  旧版 .doc/.rtf/.odt 由 macOS textutil 转 HTML；.xls/.ppt 仍无预览 */
 export function previewKind(path: string): BinaryPreviewKind | null {
   if (IMAGE_EXTS.test(path)) return "image";
   if (/\.pdf$/i.test(path)) return "pdf";
   if (VIDEO_EXTS.test(path)) return "video";
   if (AUDIO_EXTS.test(path)) return "audio";
   if (/\.docx$/i.test(path)) return "docx";
+  if (/\.(doc|rtf|odt)$/i.test(path)) return "doc";
   if (/\.xlsx$/i.test(path)) return "xlsx";
   if (/\.pptx$/i.test(path)) return "pptx";
   return null;
@@ -89,17 +90,23 @@ function DocumentPreview({ path }: { path: string }) {
     setState({ status: "loading" });
     void (async () => {
       try {
-        const buf = await readFileBinary(path);
-        if (cancelled) return;
         const kind = previewKind(path);
+        // doc 走 textutil（Rust 侧自读文件），其余格式先拉原始字节
+        const buf = kind && kind !== "doc" ? await readFileBinary(path) : null;
+        if (cancelled) return;
         if (kind === "docx") {
           const mammoth = await import("mammoth");
-          const { value } = await mammoth.convertToHtml({ arrayBuffer: buf });
+          const { value } = await mammoth.convertToHtml({ arrayBuffer: buf! });
           if (!cancelled) setState({ status: "docx", html: DOMPurify.sanitize(value) });
+        } else if (kind === "doc") {
+          // 旧式二进制格式 mammoth 不支持：macOS textutil 转 HTML，取 body 复用 docx 渲染
+          const full = await docToHtml(path);
+          const body = new DOMParser().parseFromString(full, "text/html").body.innerHTML;
+          if (!cancelled) setState({ status: "docx", html: DOMPurify.sanitize(body) });
         } else if (kind === "xlsx") {
           const XLSX = await import("xlsx");
           // dense:true 兼容稀疏工作表；sheet_to_html 输出完整 HTML 文档，取其中的 table
-          const wb = XLSX.read(buf, { dense: true });
+          const wb = XLSX.read(buf!, { dense: true });
           const sheets = wb.SheetNames.map((name) => {
             const full = XLSX.utils.sheet_to_html(wb.Sheets[name]);
             const table = new DOMParser().parseFromString(full, "text/html").querySelector("table");
@@ -108,7 +115,7 @@ function DocumentPreview({ path }: { path: string }) {
           if (!cancelled) setState({ status: "xlsx", sheets });
         } else if (kind === "pptx") {
           const JSZip = await import("jszip");
-          const zip = await JSZip.loadAsync(buf);
+          const zip = await JSZip.loadAsync(buf!);
           const slideNames = Object.keys(zip.files)
             .filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n))
             .sort((a, b) => (Number(a.match(/(\d+)/)?.[1]) || 0) - (Number(b.match(/(\d+)/)?.[1]) || 0));
@@ -184,7 +191,7 @@ function DocumentPreview({ path }: { path: string }) {
 export function BinaryFileView({ path, name }: { path: string; name: string }) {
   const kind = previewKind(path);
   if (!kind) return null;
-  if (kind === "docx" || kind === "xlsx" || kind === "pptx") {
+  if (kind === "docx" || kind === "doc" || kind === "xlsx" || kind === "pptx") {
     return (
       <div className="bin-preview">
         <DocumentPreview path={path} />

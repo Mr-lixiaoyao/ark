@@ -125,8 +125,10 @@ export const grepFiles = (path: string, query: string, limit?: number) =>
 export const indexSourceFiles = (path: string, limit?: number) =>
   invoke<IndexedFile[]>("index_source_files", { path, limit });
 export const readFile = (path: string) => invoke<FileContent>("read_file", { path });
-/** Office 文档原始字节（docx/xlsx/pptx 预览用）：命令返回 tauri::ipc::Response，resolve 为 ArrayBuffer */
+/** 读取文件原始字节（docx/xlsx/pptx 预览用）：命令返回 tauri::ipc::Response，resolve 为 ArrayBuffer */
 export const readFileBinary = (path: string) => invoke<ArrayBuffer>("read_file_binary", { path });
+/** 旧版 Office 文档（doc/rtf/odt）转 HTML：macOS textutil 系统工具转换 */
+export const docToHtml = (path: string) => invoke<string>("doc_to_html", { path });
 export const writeFile = (path: string, content: string) => invoke<void>("write_file", { path, content });
 export const createFile = (parent: string, name: string) => invoke<void>("create_file", { parent, name });
 export const createDir = (parent: string, name: string) => invoke<void>("create_dir", { parent, name });
@@ -138,11 +140,23 @@ export const restorePath = (trashPath: string, originalPath: string) =>
   invoke<string>("restore_path", { trashPath, originalPath });
 /** 系统剪贴板中的文件/文件夹绝对路径（Finder 复制产生），无文件时返回空数组 */
 export const clipboardFilePaths = () => invoke<string[]>("clipboard_file_paths");
-/** 系统剪贴板纯文本（⌘V 文本粘贴：菜单拦截后由前端手动插入） */
-export const clipboardText = () => invoke<string>("clipboard_text");
+/** 应用内文件剪贴板（⌘C/⌘X 写入）：跨窗口共享，同时同步到系统剪贴板供 Finder 使用 */
+export interface InternalClipboard {
+  paths: string[];
+  /** true = 剪切（⌘X），粘贴时移动而非复制 */
+  cut: boolean;
+}
+export const clipboardSetFiles = (paths: string[], cut: boolean) =>
+  invoke<void>("clipboard_set_files", { paths, cut });
+/** 应用内文件剪贴板内容；为空（从未复制过/已随粘贴消费）时返回 null */
+export const clipboardGetFiles = () =>
+  invoke<InternalClipboard | null>("clipboard_get_files");
 /** 把文件/文件夹复制进目标目录（递归，重名自动加序号），返回实际创建路径 */
 export const copyInto = (parent: string, sources: string[]) =>
   invoke<string[]>("copy_into", { parent, sources });
+/** 移动文件/文件夹到目标目录（剪切粘贴；重名自动加序号），返回实际创建路径 */
+export const moveInto = (parent: string, sources: string[]) =>
+  invoke<string[]>("move_into", { parent, sources });
 export const watchProject = (path: string) => invoke<void>("watch_project", { path });
 
 export const gitStatus = (path: string) => invoke<GitStatus>("git_status_cmd", { path });

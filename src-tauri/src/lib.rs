@@ -4,6 +4,7 @@ mod files;
 mod git;
 mod logger;
 mod menu;
+mod odoc_trampoline;
 mod poller;
 mod projects;
 mod secrets;
@@ -24,6 +25,8 @@ use tauri::{AppHandle, Emitter, Manager};
 /// 新建窗口的序号（首窗固定 label "main"，新窗依次 main-2 / main-3 …）
 static WINDOW_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
 
+pub use clipboard::InternalClipboard;
+
 /// Finder「打开方式」路径排队：odoc 事件可能在 setup 尚未执行（AppState
 /// 还没 manage）时就到达——此前用 AppState 字段排队会因 state() panic
 /// 导致进程 abort（崩溃栈：application_open_urls → panic_cannot_unwind）。
@@ -37,11 +40,16 @@ pub struct AppState {
     /// 按窗口跟踪而非全局布尔：否则新窗口前端未挂载时关窗会被
     /// prevent_close 卡死（全局标志已被主窗口置位，事件却无人监听）
     pub ui_ready: Mutex<std::collections::HashSet<String>>,
+    /// 应用内文件剪贴板；None = 空（粘贴回退读系统剪贴板）
+    pub clipboard: Mutex<Option<InternalClipboard>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // odoc 接力：必须注册在 single-instance 之前——发现自己是被 LS 拉起的
+        // 第二进程时，先接住「打开方式」事件再退出（见模块注释）
+        .plugin(odoc_trampoline::init())
         // 单实例：重复启动时聚焦已有窗口；若本次启动携带了文件路径
         // （「打开方式」在 LS 解析异常时可能拉起第二进程），转发给现有实例
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -71,9 +79,22 @@ pub fn run() {
                 db: db.clone(),
                 handle: handle.clone(),
                 ui_ready: Mutex::new(std::collections::HashSet::new()),
+                clipboard: Mutex::new(None),
             });
             app.manage(logger::init_logger(&data_dir));
-            logger::log(&app.state::<logger::LoggerState>(), "info", "app", "Ark 启动");
+            // 记录可执行文件实际路径：LaunchServices 注册了多份 Ark.app 副本时
+            // （target/release 构建产物、/Applications 安装副本、DMG 挂载残留），
+            // 「打开方式」事件只会投给 LS 认定的那份实例——此日志用于快速定位
+            // “双击文件没反应”是跑错了哪份副本
+            logger::log(
+                &app.state::<logger::LoggerState>(),
+                "info",
+                "app",
+                &format!(
+                    "Ark 启动 exe={}",
+                    std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+                ),
+            );
 
             app.manage(terminal::TerminalState {
                 handle: handle.clone(),
@@ -183,6 +204,12 @@ pub fn run() {
                         .cloned()
                         .or_else(|| app.get_webview_window("main"));
                     if let Some(w) = target {
+                        // ⌘V 粘贴：先走原生 paste:（WKWebView 响应链），系统视为
+                        // 用户发起的粘贴，读取剪贴板不触发 macOS 15.4+ 隐私确认框；
+                        // 焦点不在编辑区时为 no-op，再由前端 pasteSignal 粘贴文件
+                        if id == menu::MENU_PASTE {
+                            clipboard::native_paste();
+                        }
                         // 同上：window.emit 会广播，必须 emit_to 精确投递，配合前端窗口级监听。
                         // 注意用 labeled(AnyLabel)：前端 getCurrentWindow().listen 注册的是
                         // Window target，而 webview_window target 不会与之匹配（事件将丢失）
@@ -240,6 +267,7 @@ pub fn run() {
             files::path_type,
             files::read_file,
             files::read_file_binary,
+            files::doc_to_html,
             files::write_file,
             files::create_file,
             files::create_dir,
@@ -247,8 +275,10 @@ pub fn run() {
             files::delete_path,
             files::restore_path,
             clipboard::clipboard_file_paths,
-            clipboard::clipboard_text,
+            clipboard::clipboard_set_files,
+            clipboard::clipboard_get_files,
             clipboard::copy_into,
+            clipboard::move_into,
             git::git_status_cmd,
             git::git_file_at_head_cmd,
             git::git_diff_file_cmd,

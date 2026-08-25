@@ -8,7 +8,6 @@ import {
   addProject,
   appClose,
   checkRemotesNow,
-  clipboardText,
   createDir,
   createFile,
   deletePath,
@@ -583,22 +582,37 @@ export default function App() {
 
   // 删除撤销栈（⌘Z）：删除成功后压入 {原路径, 废纸篓路径}，上限 20 条
   const undoStackRef = useRef<{ original: string; trash: string; name: string }[]>([]);
-  const handleDelete = useCallback(async (node: TreeNode) => {
-    // 不弹确认框：删除只是移入废纸篓，可 ⌘Z 撤销，提示文案即兜底
-    try {
-      const trashPath = await deletePath(node.path);
-      undoStackRef.current.push({ original: node.path, trash: trashPath, name: node.name });
-      if (undoStackRef.current.length > 20) undoStackRef.current.shift();
-      showToast(tr("tree.deletedUndo", { name: node.name }), "warning", 6500);
-      const remaining = tabsRef.current.filter((t) => t.path !== node.path);
-      setTabs(remaining);
-      if (!remaining.some((t) => t.tabId === activeTabIdRef.current)) {
-        setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
+  const handleDelete = useCallback(async (nodes: TreeNode[]) => {
+    // 不弹确认框：删除只是移入废纸篓，可 ⌘Z 撤销。多选区逐个删除，
+    // 单项失败不中断其余（最后统一报错）；撤销栈逐项压入，⌘Z 一次撤一个
+    if (nodes.length === 0) return;
+    const errors: string[] = [];
+    for (const node of nodes) {
+      try {
+        const trashPath = await deletePath(node.path);
+        undoStackRef.current.push({ original: node.path, trash: trashPath, name: node.name });
+        if (undoStackRef.current.length > 20) undoStackRef.current.shift();
+      } catch (e) {
+        errors.push(`${node.name}: ${e}`);
       }
-      await afterFsChange();
-    } catch (e) {
-      showError(String(e));
     }
+    if (errors.length > 0) {
+      showError(errors.join("、"));
+      if (errors.length === nodes.length) return; // 全部失败：无需刷新/关标签
+    } else {
+      showToast(
+        nodes.length > 1 ? tr("tree.deletedUndoN", { n: nodes.length }) : tr("tree.deletedUndo", { name: nodes[0].name }),
+        "warning",
+        6500,
+      );
+    }
+    const removed = new Set(nodes.map((n) => n.path));
+    const remaining = tabsRef.current.filter((t) => !removed.has(t.path));
+    setTabs(remaining);
+    if (!remaining.some((t) => t.tabId === activeTabIdRef.current)) {
+      setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
+    }
+    await afterFsChange();
   }, [tr, showError, showToast, afterFsChange]);
 
   // ⌘Z 撤销最近一次删除：从废纸篓移回原路径。
@@ -1099,55 +1113,23 @@ export default function App() {
     }
   }, [askConfirm, tr]);
 
-  // ⌘V 文本粘贴（菜单栏"粘贴"→ menu://action "paste"）。
-  // macOS 上 WKWebView 的文本粘贴依赖菜单 Paste 项（tauri #12458），但原生
-  // 菜单项会拦截按键、文件树收不到 ⌘V（树内 ⌘V = 粘贴文件/文件夹），
-  // 故由这里统一分发：剪贴板文本由 Rust 读取，再按焦点位置插入。
-  // 文件树粘贴：非编辑区按 ⌘V 时 bump pasteSignal，FileTree 收到后粘贴文件
+  // ⌘V 粘贴分发（菜单栏"粘贴"→ menu://action "paste"）。
+  // 文本粘贴已由 Rust 侧原生 paste: 完成（WKWebView 响应链，macOS 15.4+
+  // 不弹剪贴板隐私确认框），这里只负责文件粘贴：
+  // 非编辑区按 ⌘V 时 bump pasteSignal，FileTree 收到后粘贴剪贴板中的文件
   const [pasteSignal, setPasteSignal] = useState(0);
-  const handlePasteCommand = useCallback(async () => {
+  const handlePasteCommand = useCallback(() => {
     const el = document.activeElement as HTMLElement | null;
     const editable =
       !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
-    if (!editable) {
-      setPasteSignal((s) => s + 1);
-      return;
-    }
-    let text = "";
-    try {
-      text = await clipboardText();
-    } catch (err) {
-      showError(String(err));
-      return;
-    }
-    if (!text) return;
-    // Monaco / 终端：焦点在其隐藏 textarea，合成带 clipboardData 的 paste 事件，
-    // 交给各自的粘贴逻辑（多光标、bracketed paste 等）。浏览器不会为合成事件
-    // 自动插入文本，必须靠监听器读取 clipboardData（Monaco/xterm 均如此实现）
-    if (el.closest(".monaco-editor") || el.closest(".xterm")) {
-      const dt = new DataTransfer();
-      dt.setData("text/plain", text);
-      el.dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }),
-      );
-      return;
-    }
-    // 普通 input/textarea：手动在光标处插入。
-    // 用原生 value setter + input 事件，确保受控组件（React）也收到变更
-    const input = el as HTMLInputElement | HTMLTextAreaElement;
-    const start = input.selectionStart ?? input.value.length;
-    const end = input.selectionEnd ?? start;
-    const next = input.value.slice(0, start) + text + input.value.slice(end);
-    const proto =
-      el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-    if (setter) setter.call(input, next);
-    input.setSelectionRange(start + text.length, start + text.length);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }, [showError]);
+    if (editable) return; // 文本粘贴已由原生 paste: 处理
+    setPasteSignal((s) => s + 1);
+  }, []);
 
   // ⌘A 不能依赖 WKWebView 的原生 selectAll: 转发：Monaco/xterm 都使用
   // 隐藏 textarea，AppKit 会“命中菜单但没有选中模型”。按焦点显式分发。
+  // 文件树用信号（selectAllSignal）通知 FileTree 全选可见节点。
+  const [selectAllSignal, setSelectAllSignal] = useState(0);
   const handleSelectAllCommand = useCallback(() => {
     const el = document.activeElement as HTMLElement | null;
     if (el?.closest(".monaco-editor")) {
@@ -1168,6 +1150,12 @@ export default function App() {
       const selection = window.getSelection();
       selection?.removeAllRanges();
       selection?.addRange(range);
+      return;
+    }
+    // 文件树：树节点可聚焦，focus 在树上时全选当前可见节点
+    // （日志确认过用户在此场景反复按 ⌘A 无任何反馈）
+    if (el?.closest("[data-filetree]")) {
+      setSelectAllSignal((s) => s + 1);
     }
   }, []);
 
@@ -1575,6 +1563,7 @@ export default function App() {
               key={selected.id}
               refreshKey={treeVersion}
               pasteSignal={pasteSignal}
+              selectAllSignal={selectAllSignal}
               projectName={selected.name}
               projectPath={selected.path}
               revealPath={revealPath}
@@ -1588,6 +1577,7 @@ export default function App() {
               onReveal={handleReveal}
               onOpenTerminal={handleOpenTerminal}
               onError={showError}
+              onToast={showToast}
             />
           )}
         </Sidebar>
@@ -1772,12 +1762,14 @@ export default function App() {
                   onClick={() => setPanelMaximized((m) => !m)}
                 >
                   {panelMaximized ? (
-                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
-                      <path d="M4 9.5 8 5.5 12 9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                      <path d="M13.5 2.5V6.5L9.5 2.5Z" />
+                      <path d="M2.5 13.5V9.5L6.5 13.5Z" />
                     </svg>
                   ) : (
-                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
-                      <path d="M4 6.5 8 10.5 12 6.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                      <path d="M2.5 2.5H6.5L2.5 6.5Z" />
+                      <path d="M13.5 13.5H9.5L13.5 9.5Z" />
                     </svg>
                   )}
                 </button>

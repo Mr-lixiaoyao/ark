@@ -3,7 +3,7 @@ use std::path::Path;
 use objc2::ffi::NSUInteger;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::msg_send;
+use objc2::{msg_send, sel};
 use objc2_foundation::{NSArray, NSString};
 
 /// 读取系统剪贴板中的文件/文件夹绝对路径（Finder/任意应用复制产生），
@@ -26,29 +26,30 @@ pub fn clipboard_file_paths(
     Ok(paths)
 }
 
-/// 读取系统剪贴板中的纯文本（⌘V 文本粘贴用）。
-///
-/// macOS 上 WKWebView 的 ⌘V 文本粘贴依赖菜单中的 Paste 项（tauri #12458），
-/// 而本项目菜单拦截 ⌘V 供前端文件树粘贴文件，因此文本粘贴由前端
-/// 通过本命令读取剪贴板后手动插入。
-#[tauri::command]
-pub fn clipboard_text() -> Result<String, String> {
+/// 原生 paste:：向按键窗口的第一响应者发送 paste:，由 WKWebView 响应链完成粘贴。
+/// 系统据此把剪贴板读取认定为用户发起的粘贴动作，macOS 15.4+ 不再弹
+/// 「允许"Ark"粘贴来自其他应用的内容？」确认框（程序化读取剪贴板会触发）。
+/// 焦点不在可编辑内容时 paste: 沿响应链无人响应，为 no-op，不影响文件粘贴分支。
+pub fn native_paste() {
     #[cfg(target_os = "macos")]
-    {
-        Ok(autoreleasepool(|_pool| {
-            let Some(cls) = AnyClass::get(c"NSPasteboard") else {
-                return String::new();
-            };
-            let pb: Retained<AnyObject> = unsafe { msg_send![cls, generalPasteboard] };
-            let key = NSString::from_str("public.utf8-plain-text");
-            let s: Option<Retained<NSString>> = unsafe { msg_send![&pb, stringForType: &*key] };
-            s.map(|s| s.to_string()).unwrap_or_default()
-        }))
-    }
+    autoreleasepool(|_pool| unsafe {
+        let Some(cls) = AnyClass::get(c"NSApplication") else {
+            return;
+        };
+        let app: Option<Retained<AnyObject>> = msg_send![cls, sharedApplication];
+        let Some(app) = app else { return };
+        let window: Option<Retained<AnyObject>> = msg_send![&app, keyWindow];
+        let Some(window) = window else { return };
+        let responder: Option<Retained<AnyObject>> = msg_send![&window, firstResponder];
+        let Some(responder) = responder else { return };
+        let paste_sel = sel!(paste:);
+        let responds: bool = msg_send![&responder, respondsToSelector: paste_sel];
+        if responds {
+            let _: () = msg_send![&responder, paste: std::ptr::null::<AnyObject>()];
+        }
+    });
     #[cfg(not(target_os = "macos"))]
-    {
-        Ok(String::new())
-    }
+    {}
 }
 
 /// 读剪贴板（类型列表 + 文件路径列表），逻辑与命令分离便于单测
@@ -155,6 +156,76 @@ pub async fn copy_into(parent: String, sources: Vec<String>) -> Result<Vec<Strin
         .map_err(|e| e.to_string())?
 }
 
+/// 移动文件/文件夹到目标目录（应用内剪切 ⌘X → ⌘V）：
+/// 逐项复制成功后删除源；已在目标目录内的源跳过（Finder 同语义：原地剪切无效果）。
+#[tauri::command]
+pub async fn move_into(parent: String, sources: Vec<String>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || move_into_inner(&parent, &sources))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn move_into_inner(parent: &str, sources: &[String]) -> Result<Vec<String>, String> {
+    let parent = Path::new(parent);
+    if !parent.is_dir() {
+        return Err("目标目录不存在".to_string());
+    }
+    let mut created = Vec::new();
+    let mut errors = Vec::new();
+    for src in sources {
+        let src_path = Path::new(src);
+        // 源就在目标目录内：移动无意义（重名会变成 "xxx 2"），直接跳过
+        if src_path.parent().map(|p| p == parent).unwrap_or(false) {
+            continue;
+        }
+        match copy_one_with_rename(parent, src_path) {
+            Ok(dst) => {
+                // 复制成功后才删源：失败保留原文件，报错即可
+                let rm = if src_path.is_dir() {
+                    std::fs::remove_dir_all(src_path)
+                } else {
+                    std::fs::remove_file(src_path)
+                };
+                match rm {
+                    Ok(()) => created.push(dst),
+                    Err(e) => errors.push(format!("{}（副本已创建，删除源失败：{e}）", src_path.display())),
+                }
+            }
+            Err(e) => errors.push(format!("{}：{e}", src_path.display())),
+        }
+    }
+    if created.is_empty() && !errors.is_empty() {
+        return Err(errors.join("、"));
+    }
+    Ok(created)
+}
+
+/// 把单个源复制进 parent（重名自动加序号），返回目标路径。
+fn copy_one_with_rename(parent: &Path, src_path: &Path) -> Result<String, String> {
+    if !src_path.exists() {
+        return Err("源不存在".to_string());
+    }
+    if src_path.is_dir() && parent.starts_with(src_path) {
+        return Err(format!("不能把「{}」复制到自身内部", src_path.display()));
+    }
+    let Some(name) = src_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Err("无效路径".to_string());
+    };
+    // Finder 式重名处理："name 2.txt"（序号插在扩展名之前）
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    let mut target = parent.join(&name);
+    let mut i = 2;
+    while target.exists() {
+        target = parent.join(format!("{stem} {i}{ext}"));
+        i += 1;
+    }
+    copy_recursive(src_path, &target)?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
 fn copy_into_inner(parent: &str, sources: &[String]) -> Result<Vec<String>, String> {
     let parent = Path::new(parent);
     if !parent.is_dir() {
@@ -209,6 +280,130 @@ pub(crate) fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         std::fs::copy(src, dst)
             .map(|_| ())
             .map_err(|e| format!("复制文件失败：{e}"))
+    }
+}
+
+/// 应用内文件剪贴板（⌘C/⌘X）：路径 + 是否剪切 + 写入时的系统剪贴板
+/// changeCount。放 Rust 侧而非前端模块——多窗口各自有独立 JS 上下文，
+/// 跨窗口复制粘贴必须共享状态。
+#[derive(Clone, serde::Serialize)]
+pub struct InternalClipboard {
+    pub paths: Vec<String>,
+    /// true = 剪切（⌘X），粘贴时移动而非复制
+    pub cut: bool,
+    /// 写入系统剪贴板时的 changeCount：粘贴时对比当前值，不一致说明系统
+    /// 剪贴板已被其他来源覆盖（Finder 又复制了别的文件 / 复制了文本），
+    /// 快照过期应回退读系统剪贴板，否则会把旧文件再粘一份。
+    /// 仅后端使用，不序列化给前端
+    #[serde(skip)]
+    pub change_count: i64,
+}
+
+/// 写入应用内文件剪贴板（⌘C 复制 / ⌘X 剪切）：
+/// · 存进 AppState（跨窗口共享，粘贴优先于系统剪贴板）
+/// · 同步写系统剪贴板 NSFilenamesPboardType —— 之后可直接去 Finder ⌘V，
+///   且读回自己写入的内容不触发 macOS 15.4+ 跨应用剪贴板隐私确认框
+/// · 传空数组 = 清空（剪切粘贴完成后调用），同时清掉系统剪贴板里失效的
+///   旧路径，避免再按一次 ⌘V 时对着已移走的源报「源不存在」
+#[tauri::command]
+pub fn clipboard_set_files(
+    paths: Vec<String>,
+    cut: bool,
+    state: tauri::State<'_, crate::AppState>,
+    log: tauri::State<'_, crate::logger::LoggerState>,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        clear_pasteboard();
+    }
+    let wrote = write_filenames_pasteboard(&paths);
+    let stored = if paths.is_empty() {
+        None
+    } else {
+        Some(InternalClipboard {
+            paths: paths.clone(),
+            cut,
+            change_count: pasteboard_change_count(),
+        })
+    };
+    *state
+        .clipboard
+        .lock()
+        .map_err(|e| e.to_string())? = stored;
+    crate::logger::log(
+        &log,
+        "info",
+        "clipboard",
+        &format!("应用内{} {} 个文件（系统剪贴板写入: {wrote}）", if cut { "剪切" } else { "复制" }, paths.len()),
+    );
+    Ok(())
+}
+
+/// 读取应用内文件剪贴板；空时返回 None（前端回退读系统剪贴板 = Finder 复制的文件）。
+/// 系统剪贴板 changeCount 已变（其他来源覆盖过）时同样返回 None——快照过期
+#[tauri::command]
+pub fn clipboard_get_files(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<Option<crate::InternalClipboard>, String> {
+    let guard = state.clipboard.lock().map_err(|e| e.to_string())?;
+    if let Some(clip) = guard.as_ref() {
+        if pasteboard_change_count() != clip.change_count {
+            return Ok(None);
+        }
+    }
+    Ok(guard.clone())
+}
+
+/// 当前系统剪贴板的 changeCount（每次任何来源写入都会自增）。
+/// 只读计数值不读内容，不触发剪贴板隐私确认；获取失败返回 -1
+fn pasteboard_change_count() -> i64 {
+    autoreleasepool(|_pool| unsafe {
+        let Some(cls) = AnyClass::get(c"NSPasteboard") else {
+            return -1;
+        };
+        let pb: Option<Retained<AnyObject>> = msg_send![cls, generalPasteboard];
+        let Some(pb) = pb else { return -1 };
+        let cc: isize = msg_send![&pb, changeCount];
+        cc as i64
+    })
+}
+
+/// 清空系统剪贴板（剪切粘贴完成后调用，Finder 同语义）
+fn clear_pasteboard() {
+    autoreleasepool(|_pool| unsafe {
+        if let Some(cls) = AnyClass::get(c"NSPasteboard") {
+            let pb: Option<Retained<AnyObject>> = msg_send![cls, generalPasteboard];
+            if let Some(pb) = pb {
+                let _: () = msg_send![&pb, clearContents];
+            }
+        }
+    });
+}
+
+/// 把绝对路径数组写成系统剪贴板的 NSFilenamesPboardType（Finder/编辑器可识别）。
+/// 返回是否成功。旧式类型 Finder 至今原生支持（我们自己的读取也优先认它）。
+fn write_filenames_pasteboard(paths: &[String]) -> bool {
+    #[cfg(target_os = "macos")]
+    return autoreleasepool(|_pool| unsafe {
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(cls) = AnyClass::get(c"NSPasteboard") else {
+            return false;
+        };
+        let pb: Option<Retained<AnyObject>> = msg_send![cls, generalPasteboard];
+        let Some(pb) = pb else { return false };
+        let items: Vec<Retained<NSString>> =
+            paths.iter().map(|p| NSString::from_str(p)).collect();
+        let arr = NSArray::from_retained_slice(&items);
+        let type_key = NSString::from_str("NSFilenamesPboardType");
+        // setPropertyList:forType: 是 legacy API，内部会先清空旧内容再声明新类型
+        let _: () = msg_send![&pb, setPropertyList: &*arr, forType: &*type_key];
+        true
+    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = paths;
+        false
     }
 }
 

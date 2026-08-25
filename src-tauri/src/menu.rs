@@ -82,10 +82,10 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<
         )
         .build()?;
 
-    // ⌘V 文本粘贴：macOS 上 WKWebView 依赖菜单 Paste 项（tauri #12458），
-    // 但原生 paste: 会抢走按键、前端文件树收不到 ⌘V（树内 ⌘V 粘贴文件/文件夹）。
-    // 折中：自定义「粘贴」项走 menu://action 路由到前端，由前端决定
-    // 文本编辑区（含 Monaco / 终端）手动插入文本、非编辑区触发文件粘贴。
+    // ⌘V 粘贴：自定义「粘贴」项（不能用原生 paste: 项，否则按键被系统吃掉、
+    // 前端文件树收不到 ⌘V 粘贴文件）。lib.rs 收到该项时先向响应链发原生 paste:
+    // 完成文本粘贴（macOS 15.4+ 不弹剪贴板隐私确认框），再路由 menu://action
+    // 到前端，由前端在非编辑区时粘贴剪贴板中的文件。
     let edit_menu = SubmenuBuilder::new(app, "编辑")
         .undo()
         .redo()
