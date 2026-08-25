@@ -1,7 +1,9 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import Editor, { DiffEditor } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import "../monaco-setup";
+import { configureEditorLinks, setModelPath } from "../editor-links";
 import { gitDiffFile, listDir, type TreeNode } from "../api";
 import { langForPath } from "../lang";
 import { useT } from "../i18n";
@@ -32,6 +34,8 @@ export type Tab =
       head: string;
       worktree: string;
       dirty: boolean;
+      /** 非 undefined 时为提交历史 diff（只读）：head=父版本 worktree=提交版本 */
+      rev?: string;
     };
 
 interface Props {
@@ -45,6 +49,8 @@ interface Props {
   wordWrap: boolean;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  /** 批量关闭（右键菜单：关闭其他/右侧/全部）；脏标签由 App 统一弹一次确认 */
+  onCloseTabs: (tabIds: string[]) => void;
   /** 编辑脏标志同步（内容非受控：编辑只改编辑器实例内部状态，保存时才取值） */
   onDirty: (tabId: string, dirty: boolean) => void;
   /** 保存指定标签；content 由编辑器实例提供（非活动标签也能正确保存） */
@@ -60,6 +66,10 @@ interface Props {
   revealRequest: { path: string; line: number; key: number } | null;
   /** 预览中点击相对链接 → 打开本地文件（markdown 预览用） */
   onOpenPath?: (path: string) => void;
+  /** 编辑器内 ⌘/Ctrl+点击路径 → 打开文件并定位行（monaco 链接跳转用） */
+  onOpenFileAt?: (absPath: string, line: number) => void;
+  /** 轻提示（复制路径等操作的反馈） */
+  onToast?: (msg: string, kind?: "info" | "success" | "warning" | "error", duration?: number) => void;
 }
 
 /** markdown 文件（支持预览切换） */
@@ -256,6 +266,8 @@ const FilePane = memo(function FilePane({
       onChange={(v) => onDirty(tabId, (v ?? "") !== savedRef.current)}
       onMount={(editor) => {
         editors.set(tabId, editor);
+        // 路径跳转：model → 文件路径（相对路径以当前文件目录为首选解析基址）
+        setModelPath(editor.getModel(), path);
         // addCommand 返回命令 id（string），命令随编辑器实例销毁，无需手动释放
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
           onSave(tabId, editor.getValue());
@@ -313,6 +325,8 @@ function DiffPane({
   onDiffDirtyChange: (tabId: string, dirty: boolean) => void;
 }) {
   const [initial] = useState(() => cache.get(tab.tabId) ?? tab.worktree);
+  // 提交历史 diff（tab.rev）：两侧均为历史版本，只读、无脏标记、无 ⌘S
+  const isCommitDiff = tab.rev !== undefined;
   return (
     <DiffEditor
       original={tab.head}
@@ -322,6 +336,7 @@ function DiffPane({
       onMount={(ed) => {
         editors.set(tab.tabId, ed);
         const me = ed.getModifiedEditor();
+        if (isCommitDiff) return;
         // 收集 disposable（onDidChangeModelContent 才是真 IDisposable；
         // addCommand 返回命令 id，随实例销毁，不收集）
         const disposables: monaco.IDisposable[] = [
@@ -344,6 +359,7 @@ function DiffPane({
         wordWrap: wordWrap ? "on" : "off",
         renderSideBySide: true,
         originalEditable: false,
+        readOnly: isCommitDiff,
       }}
     />
   );
@@ -360,6 +376,7 @@ export function EditorArea({
   wordWrap,
   onSelectTab,
   onCloseTab,
+  onCloseTabs,
   onDirty,
   onSave,
   onSaveDiff,
@@ -369,6 +386,8 @@ export function EditorArea({
   projectRoot,
   revealRequest,
   onOpenPath,
+  onOpenFileAt,
+  onToast,
 }: Props) {
   const t = useT();
   const active = tabs.find((t) => t.tabId === activeTabId) ?? null;
@@ -390,6 +409,57 @@ export function EditorArea({
   const inPreview = active ? previewMode[active.tabId] === true : false;
   const previewActive = active && active.kind === "file" && isMarkdown(active.path) && active.content !== null;
   const parts = active?.kind === "file" && projectRoot ? breadcrumbParts(active.path, projectRoot) : [];
+
+  // 路径跳转（IDEA 风格）：注入回调并注册全局 LinkProvider/EditorOpener（幂等）
+  useEffect(() => {
+    configureEditorLinks({
+      openFileAt: onOpenFileAt,
+      projectRoot: () => projectRoot,
+      onMissing: (p) => onToast?.(t("ed.linkMissing", { path: p }), "error"),
+    });
+  }, [onOpenFileAt, onToast, projectRoot, t]);
+
+  // ===== 标签右键菜单（关闭/其他/右侧/全部 + 复制路径/Finder 显示） =====
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
+  const tabMenuRef = useRef<HTMLDivElement | null>(null);
+  const menuTab = tabMenu ? tabs.find((t) => t.tabId === tabMenu.tabId) ?? null : null;
+  const menuTabIndex = tabMenu ? tabs.findIndex((t) => t.tabId === tabMenu.tabId) : -1;
+
+  // 点击别处/窗口缩放/Esc 关闭
+  useEffect(() => {
+    if (!tabMenu) return;
+    const close = () => setTabMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTabMenu(null);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("resize", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [tabMenu]);
+
+  // 按实际尺寸钳制到视口内（与 FileTree 右键菜单同款策略）
+  useLayoutEffect(() => {
+    if (!tabMenu || !tabMenuRef.current) return;
+    const margin = 8;
+    const rect = tabMenuRef.current.getBoundingClientRect();
+    const x = Math.max(margin, Math.min(tabMenu.x, window.innerWidth - rect.width - margin));
+    const y = Math.max(margin, Math.min(tabMenu.y, window.innerHeight - rect.height - margin));
+    if (x !== tabMenu.x || y !== tabMenu.y) setTabMenu((prev) => (prev ? { ...prev, x, y } : prev));
+  }, [tabMenu]);
+
+  const copyTabPath = useCallback(async (path: string) => {
+    try {
+      await navigator.clipboard.writeText(path);
+      onToast?.(t("tab.pathCopied"), "success", 2000);
+    } catch {
+      onToast?.(t("tab.copyFailed"), "error");
+    }
+  }, [onToast, t]);
 
   const openBreadcrumbMenu = async (path: string, anchor: HTMLElement) => {
     const seq = ++breadcrumbRequest.current;
@@ -576,6 +646,10 @@ export function EditorArea({
             aria-selected={tab.tabId === activeTabId}
             className={`tab ${tab.tabId === activeTabId ? "active" : ""} ${tab.dirty ? "dirty" : ""}`}
             onClick={() => onSelectTab(tab.tabId)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setTabMenu({ x: e.clientX, y: e.clientY, tabId: tab.tabId });
+            }}
           >
             <span className="tab-name">
               {tab.kind === "diff" && <DiffIcon />}
@@ -597,6 +671,87 @@ export function EditorArea({
           </button>
         ))}
       </div>
+      {tabMenu && menuTab && (
+        <div
+          ref={tabMenuRef}
+          className="ctx-menu"
+          role="menu"
+          style={{ left: tabMenu.x, top: tabMenu.y }}
+          // 阻断 mousedown 冒泡：window 关闭器会在 click 之前卸载菜单导致点击落空
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              setTabMenu(null);
+              onCloseTab(menuTab.tabId);
+            }}
+          >
+            {t("tab.close")}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            disabled={tabs.length <= 1}
+            onClick={() => {
+              setTabMenu(null);
+              onCloseTabs(tabs.filter((x) => x.tabId !== menuTab.tabId).map((x) => x.tabId));
+            }}
+          >
+            {t("tab.closeOthers")}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            disabled={menuTabIndex >= tabs.length - 1}
+            onClick={() => {
+              setTabMenu(null);
+              onCloseTabs(tabs.slice(menuTabIndex + 1).map((x) => x.tabId));
+            }}
+          >
+            {t("tab.closeRight")}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              setTabMenu(null);
+              onCloseTabs(tabs.map((x) => x.tabId));
+            }}
+          >
+            {t("tab.closeAll")}
+          </button>
+          <div className="ctx-sep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              setTabMenu(null);
+              void copyTabPath(menuTab.path);
+            }}
+          >
+            {t("tab.copyPath")}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              setTabMenu(null);
+              void revealItemInDir(menuTab.path);
+            }}
+          >
+            {t("tree.reveal")}
+          </button>
+        </div>
+      )}
       {externalModified && active.kind === "file" && (
         <div className="external-bar">
           {t("ed.externalBar")}
@@ -689,7 +844,9 @@ export function EditorArea({
       )}
       {active.kind === "diff" && (
         <div className="diff-hint">
-          <span className="diff-hint-text">{t("ed.diffHint")}</span>
+          <span className="diff-hint-text">
+            {active.rev ? t("ed.commitDiffHint", { id: active.rev }) : t("ed.diffHint")}
+          </span>
           <div className="diff-nav" aria-label={t("ed.diffNav")}>
             <button type="button" onClick={() => navigateDiff("previous")} title={`${t("ed.diffPrevious")} (⇧F7)`} aria-label={t("ed.diffPrevious")}>
               <DiffNavIcon direction="previous" />

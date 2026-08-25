@@ -17,6 +17,7 @@ import {
   getSetting,
   gitClone,
   gitFileAtHead,
+  gitFileAtRev,
   listProjects,
   logAdd,
   pathType,
@@ -1113,6 +1114,23 @@ export default function App() {
     }
   }, [askConfirm, tr]);
 
+  /// 批量关标签（右键菜单的"关闭其他/右侧/全部"）：脏标签只弹一次确认，
+  /// 避免逐个弹窗打断操作流
+  const handleCloseTabs = useCallback(async (tabIds: string[]) => {
+    if (tabIds.length === 0) return;
+    const dirty = tabsRef.current.filter((t) => tabIds.includes(t.tabId) && t.dirty);
+    if (dirty.length > 0) {
+      const label = dirty.length === 1 ? `「${dirty[0].name}」` : tr("ed.dirtyTabsLabel", { n: dirty.length });
+      if (!(await askConfirm(tr("ed.closeConfirm", { name: label })))) return;
+    }
+    const ids = new Set(tabIds);
+    const remaining = tabsRef.current.filter((t) => !ids.has(t.tabId));
+    setTabs(remaining);
+    if (!remaining.some((t) => t.tabId === activeTabIdRef.current)) {
+      setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
+    }
+  }, [askConfirm, tr]);
+
   // ⌘V 粘贴分发（菜单栏"粘贴"→ menu://action "paste"）。
   // 文本粘贴已由 Rust 侧原生 paste: 完成（WKWebView 响应链，macOS 15.4+
   // 不弹剪贴板隐私确认框），这里只负责文件粘贴：
@@ -1275,6 +1293,55 @@ export default function App() {
       openingDiffRef.current.delete(absPath);
     }
   }, [showError, showToast, tr, handleOpenFile]);
+
+  /// 点击提交历史里的文件：打开该提交与其父提交的只读 diff
+  /// （左 = 父版本，右 = 提交版本；新增文件左空、删除文件右空）
+  const handleOpenCommitDiff = useCallback(async (file: string, id: string) => {
+    const proj = selectedRef.current;
+    const base = activeRepoRef.current ?? (proj?.is_git ? proj.path : null);
+    if (!base) {
+      showToast(tr("git.noRepoForDiff"), "warning");
+      return;
+    }
+    const absPath = joinPath(base, file);
+    const tabId = `${absPath}@@cdiff@@${id}`;
+    const existing = tabsRef.current.find((t) => t.tabId === tabId);
+    if (existing) {
+      setActiveTabId(existing.tabId);
+      return;
+    }
+    try {
+      const [parent, cur] = await Promise.all([
+        gitFileAtRev(base, file, `${id}^`),
+        gitFileAtRev(base, file, id),
+      ]);
+      if (parent.kind === "binary" || cur.kind === "binary") {
+        showToast(tr("ed.binaryDiff"), "warning");
+        return;
+      }
+      if (parent.kind === "missing" && cur.kind === "missing") {
+        showToast(tr("git.revFileMissing", { path: file }), "warning");
+        return;
+      }
+      const name = file.split("/").pop() ?? file;
+      setTabs((prev) => [
+        ...prev.filter((t) => t.tabId !== tabId),
+        {
+          kind: "diff",
+          tabId,
+          name: `${name} · ${id}`,
+          path: absPath,
+          head: parent.text ?? "",
+          worktree: cur.text ?? "",
+          dirty: false,
+          rev: id,
+        },
+      ]);
+      setActiveTabId(tabId);
+    } catch (e) {
+      showError(String(e));
+    }
+  }, [showError, showToast, tr]);
 
   /// 保存指定标签（content 由编辑器实例提供，非活动标签也能正确保存）
   const handleSave = useCallback(async (tabId: string, content: string) => {
@@ -1556,6 +1623,7 @@ export default function App() {
               onToast={showToast}
               onGitChanged={handleGitChanged}
               onOpenDiff={handleOpenDiff}
+              onOpenCommitFile={handleOpenCommitDiff}
               ask={ask}
             />
           ) : (
@@ -1608,6 +1676,7 @@ export default function App() {
                   wordWrap={settings.wordWrap}
                   onSelectTab={setActiveTabId}
                   onCloseTab={handleCloseTab}
+                  onCloseTabs={handleCloseTabs}
                   onDirty={handleDirty}
                   onSave={handleSave}
                   onSaveDiff={handleSaveDiff}
@@ -1616,6 +1685,8 @@ export default function App() {
                   onCursor={handleCursor}
                   projectRoot={selected?.path ?? null}
                   revealRequest={revealRequest}
+                  onOpenFileAt={handleOpenFileAtLine}
+                  onToast={showToast}
                   onOpenPath={(p) => {
                     const name = p.split("/").pop() ?? p;
                     void handleOpenFile({ name, path: p, kind: "file" });

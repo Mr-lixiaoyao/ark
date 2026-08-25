@@ -3,6 +3,7 @@ import {
   generateCommitMessage,
   gitAddRemote,
   gitCommit,
+  gitCommitFiles,
   gitCreateBranch,
   gitDeleteBranch,
   gitDiscard,
@@ -19,6 +20,7 @@ import {
   gitStatus,
   gitUndoCommit,
   gitUnstage,
+  type GitCommitFile,
   type GitLogEntry,
   type GitRemote,
   type GitStatus,
@@ -105,6 +107,8 @@ interface Props {
   onGitChanged: () => void;
   /** 点击变更文件：在主编辑区打开 diff tab（新增文件由 App 直接打开工作区） */
   onOpenDiff: (file: string, kind?: string) => void;
+  /** 点击提交历史里的文件：打开该提交与父提交的只读 diff */
+  onOpenCommitFile: (file: string, id: string) => void;
   /** 顶部询问弹层（window.prompt/confirm 不可用，输入与确认都走这里） */
   ask: AskFn;
 }
@@ -227,6 +231,7 @@ export const GitPanel = memo(function GitPanel({
   onToast,
   onGitChanged,
   onOpenDiff,
+  onOpenCommitFile,
   ask,
 }: Props) {
   const t = useT();
@@ -308,6 +313,40 @@ export const GitPanel = memo(function GitPanel({
     }
   }, [projectPath, isGit, onToast]);
 
+  // 最近提交：常驻展示，随操作自动刷新（失败静默——非 git 目录等场景）
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    // 每分钟走秒：驱动相对时间（"3 分钟前"）随时间推移更新
+    const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 60_000);
+    return () => clearInterval(id);
+  }, []);
+  const loadLogs = useCallback(async () => {
+    if (!projectPath || !isGit) return;
+    try {
+      setLogs(await gitLog(projectPath, 30));
+    } catch {
+      // 读失败保持旧列表（或 null）：历史只是辅助信息，不打扰用户
+    }
+  }, [projectPath, isGit]);
+
+  // ===== 提交历史展开：点击某条提交 → 懒加载它修改的文件列表 =====
+  // 展开的提交（short_id）；文件列表按提交缓存（"loading"/"error"/数据）
+  const [openCommit, setOpenCommit] = useState<string | null>(null);
+  const [commitFiles, setCommitFiles] = useState<Record<string, GitCommitFile[] | "loading" | "error">>({});
+  const toggleCommit = useCallback((id: string) => {
+    setOpenCommit((cur) => (cur === id ? null : id));
+  }, []);
+  // 展开时按需加载（同仓库内缓存复用；短哈希在 30 条内冲突概率可忽略）
+  useEffect(() => {
+    if (!openCommit) return;
+    if (commitFiles[openCommit] !== undefined) return;
+    if (!projectPath || !isGit) return;
+    setCommitFiles((prev) => ({ ...prev, [openCommit]: "loading" }));
+    gitCommitFiles(projectPath, openCommit)
+      .then((files) => setCommitFiles((prev) => ({ ...prev, [openCommit]: files })))
+      .catch(() => setCommitFiles((prev) => ({ ...prev, [openCommit]: "error" })));
+  }, [openCommit, commitFiles, projectPath, isGit]);
+
   // 切换项目时重置面板状态
   useEffect(() => {
     statusRef.current = null;
@@ -315,15 +354,18 @@ export const GitPanel = memo(function GitPanel({
     setCommitMsg("");
     setLogs(null);
     setRemotes(null);
+    setOpenCommit(null);
+    setCommitFiles({});
     if (isGit) {
       void loadStatus();
+      void loadLogs();
     }
-  }, [projectPath, isGit, loadStatus]);
+  }, [projectPath, isGit, loadStatus, loadLogs]);
 
   const refreshAll = useCallback(async () => {
-    await loadStatus();
+    await Promise.all([loadStatus(), loadLogs()]);
     onGitChanged();
-  }, [loadStatus, onGitChanged]);
+  }, [loadStatus, loadLogs, onGitChanged]);
 
   /// 认证 / 提交身份引导上下文（网络操作失败时弹引导框录入并自动重试）
   const authCtx = useMemo(
@@ -590,20 +632,6 @@ export const GitPanel = memo(function GitPanel({
     }
   };
 
-  const toggleLogs = async () => {
-    setMenuOpen(false);
-    if (logs) {
-      setLogs(null);
-      return;
-    }
-    if (!project) return;
-    try {
-      setLogs(await gitLog(project.path, 30));
-    } catch (e) {
-      onToast(String(e));
-    }
-  };
-
   // ===== 远程仓库管理 =====
 
   const reloadRemotes = async () => {
@@ -714,6 +742,28 @@ export const GitPanel = memo(function GitPanel({
   // 有任意变更即可点击提交（无暂存时走自动暂存确认），完全无变更才禁用
   const canCommit = staged.length > 0 || unstaged.length > 0;
 
+  /// 相对时间（提交历史用）：跟随 nowSec 每分钟刷新
+  const relTime = useCallback(
+    (ts: number): string => {
+      const diff = Math.max(0, nowSec - ts);
+      if (diff < 60) return t("git.timeNow");
+      if (diff < 3600) return t("git.timeMin", { n: Math.floor(diff / 60) });
+      if (diff < 86400) return t("git.timeHour", { n: Math.floor(diff / 3600) });
+      if (diff < 86400 * 30) return t("git.timeDay", { n: Math.floor(diff / 86400) });
+      if (diff < 86400 * 365) return t("git.timeMonth", { n: Math.floor(diff / (86400 * 30)) });
+      return new Date(ts * 1000).toLocaleDateString();
+    },
+    [t, nowSec],
+  );
+
+  /// 提交历史文件行的状态字母 → 文案（tooltip 用，与变更列表同款翻译）
+  const CF_LABEL: Record<string, string> = {
+    A: t("git.kindAdded"),
+    D: t("git.kindDeleted"),
+    M: t("git.kindModified"),
+    R: t("git.kindRenamed"),
+  };
+
   if (!project) {
     return <div className="sidebar-hint gv-empty">{t("git.selectProject")}</div>;
   }
@@ -805,9 +855,6 @@ export const GitPanel = memo(function GitPanel({
                 <div className="gv-menu-sep" />
                 <button className="gv-menu-item" disabled={busy !== null} onClick={() => void doUndoCommit()}>
                   {t("git.undoCommit")}
-                </button>
-                <button className="gv-menu-item" onClick={() => void toggleLogs()}>
-                  {logs ? t("git.hideLog") : t("git.showLog")}
                 </button>
               </div>
             )}
@@ -990,13 +1037,66 @@ export const GitPanel = memo(function GitPanel({
                 {groupOpen("log") && (logs.length === 0 ? (
                   <div className="sidebar-hint">{t("git.noCommits")}</div>
                 ) : (
-                  logs.map((l) => (
-                    <div key={l.short_id} className="git-log-item" title={l.message}>
-                      <span className="git-log-id">{l.short_id}</span>
-                      <span className="git-log-msg">{l.message}</span>
-                      <span className="git-log-meta">{l.author}</span>
-                    </div>
-                  ))
+                  logs.map((l) => {
+                    const files = commitFiles[l.short_id];
+                    return (
+                      <div key={l.short_id} className="git-log-wrap">
+                        <div
+                          className="git-log-item"
+                          role="button"
+                          tabIndex={0}
+                          title={`${l.message}\n${l.author} · ${new Date(l.time * 1000).toLocaleString()}\n${t("git.commitExpand")}`}
+                          onClick={() => toggleCommit(l.short_id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              toggleCommit(l.short_id);
+                            }
+                          }}
+                        >
+                          <Chevron open={openCommit === l.short_id} size={11} />
+                          <span className="git-log-id">{l.short_id}</span>
+                          <span className="git-log-msg">{l.message.split("\n")[0]}</span>
+                          <span className="git-log-meta">
+                            {l.author} · {relTime(l.time)}
+                          </span>
+                        </div>
+                        {openCommit === l.short_id && (
+                          <div className="git-commit-files">
+                            {files === undefined || files === "loading" ? (
+                              <div className="sidebar-hint">{t("git.commitLoading")}</div>
+                            ) : files === "error" ? (
+                              <div className="sidebar-hint">{t("git.commitLoadFail")}</div>
+                            ) : files.length === 0 ? (
+                              <div className="sidebar-hint">{t("git.commitNoFiles")}</div>
+                            ) : (
+                              files.map((f) => (
+                                <div
+                                  key={f.path}
+                                  className="git-commit-file"
+                                  role="button"
+                                  tabIndex={0}
+                                  title={`${f.path}（${CF_LABEL[f.status] ?? f.status}）\n${t("git.diffTitle")}`}
+                                  onClick={() => onOpenCommitFile(f.path, l.short_id)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                      e.preventDefault();
+                                      onOpenCommitFile(f.path, l.short_id);
+                                    }
+                                  }}
+                                >
+                                  <span className={`git-letter git-letter-cf-${f.status.toLowerCase()}`}>
+                                    {f.status}
+                                  </span>
+                                  <span className="git-commit-file-path">{f.path}</span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
                 ))}
               </div>
             )}

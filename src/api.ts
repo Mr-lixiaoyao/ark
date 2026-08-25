@@ -167,6 +167,25 @@ export const gitDiffFile = (path: string, file: string) =>
   invoke<GitGutterLine[]>("git_diff_file_cmd", { path, file });
 export const gitLog = (path: string, limit?: number) =>
   invoke<GitLogEntry[]>("git_log_cmd", { path, limit });
+
+export interface GitCommitFile {
+  /** 仓库根相对路径（重命名取新路径） */
+  path: string;
+  /** A=新增 D=删除 M=修改 R=重命名 */
+  status: string;
+}
+/** 提交修改的文件列表（与第一父提交 diff；id 支持短哈希等 git revision 语法） */
+export const gitCommitFiles = (path: string, id: string) =>
+  invoke<GitCommitFile[]>("git_commit_files_cmd", { path, id });
+
+export interface GitRevFile {
+  /** "text" | "binary" | "missing" */
+  kind: string;
+  text: string | null;
+}
+/** 文件在指定版本的内容（rev 支持 HEAD、提交哈希、"哈希^" 等） */
+export const gitFileAtRev = (path: string, file: string, rev: string) =>
+  invoke<GitRevFile>("git_file_at_rev_cmd", { path, file, rev });
 export const gitBranches = (path: string) => invoke<BranchInfo[]>("git_branches_cmd", { path });
 export const gitStage = (path: string, files: string[]) => invoke<string>("git_stage_cmd", { path, files });
 export const gitUnstage = (path: string, files: string[]) =>

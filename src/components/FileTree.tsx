@@ -447,6 +447,9 @@ export const FileTree = memo(function FileTree({
   // 加载完成重渲染后本 effect 重跑推进下一级），高亮并滚动到目标节点。
   // 项目外的文件（拖入/外部路径）不定位主树，由"外部文件"分组展示。
   const rootRef = useRef<HTMLDivElement | null>(null);
+  // 已定位过的 revealPath：childrenMap 变化（用户手动展开目录等）会重跑本 effect，
+  // 若不记录会导致树频繁"跳回"当前 tab 文件——只在 revealPath 变化（切 tab）时定位一次
+  const revealedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!revealPath) return;
     const inProject =
@@ -483,9 +486,14 @@ export const FileTree = memo(function FileTree({
       }
     }
     // 节点已在 DOM（祖先均已加载）时滚动到可见；否则等待下次加载完成重试。
-    // 限定在本组件根元素内查询，避免多窗口/搜索结果误匹配
+    // 限定在本组件根元素内查询，避免多窗口/搜索结果误匹配。
+    // revealedRef 命中（本路径已定位过）则跳过滚动：目录展开/加载只会重跑
+    // effect，不应再次拖拽视口；切回其他 tab 再切回来（路径变化）才会重新定位
     const el = rootRef.current?.querySelector(`[data-path="${CSS.escape(revealPath)}"]`);
-    el?.scrollIntoView({ block: "nearest" });
+    if (el && revealedRef.current !== revealPath) {
+      el.scrollIntoView({ block: "nearest" });
+      revealedRef.current = revealPath;
+    }
   }, [revealPath, projectPath, childrenMap, loadingDirs, loadDir, search]);
 
   // 点击/右键别处时关闭菜单

@@ -283,6 +283,8 @@ pub fn run() {
             git::git_file_at_head_cmd,
             git::git_diff_file_cmd,
             git::git_log_cmd,
+            git::git_commit_files_cmd,
+            git::git_file_at_rev_cmd,
             git::git_branches_cmd,
             git::git_stage_cmd,
             git::git_unstage_cmd,

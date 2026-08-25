@@ -1438,6 +1438,11 @@ body[data-platform="macos"] .title-bar {
 .git-gutter-deleted {
   background: #f85149;
 }
+/* 编辑器路径链接（IDEA 风格）：平时无装饰，按住 ⌘/Ctrl 悬停才出现下划线
+   （detected-link-active 由 Monaco 在触发键按下时套用，含手型与高亮色） */
+.monaco-editor .detected-link {
+  text-decoration: none;
+}
 .editor-host {
   flex: 1;
   min-height: 0;
@@ -2117,6 +2122,64 @@ body[data-platform="macos"] .title-bar {
 .git-log-meta {
   color: var(--fg-muted);
   flex: 0 0 auto;
+}
+
+/* 提交历史（Git 面板）：条目可点击展开，下挂该提交的文件列表 */
+.git-log-wrap .git-log-item {
+  align-items: center;
+  padding: 3px 6px 3px 4px;
+  margin: 0 4px;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.git-log-wrap .git-log-item:hover {
+  background: var(--bg-hover);
+}
+.git-commit-files {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 0 4px 26px;
+}
+.git-commit-file {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 6px 0 0;
+  border-radius: var(--radius);
+  cursor: pointer;
+  min-width: 0;
+}
+.git-commit-file:hover {
+  background: var(--bg-hover);
+}
+.git-commit-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color: var(--fg);
+  opacity: 0.85;
+}
+.git-commit-file:hover .git-commit-file-path {
+  color: var(--accent);
+  opacity: 1;
+}
+/* 提交文件状态字母：A=新增 D=删除 M=修改 R=重命名 */
+.git-letter-cf-a {
+  color: var(--green);
+}
+.git-letter-cf-d {
+  color: var(--red);
+}
+.git-letter-cf-m {
+  color: var(--orange);
+}
+.git-letter-cf-r {
+  color: var(--accent);
 }
 
 /* ---------- 项目总览（Codex 风格欢迎页） ---------- */

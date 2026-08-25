@@ -447,6 +447,73 @@ pub fn git_log(path: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
 }
 
 #[derive(Serialize, Clone, Debug)]
+pub struct GitCommitFile {
+    /// 仓库根相对路径（重命名取新路径）
+    pub path: String,
+    /// A=新增 D=删除 M=修改 R=重命名
+    pub status: String,
+}
+
+/// 提交修改的文件列表：与第一父提交做树对树 diff（根提交与空树比较）。
+/// id 支持 git revision 语法（短哈希、HEAD、"哈希^" 等）。
+pub fn commit_files(path: &str, id: &str) -> Result<Vec<GitCommitFile>, String> {
+    let repo = open(path)?;
+    let obj = repo.revparse_single(id).map_err(|e| e.to_string())?;
+    let commit = obj.peel_to_commit().map_err(|e| e.to_string())?;
+    let tree = commit.tree().map_err(|e| e.to_string())?;
+    let parent_tree = commit.parent(0).and_then(|p| p.tree()).ok();
+    let diff = repo
+        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for delta in diff.deltas() {
+        let status = match delta.status() {
+            git2::Delta::Added => "A",
+            git2::Delta::Deleted => "D",
+            git2::Delta::Renamed => "R",
+            _ => "M",
+        };
+        let p = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path());
+        let Some(p) = p else { continue };
+        out.push(GitCommitFile {
+            path: p.to_string_lossy().into_owned(),
+            status: status.into(),
+        });
+    }
+    Ok(out)
+}
+
+/// 文件在指定版本的内容（rev 支持 HEAD、提交哈希、"哈希^" 等）。
+/// 区分"不存在"与"二进制"：前端提交 diff 需要用空侧渲染新增/删除文件。
+#[derive(Serialize, Clone, Debug)]
+pub struct GitRevFile {
+    /// "text" | "binary" | "missing"
+    pub kind: String,
+    pub text: Option<String>,
+}
+
+pub fn file_at_rev(path: &str, file: &str, rev: &str) -> Result<GitRevFile, String> {
+    let repo = open(path)?;
+    let obj = repo.revparse_single(rev).map_err(|e| e.to_string())?;
+    let commit = obj.peel_to_commit().map_err(|e| e.to_string())?;
+    let tree = commit.tree().map_err(|e| e.to_string())?;
+    let Ok(entry) = tree.get_path(Path::new(file)) else {
+        return Ok(GitRevFile { kind: "missing".into(), text: None });
+    };
+    let blob = repo.find_blob(entry.id()).map_err(|e| e.to_string())?;
+    if blob.is_binary() {
+        return Ok(GitRevFile { kind: "binary".into(), text: None });
+    }
+    Ok(GitRevFile {
+        kind: "text".into(),
+        text: Some(String::from_utf8_lossy(blob.content()).into_owned()),
+    })
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct BranchInfo {
     pub name: String,
     pub current: bool,
@@ -517,6 +584,72 @@ pub fn behind_count(path: &str) -> Result<(Option<String>, usize, Option<String>
 /// 600s 过长：轮询 N 个项目串行时最坏 N×10min，取 120s 兼顾慢网络与可用性
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// 读取 macOS 系统代理配置（`scutil --proxy`）→ (http_proxy, https_proxy)。
+/// GUI 应用（Finder/Dock 启动）不继承 shell 的代理环境变量，git 直连远程会
+/// 失败/超时；这里读系统级配置补齐。每次网络操作前现读（不缓存）：
+/// 代理软件随时开关，缓存会拿到过期状态。
+#[cfg(target_os = "macos")]
+fn system_proxies() -> (Option<String>, Option<String>) {
+    let Ok(out) = Command::new("scutil").arg("--proxy").output() else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let val = |key: &str| -> Option<String> {
+        text.lines()
+            .find(|l| l.trim_start().starts_with(key))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let url = |enable: &str, host: &str, port: &str| -> Option<String> {
+        if val(enable).as_deref() != Some("1") {
+            return None;
+        }
+        Some(format!("http://{}:{}", val(host)?, val(port)?))
+    };
+    (
+        url("HTTPEnable", "HTTPProxy", "HTTPPort"),
+        url("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
+    )
+}
+
+/// 给 git 网络命令注入系统代理环境变量（push/pull/fetch/clone）。
+/// 显式设置的 http(s)_proxy 不覆盖（如从配置过代理的终端启动）；
+/// 注入时补 no_proxy 放行本机地址，避免本地远程（含测试用的本地 bare 仓库
+/// 走 localhost）被代理劫持。
+fn inject_proxy_env(cmd: &mut Command) {
+    #[cfg(target_os = "macos")]
+    {
+        let (http, https) = system_proxies();
+        let mut injected = false;
+        for (lower, upper, url) in [
+            ("http_proxy", "HTTP_PROXY", http),
+            ("https_proxy", "HTTPS_PROXY", https),
+        ] {
+            if url.is_none() {
+                continue;
+            }
+            // 显式环境变量优先
+            if std::env::var_os(lower).is_some() || std::env::var_os(upper).is_some() {
+                continue;
+            }
+            let url = url.expect("上面已过滤 None");
+            cmd.env(lower, &url).env(upper, &url);
+            injected = true;
+        }
+        if injected && std::env::var_os("no_proxy").is_none() && std::env::var_os("NO_PROXY").is_none()
+        {
+            cmd.env("no_proxy", "localhost,127.0.0.1,::1");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cmd;
+    }
+}
+
 fn git_cmd(path: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -570,6 +703,8 @@ fn git_cli(path: &str, args: &[&str]) -> Result<String, String> {
 /// 带超时的 git CLI：网络操作（push/pull/fetch）用，SSH 挂起时到点 kill 并报错
 fn git_cli_timeout(path: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = git_cmd(path, args);
+    // 网络操作注入系统代理（GUI 应用不继承 shell 代理变量）
+    inject_proxy_env(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     // git 成为新进程组首领：push/pull/fetch 会 spawn ssh 子进程，超时时必须杀整组，
     // 只杀 git 的话存活的 ssh 持有管道写端，reader 线程读不到 EOF 导致 join 永久挂起
@@ -1102,6 +1237,27 @@ pub async fn git_log_cmd(path: String, limit: Option<usize>) -> Result<Vec<GitLo
 }
 
 #[tauri::command]
+pub async fn git_commit_files_cmd(
+    path: String,
+    id: String,
+) -> Result<Vec<GitCommitFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || commit_files(&path, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_file_at_rev_cmd(
+    path: String,
+    file: String,
+    rev: String,
+) -> Result<GitRevFile, String> {
+    tauri::async_runtime::spawn_blocking(move || file_at_rev(&path, &file, &rev))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn git_branches_cmd(path: String) -> Result<Vec<BranchInfo>, String> {
     tauri::async_runtime::spawn_blocking(move || git_branches(&path))
         .await
@@ -1301,6 +1457,58 @@ mod tests {
         let head = file_at_head(&dir, "a.txt");
         assert_eq!(head.as_deref(), Some("hello"));
         assert!(file_at_head(&dir, "nope.txt").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_files_and_file_at_rev() {
+        let (dir, repo) = temp_repo();
+        let p = repo.workdir().unwrap();
+        std::fs::write(p.join("a.txt"), "v1").unwrap();
+        std::fs::write(p.join("del.txt"), "gone").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.add_path(Path::new("del.txt")).unwrap();
+        index.write().unwrap();
+        let sig = git2::Signature::now("t", "t@t").unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let init = repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+
+        // 第二次提交：改 a.txt、删 del.txt、新增 b.txt
+        std::fs::write(p.join("a.txt"), "v2").unwrap();
+        std::fs::remove_file(p.join("del.txt")).unwrap();
+        std::fs::write(p.join("b.txt"), "new").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.remove_path(Path::new("del.txt")).unwrap();
+        index.add_path(Path::new("b.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id2 = index.write_tree().unwrap();
+        let tree2 = repo.find_tree(tree_id2).unwrap();
+        let parent = repo.find_commit(init).unwrap();
+        let second = repo
+            .commit(Some("HEAD"), &sig, &sig, "second", &tree2, &[&parent])
+            .unwrap();
+
+        // 根提交：全部为新增
+        let root_files = commit_files(&dir, &init.to_string()).unwrap();
+        assert!(root_files.iter().any(|f| f.path == "a.txt" && f.status == "A"));
+        // 第二次提交：M/D 齐全（b.txt 为 A）
+        let files = commit_files(&dir, "HEAD").unwrap();
+        assert!(files.iter().any(|f| f.path == "a.txt" && f.status == "M"));
+        assert!(files.iter().any(|f| f.path == "del.txt" && f.status == "D"));
+        assert!(files.iter().any(|f| f.path == "b.txt" && f.status == "A"));
+        assert_eq!(files.len(), 3);
+
+        // 版本内容：HEAD 与 "短哈希^" 父提交语法
+        let short = second.to_string().chars().take(7).collect::<String>();
+        assert_eq!(file_at_rev(&dir, "a.txt", "HEAD").unwrap().text.as_deref(), Some("v2"));
+        assert_eq!(file_at_rev(&dir, "a.txt", &format!("{short}^")).unwrap().text.as_deref(), Some("v1"));
+        // 删除的文件在 HEAD 缺失、在父提交存在
+        assert_eq!(file_at_rev(&dir, "del.txt", "HEAD").unwrap().kind, "missing");
+        assert_eq!(file_at_rev(&dir, "del.txt", &format!("{short}^")).unwrap().text.as_deref(), Some("gone"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
