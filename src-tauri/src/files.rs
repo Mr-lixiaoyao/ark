@@ -48,6 +48,13 @@ pub struct IndexedFile {
     pub content: String,
 }
 
+#[derive(Serialize)]
+pub struct CodeDefinition {
+    pub abs_path: String,
+    pub line: usize,
+    pub column: usize,
+}
+
 // =====================================================================
 // 文件树懒加载（VSCode 式：展开目录时只读一层）
 // =====================================================================
@@ -340,7 +347,7 @@ pub async fn grep_files(
 fn is_indexable_src(path: &std::path::Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "java" | "kt" | "kts"
     )
 }
 
@@ -348,15 +355,15 @@ fn is_indexable_src(path: &std::path::Path) -> bool {
 fn is_skipped_dir(name: &str) -> bool {
     matches!(
         name,
-        "node_modules" | ".git" | "dist" | "build" | "target" | ".next" | "out" | "vendor" | "coverage"
+        "node_modules" | ".git" | ".idea" | ".gradle" | ".m2" | ".m2repo" | "dist" | "build" | "target" | ".next" | "out" | "vendor" | "coverage"
     )
 }
 
 const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_INDEX_TOTAL_BYTES: u64 = 24 * 1024 * 1024;
 
-/// 项目 TS/JS 源文件索引（带内容）：Monaco TS worker 以此为虚拟文件系统，
-/// 让打开文件能跨文件补全/跳转（仅含内容，不含 node_modules 等）。
+/// 项目源码索引：TS/JS 供 Monaco worker 跨文件解析，Java/Kotlin
+/// 供前端构建类与方法导航索引（不含依赖、构建产物等）。
 fn index_source_files_inner(root: &str, limit: usize) -> Result<Vec<IndexedFile>, String> {
     let root_path = PathBuf::from(root);
     if !root_path.is_dir() {
@@ -406,6 +413,73 @@ pub async fn index_source_files(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn symbol_at(line: &str, symbol: &str) -> Option<usize> {
+    line.match_indices(symbol).find_map(|(i, _)| {
+        let before = line[..i].chars().next_back();
+        let after = line[i + symbol.len()..].chars().next();
+        let ident = |c: Option<char>| c.is_some_and(|x| x.is_alphanumeric() || x == '_' || x == '$');
+        (!ident(before) && !ident(after)).then_some(i)
+    })
+}
+
+fn is_class_definition(line: &str, symbol: &str) -> Option<usize> {
+    ["class", "interface", "enum", "record", "object"].iter().find_map(|kind| {
+        let marker = format!("{kind} {symbol}");
+        line.find(&marker).map(|i| i + kind.len() + 1)
+    })
+}
+
+fn is_method_definition(line: &str, symbol: &str) -> Option<usize> {
+    let i = symbol_at(line, symbol)?;
+    if !line[i + symbol.len()..].trim_start().starts_with('(') {
+        return None;
+    }
+    let prefix = line[..i].trim();
+    let rejected = ["return", "throw", "new", "if", "for", "while", "switch", "when"];
+    if prefix.contains('=') || prefix.ends_with('.') || rejected.iter().any(|x| prefix == *x) {
+        return None;
+    }
+    // Java/Kotlin 声明在方法名前至少有返回类型、修饰符或 `fun`。
+    // 不能要求 prefix 自身包含空格：接口里常见的 `HealthCheckResult health();`
+    // 在 trim 后 prefix 只有一个返回类型单词。
+    (!prefix.is_empty() && !prefix.contains('(') && !prefix.contains(')')).then_some(i)
+}
+
+/// 大仓库按需定义查找：启动索引未覆盖目标时，只扫描类名对应的 Java/Kotlin 文件。
+fn find_code_definitions_inner(root: &str, symbol: &str, owner: Option<&str>, limit: usize) -> Result<Vec<CodeDefinition>, String> {
+    if symbol.is_empty() || !symbol.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+        return Ok(Vec::new());
+    }
+    let target = owner.unwrap_or(symbol);
+    let root_path = PathBuf::from(root);
+    let mut out = Vec::new();
+    for entry in walker_for(&root_path, None).build() {
+        if out.len() >= limit { break; }
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if !entry.file_type().is_some_and(|x| x.is_file()) || !matches!(path.extension().and_then(|x| x.to_str()), Some("java" | "kt" | "kts")) {
+            continue;
+        }
+        if path.file_stem().and_then(|x| x.to_str()) != Some(target) { continue; }
+        let Ok(content) = std::fs::read_to_string(path) else { continue };
+        for (line_no, line) in content.lines().enumerate() {
+            let column = if owner.is_some() { is_method_definition(line, symbol) } else { is_class_definition(line, symbol) };
+            if let Some(column) = column {
+                out.push(CodeDefinition { abs_path: path.to_string_lossy().into_owned(), line: line_no + 1, column: column + 1 });
+                if out.len() >= limit { break; }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn find_code_definitions(path: String, symbol: String, owner: Option<String>) -> Result<Vec<CodeDefinition>, String> {
+    tauri::async_runtime::spawn_blocking(move || find_code_definitions_inner(&path, &symbol, owner.as_deref(), 20))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 判别路径类型（拖放文件/文件夹打开用）："file" | "dir"
@@ -734,6 +808,34 @@ mod tests {
         assert!(is_tree_excluded_name("._README.md", false));
         assert!(!is_tree_excluded_name(".env", false));
         assert!(!is_tree_excluded_name(".vscode", true));
+    }
+
+    #[test]
+    fn code_navigation_indexes_jvm_sources_and_skips_build_dirs() {
+        let base = std::env::temp_dir().join(format!("ark-index-test-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("src/main/java/demo")).unwrap();
+        std::fs::create_dir_all(base.join("build/generated")).unwrap();
+        std::fs::write(
+            base.join("src/main/java/demo/UserService.java"),
+            "interface UserService {\n    HealthCheckResult health();\n    default void find() {}\n}",
+        )
+        .unwrap();
+        std::fs::write(base.join("src/main/java/demo/App.kt"), "class App { fun run() {} }").unwrap();
+        std::fs::write(base.join("build/generated/Noise.java"), "class Noise {}").unwrap();
+
+        let indexed = index_source_files_inner(base.to_str().unwrap(), 20).unwrap();
+        assert!(indexed.iter().any(|f| f.abs_path.ends_with("UserService.java")));
+        assert!(indexed.iter().any(|f| f.abs_path.ends_with("App.kt")));
+        assert!(!indexed.iter().any(|f| f.abs_path.ends_with("Noise.java")));
+        let class_defs = find_code_definitions_inner(base.to_str().unwrap(), "UserService", None, 10).unwrap();
+        let method_defs = find_code_definitions_inner(base.to_str().unwrap(), "find", Some("UserService"), 10).unwrap();
+        let interface_method_defs =
+            find_code_definitions_inner(base.to_str().unwrap(), "health", Some("UserService"), 10).unwrap();
+        assert_eq!(class_defs.len(), 1);
+        assert_eq!(method_defs.len(), 1);
+        assert_eq!(interface_method_defs.len(), 1);
+        assert!(is_method_definition("return health();", "health").is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

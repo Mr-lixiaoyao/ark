@@ -3,6 +3,7 @@ mod clipboard;
 mod files;
 mod git;
 mod logger;
+mod lsp;
 mod menu;
 mod odoc_trampoline;
 mod poller;
@@ -101,6 +102,7 @@ pub fn run() {
                 next_id: std::sync::Mutex::new(1),
                 sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             });
+            app.manage(lsp::LspState::new(handle.clone()));
 
             // macOS 应用菜单栏（关于 / 设置 / 编辑 / 窗口等标准项）
             app.set_menu(menu::build(app.handle())?)?;
@@ -264,6 +266,13 @@ pub fn run() {
             files::search_files,
             files::grep_files,
             files::index_source_files,
+            files::find_code_definitions,
+            lsp::lsp_detect,
+            lsp::lsp_start,
+            lsp::lsp_request,
+            lsp::lsp_notify,
+            lsp::lsp_stop,
+            lsp::lsp_cleanup_idle,
             files::path_type,
             files::read_file,
             files::read_file_binary,
@@ -285,6 +294,8 @@ pub fn run() {
             git::git_log_cmd,
             git::git_commit_files_cmd,
             git::git_file_at_rev_cmd,
+            git::git_merge_cmd,
+            git::git_rebase_cmd,
             git::git_branches_cmd,
             git::git_stage_cmd,
             git::git_unstage_cmd,
@@ -632,6 +643,9 @@ fn app_close(window: tauri::WebviewWindow) {
     if app.webview_windows().len() <= 1 {
         if let Some(term) = app.try_state::<terminal::TerminalState>() {
             terminal::kill_all(&term);
+        }
+        if let Some(lsp) = app.try_state::<lsp::LspState>() {
+            lsp::kill_all(&lsp);
         }
     }
     let _ = window.destroy();

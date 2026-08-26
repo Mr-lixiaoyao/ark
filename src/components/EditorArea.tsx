@@ -4,6 +4,7 @@ import * as monaco from "monaco-editor";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import "../monaco-setup";
 import { configureEditorLinks, setModelPath } from "../editor-links";
+import { attachLspModel, notifyLspSaved, registerLspClient } from "../lsp-client";
 import { gitDiffFile, listDir, type TreeNode } from "../api";
 import { langForPath } from "../lang";
 import { useT } from "../i18n";
@@ -218,6 +219,15 @@ const FilePane = memo(function FilePane({
     if (ed && !isDiff(ed) && ed.getValue() !== content) ed.setValue(content);
   }, [content, reloadToken]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (gitVersion === 0) return;
+    const ed = editors.get(tabId);
+    if (ed && !isDiff(ed)) {
+      const model = ed.getModel();
+      if (model) notifyLspSaved(model);
+    }
+  }, [gitVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // 行内 git 改动标记：mount 与保存（gitVersion 自增）后重新拉 diff 刷新左侧 gutter
   useEffect(() => {
     if (!projectRoot || gitVersion === 0) return;
@@ -260,6 +270,7 @@ const FilePane = memo(function FilePane({
   return (
     <Editor
       height="100%"
+      path={monaco.Uri.file(path).toString()}
       theme={theme === "dark" ? "vs-dark" : "light"}
       language={langForPath(path)}
       defaultValue={initial}
@@ -268,6 +279,13 @@ const FilePane = memo(function FilePane({
         editors.set(tabId, editor);
         // 路径跳转：model → 文件路径（相对路径以当前文件目录为首选解析基址）
         setModelPath(editor.getModel(), path);
+        const lsp = editor.getModel()
+          ? attachLspModel(editor.getModel()!, projectRoot, langForPath(path))
+          : null;
+        if (lsp) {
+          const current = (editor as unknown as { __disposables?: monaco.IDisposable[] }).__disposables ?? [];
+          (editor as unknown as { __disposables?: monaco.IDisposable[] }).__disposables = [...current, lsp];
+        }
         // addCommand 返回命令 id（string），命令随编辑器实例销毁，无需手动释放
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
           onSave(tabId, editor.getValue());
@@ -390,6 +408,7 @@ export function EditorArea({
   onToast,
 }: Props) {
   const t = useT();
+  useEffect(() => registerLspClient(), []);
   const active = tabs.find((t) => t.tabId === activeTabId) ?? null;
   // 每个 tab 一个编辑器实例：常驻挂载（非活动 display:none），保留光标/滚动/撤销栈
   const editors = useRef<Map<string, EditorInstance>>(new Map());
@@ -577,15 +596,21 @@ export function EditorArea({
   // 搜索结果/大纲跳行：定位到指定行并居中（key 变化触发；文件标签 tabId 即路径）
   useEffect(() => {
     if (!revealRequest) return;
-    const ed = editors.current.get(revealRequest.path);
-    if (!ed) return;
-    const target = isDiff(ed) ? ed.getModifiedEditor() : ed;
-    const model = target.getModel();
-    if (!model) return;
-    const line = Math.max(1, Math.min(revealRequest.line, model.getLineCount()));
-    target.setPosition({ lineNumber: line, column: 1 });
-    target.revealLineInCenter(line);
-    target.focus();
+    // 跨文件跳转时目标编辑器上一帧仍可能处于 display:none，尺寸为 0；
+    // 此时立即 reveal 只会移动光标，不会滚动视口。等标签显示后先 layout 再居中。
+    const id = requestAnimationFrame(() => {
+      const ed = editors.current.get(revealRequest.path);
+      if (!ed) return;
+      const target = isDiff(ed) ? ed.getModifiedEditor() : ed;
+      const model = target.getModel();
+      if (!model) return;
+      target.layout();
+      const line = Math.max(1, Math.min(revealRequest.line, model.getLineCount()));
+      target.setPosition({ lineNumber: line, column: 1 });
+      target.revealLineInCenter(line);
+      target.focus();
+    });
+    return () => cancelAnimationFrame(id);
   }, [revealRequest]);
 
   // 关闭的标签：dispose 编辑器实例（重量级对象，不释放会内存泄漏）并清理 diff 缓存。

@@ -9,6 +9,9 @@ import {
   gitDiscard,
   gitFetch,
   gitLog,
+  gitMerge,
+  gitRebase,
+  gitBranches,
   gitPull,
   gitPush,
   gitPushUpstream,
@@ -89,6 +92,12 @@ const CheckIcon = () => (
     <path d="M3 8.5 6.5 12 13 4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
+const CopyIcon = () => (
+  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="5" y="5" width="8" height="8" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+    <path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5" stroke="currentColor" strokeWidth="1.4" />
+  </svg>
+);
 /** 转圈指示器：CSS 无限旋转，配合 .spin-icon */
 const SpinIcon = ({ size = 13 }: { size?: number }) => (
   <svg className="spin-icon" width={size} height={size} viewBox="0 0 24 24" {...stroke} aria-hidden="true">
@@ -124,6 +133,7 @@ const BUSY_KEYS: { key: string; label: string }[] = [
   { key: "unstage", label: "git.busyStage" },
   { key: "discard", label: "git.busyDiscard" },
   { key: "branch", label: "git.busyBranch" },
+  { key: "merge", label: "git.busyMerge" },
   { key: "undo", label: "git.busyUndo" },
   { key: "ai", label: "git.busyAi" },
   { key: "remote", label: "git.busyRemote" },
@@ -223,6 +233,114 @@ const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard 
   );
 });
 
+type GraphLane = { id: string; color: number };
+type GraphSegment = { from: number; to: number; color: number; commit?: boolean };
+type GraphRow = {
+  lane: number;
+  color: number;
+  incoming: GraphSegment[];
+  outgoing: GraphSegment[];
+  laneCount: number;
+  merge: boolean;
+};
+
+const GRAPH_COLOR_COUNT = 6;
+
+/**
+ * 根据父提交关系构造与 VS Code Git Graph 相同语义的轨道：
+ * 第一父提交延续当前颜色，额外父提交生成新轨道；已存在的轨道则绘制汇合曲线。
+ */
+function buildCommitGraph(entries: GitLogEntry[]): { rows: GraphRow[]; laneCount: number } {
+  let lanes: GraphLane[] = [];
+  let nextColor = 0;
+  let maxLanes = 1;
+  const takeColor = () => {
+    const used = new Set(lanes.map((lane) => lane.color));
+    for (let offset = 0; offset < GRAPH_COLOR_COUNT; offset += 1) {
+      const candidate = (nextColor + offset) % GRAPH_COLOR_COUNT;
+      if (!used.has(candidate)) {
+        nextColor = (candidate + 1) % GRAPH_COLOR_COUNT;
+        return candidate;
+      }
+    }
+    const candidate = nextColor;
+    nextColor = (nextColor + 1) % GRAPH_COLOR_COUNT;
+    return candidate;
+  };
+
+  const rows = entries.map((entry) => {
+    let commitLane = lanes.findIndex((lane) => lane.id === entry.id);
+    if (commitLane < 0) {
+      lanes.unshift({ id: entry.id, color: takeColor() });
+      commitLane = 0;
+    }
+    const before = lanes.map((lane) => ({ ...lane }));
+    const current = before[commitLane];
+    const after = before.filter((_, index) => index !== commitLane);
+
+    entry.parents.forEach((parent, parentIndex) => {
+      if (after.some((lane) => lane.id === parent)) return;
+      const target = Math.min(commitLane + parentIndex, after.length);
+      after.splice(target, 0, {
+        id: parent,
+        color: parentIndex === 0 ? current.color : takeColor(),
+      });
+    });
+
+    const incoming: GraphSegment[] = before
+      .map((lane, from) => {
+        if (from === commitLane) return null;
+        const to = after.findIndex((next) => next.id === lane.id);
+        return to < 0 ? null : { from, to, color: lane.color };
+      })
+      .filter((segment): segment is GraphSegment => segment !== null);
+    const outgoing: GraphSegment[] = entry.parents.flatMap((parent) => {
+      const to = after.findIndex((lane) => lane.id === parent);
+      if (to < 0) return [];
+      return [{ from: commitLane, to, color: after[to].color, commit: true }];
+    });
+
+    lanes = after;
+    maxLanes = Math.max(maxLanes, before.length, after.length);
+    return {
+      lane: commitLane,
+      color: current.color,
+      incoming,
+      outgoing,
+      laneCount: Math.max(before.length, after.length, 1),
+      merge: entry.parents.length > 1,
+    };
+  });
+  return { rows, laneCount: maxLanes };
+}
+
+const graphX = (lane: number) => 8 + lane * 11;
+
+function GitGraphCell({ row, width }: { row: GraphRow; width: number }) {
+  const nodeX = graphX(row.lane);
+  return (
+    <svg className="git-graph-cell" width={width} height="24" viewBox={`0 0 ${width} 24`} aria-hidden="true">
+      {row.incoming.map((segment, index) => (
+        <path
+          key={`in-${index}`}
+          className={`git-graph-line c${segment.color}`}
+          d={`M ${graphX(segment.from)} 0 C ${graphX(segment.from)} 7, ${graphX(segment.to)} 17, ${graphX(segment.to)} 24`}
+        />
+      ))}
+      <path className={`git-graph-line c${row.color}`} d={`M ${nodeX} 0 L ${nodeX} 12`} />
+      {row.outgoing.map((segment, index) => (
+        <path
+          key={`out-${index}`}
+          className={`git-graph-line c${segment.color}`}
+          d={`M ${nodeX} 12 C ${nodeX} 16, ${graphX(segment.to)} 18, ${graphX(segment.to)} 24`}
+        />
+      ))}
+      <circle className={`git-graph-node-ring c${row.color}`} cx={nodeX} cy="12" r={row.merge ? 4.5 : 4} />
+      <circle className={`git-graph-node c${row.color}`} cx={nodeX} cy="12" r={row.merge ? 2 : 2.4} />
+    </svg>
+  );
+}
+
 export const GitPanel = memo(function GitPanel({
   project,
   repos,
@@ -246,8 +364,15 @@ export const GitPanel = memo(function GitPanel({
   const autoGrowMessage = useCallback(() => {
     const el = msgRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${el.scrollHeight}px`;
+    // 空内容（只显示 placeholder）始终保持一行；真正输入内容后才按内容增高。
+    el.style.height = "30px";
+    if (!el.value) {
+      el.style.overflowY = "hidden";
+      return;
+    }
+    const nextHeight = Math.min(el.scrollHeight, 160);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > 160 ? "auto" : "hidden";
   }, []);
   useEffect(() => {
     autoGrowMessage();
@@ -264,8 +389,8 @@ export const GitPanel = memo(function GitPanel({
     busyRef.current = v;
     setBusy(v);
   };
-  // 分组折叠状态（暂存/更改/最近提交/远程仓库），默认全部展开
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  // 最近提交不是高频操作：默认收起；暂存、更改和远程仓库仍默认展开。
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ log: true });
   const groupOpen = (key: string) => !collapsed[key];
   const toggleGroup = (key: string) => setCollapsed((c) => ({ ...c, [key]: !c[key] }));
 
@@ -314,23 +439,18 @@ export const GitPanel = memo(function GitPanel({
   }, [projectPath, isGit, onToast]);
 
   // 最近提交：常驻展示，随操作自动刷新（失败静默——非 git 目录等场景）
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  useEffect(() => {
-    // 每分钟走秒：驱动相对时间（"3 分钟前"）随时间推移更新
-    const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 60_000);
-    return () => clearInterval(id);
-  }, []);
   const loadLogs = useCallback(async () => {
     if (!projectPath || !isGit) return;
     try {
-      setLogs(await gitLog(projectPath, 30));
+      setLogs(await gitLog(projectPath, 60));
     } catch {
       // 读失败保持旧列表（或 null）：历史只是辅助信息，不打扰用户
     }
   }, [projectPath, isGit]);
+  const commitGraph = useMemo(() => buildCommitGraph(logs ?? []), [logs]);
 
   // ===== 提交历史展开：点击某条提交 → 懒加载它修改的文件列表 =====
-  // 展开的提交（short_id）；文件列表按提交缓存（"loading"/"error"/数据）
+  // 展开的提交（完整 id）；文件列表按提交缓存（"loading"/"error"/数据）
   const [openCommit, setOpenCommit] = useState<string | null>(null);
   const [commitFiles, setCommitFiles] = useState<Record<string, GitCommitFile[] | "loading" | "error">>({});
   const toggleCommit = useCallback((id: string) => {
@@ -737,24 +857,53 @@ export const GitPanel = memo(function GitPanel({
     }
   };
 
+  /// 集成分支：选择 Merge 或 Rebase，再选择另一条本地分支。
+  /// 冲突时后端保留 Git 操作状态，刷新后由变更列表引导继续处理。
+  const doMergeBranch = async () => {
+    if (!project) return;
+    setMenuOpen(false);
+    let branches: { name: string; current: boolean; remote: boolean }[] = [];
+    try {
+      branches = await gitBranches(project.path);
+    } catch (e) {
+      onToast(String(e));
+      return;
+    }
+    const candidates = branches.filter((b) => !b.remote && !b.current).map((b) => b.name);
+    if (candidates.length === 0) {
+      onToast(t("git.mergeNoCandidates"));
+      return;
+    }
+    const mergeLabel = t("git.strategyMerge");
+    const rebaseLabel = t("git.strategyRebase");
+    const vals = await ask({
+      title: t("git.integratePrompt", { branch: status?.branch ?? "" }),
+      fields: [
+        { label: t("git.strategyLabel"), options: [mergeLabel, rebaseLabel] },
+        { label: t("git.mergeBranchLabel"), options: candidates },
+      ],
+    });
+    const strategy = vals?.[0] === rebaseLabel ? "rebase" : "merge";
+    const branch = vals?.[1]?.trim();
+    if (!branch) return;
+    try {
+      setBusyBoth("merge");
+      const out = strategy === "rebase"
+        ? await gitRebase(project.path, branch)
+        : await gitMerge(project.path, branch);
+      onToast(`${t(strategy === "rebase" ? "git.rebaseDone" : "git.mergeDone", { branch })}${out ? `：${out}` : ""}`);
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      await refreshAll();
+      setBusyBoth(null);
+    }
+  };
+
   const staged = status?.files.filter((f) => f.staged) ?? [];
   const unstaged = status?.files.filter((f) => !f.staged) ?? [];
   // 有任意变更即可点击提交（无暂存时走自动暂存确认），完全无变更才禁用
   const canCommit = staged.length > 0 || unstaged.length > 0;
-
-  /// 相对时间（提交历史用）：跟随 nowSec 每分钟刷新
-  const relTime = useCallback(
-    (ts: number): string => {
-      const diff = Math.max(0, nowSec - ts);
-      if (diff < 60) return t("git.timeNow");
-      if (diff < 3600) return t("git.timeMin", { n: Math.floor(diff / 60) });
-      if (diff < 86400) return t("git.timeHour", { n: Math.floor(diff / 3600) });
-      if (diff < 86400 * 30) return t("git.timeDay", { n: Math.floor(diff / 86400) });
-      if (diff < 86400 * 365) return t("git.timeMonth", { n: Math.floor(diff / (86400 * 30)) });
-      return new Date(ts * 1000).toLocaleDateString();
-    },
-    [t, nowSec],
-  );
 
   /// 提交历史文件行的状态字母 → 文案（tooltip 用，与变更列表同款翻译）
   const CF_LABEL: Record<string, string> = {
@@ -846,6 +995,9 @@ export const GitPanel = memo(function GitPanel({
                 <button className="gv-menu-item" disabled={busy !== null} onClick={() => void doCreateBranch()}>
                   {t("git.newBranch")}
                 </button>
+                <button className="gv-menu-item" disabled={busy !== null} onClick={() => void doMergeBranch()}>
+                  {t("git.mergeBranch")}
+                </button>
                 <button className="gv-menu-item" disabled={busy !== null} onClick={() => void doRenameBranch()}>
                   {t("git.renameBranch")}
                 </button>
@@ -884,10 +1036,15 @@ export const GitPanel = memo(function GitPanel({
       <div className="gv-commit">
         <div className="gv-commit-box">
           <div className="gv-commit-msg-row">
+            {!commitMsg && (
+              <span className="git-commit-placeholder" aria-hidden="true">
+                {t("git.commitPlaceholder", { branch: status?.branch ?? "main" })}
+              </span>
+            )}
             <textarea
               ref={msgRef}
               rows={1}
-              className="git-commit-msg"
+              className={`git-commit-msg ${commitMsg ? "has-value" : "is-empty"}`}
               placeholder={t("git.commitPlaceholder", { branch: status?.branch ?? "main" })}
               value={commitMsg}
               onChange={(e) => {
@@ -1037,32 +1194,70 @@ export const GitPanel = memo(function GitPanel({
                 {groupOpen("log") && (logs.length === 0 ? (
                   <div className="sidebar-hint">{t("git.noCommits")}</div>
                 ) : (
-                  logs.map((l) => {
-                    const files = commitFiles[l.short_id];
+                  logs.map((l, index) => {
+                    const files = commitFiles[l.id];
+                    const graphRow = commitGraph.rows[index];
+                    // 只为当前行实际存在的轨道预留宽度。此前使用整段历史的
+                    // 最大轨道数，导致普通单线提交与标题之间也留下大块空白。
+                    const graphWidth = Math.min(76, 10 + (graphRow?.laneCount ?? 1) * 11);
+                    const [subject = l.short_id, ...bodyLines] = l.message.split("\n");
+                    const body = bodyLines.join("\n").trim();
                     return (
-                      <div key={l.short_id} className="git-log-wrap">
+                      <div key={l.id} className={`git-log-wrap ${openCommit === l.id ? "open" : ""}`}>
                         <div
                           className="git-log-item"
                           role="button"
                           tabIndex={0}
                           title={`${l.message}\n${l.author} · ${new Date(l.time * 1000).toLocaleString()}\n${t("git.commitExpand")}`}
-                          onClick={() => toggleCommit(l.short_id)}
+                          onClick={() => toggleCommit(l.id)}
                           onKeyDown={(e) => {
                             if (e.key === "Enter" || e.key === " ") {
                               e.preventDefault();
-                              toggleCommit(l.short_id);
+                              toggleCommit(l.id);
                             }
                           }}
                         >
-                          <Chevron open={openCommit === l.short_id} size={11} />
-                          <span className="git-log-id">{l.short_id}</span>
-                          <span className="git-log-msg">{l.message.split("\n")[0]}</span>
-                          <span className="git-log-meta">
-                            {l.author} · {relTime(l.time)}
+                          {graphRow && <GitGraphCell row={graphRow} width={graphWidth} />}
+                          <span className="git-log-content">
+                            <span className="git-log-subject-row">
+                              <span className="git-log-msg">{subject}</span>
+                              {l.refs.map((ref) => (
+                                <span key={`${ref.kind}-${ref.name}`} className={`git-ref-label ${ref.kind}`} title={ref.name}>
+                                  {ref.kind === "head" && <span className="git-ref-head-dot" />}
+                                  {ref.name}
+                                </span>
+                              ))}
+                              <span className="git-log-author">{l.author || t("git.unknownAuthor")}</span>
+                              {l.parents.length > 1 && <span className="git-merge-mark">{t("git.mergeCommit")}</span>}
+                            </span>
                           </span>
+                          <Chevron open={openCommit === l.id} size={11} />
                         </div>
-                        {openCommit === l.short_id && (
-                          <div className="git-commit-files">
+                        {openCommit === l.id && (
+                          <div className="git-commit-detail" style={{ marginLeft: graphWidth + 8 }}>
+                            <div className="git-commit-identity">
+                              {l.author || t("git.unknownAuthor")} · {new Date(l.time * 1000).toLocaleString()}
+                            </div>
+                            {body && <div className="git-commit-body">{body}</div>}
+                            <div className="git-commit-summary">
+                              <span>{t("git.commitChanged", { n: l.changed_files })}</span>
+                              <span className="git-stat-add">+{l.additions}</span>
+                              <span className="git-stat-del">−{l.deletions}</span>
+                              <button
+                                className="git-hash-copy"
+                                title={t("git.copyHash")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void navigator.clipboard.writeText(l.id)
+                                    .then(() => onToast(t("git.hashCopied")))
+                                    .catch(() => onToast(t("tab.copyFailed")));
+                                }}
+                              >
+                                <span>{l.short_id}</span>
+                                <CopyIcon />
+                              </button>
+                            </div>
+                            <div className="git-commit-files">
                             {files === undefined || files === "loading" ? (
                               <div className="sidebar-hint">{t("git.commitLoading")}</div>
                             ) : files === "error" ? (
@@ -1092,6 +1287,7 @@ export const GitPanel = memo(function GitPanel({
                                 </div>
                               ))
                             )}
+                            </div>
                           </div>
                         )}
                       </div>

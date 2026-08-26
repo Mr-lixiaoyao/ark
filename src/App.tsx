@@ -72,6 +72,7 @@ const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: 
   tabSize: { key: "editor_tab_size", ser: (v) => String(v) },
   minimap: { key: "editor_minimap", ser: (v) => (v ? "1" : "0") },
   wordWrap: { key: "editor_word_wrap", ser: (v) => (v ? "1" : "0") },
+  lspMode: { key: "editor_lsp_mode", ser: (v) => String(v) },
   sidebarCollapsed: { key: "sidebar_collapsed", ser: (v) => (v ? "1" : "0") },
   sidebarWidth: { key: "sidebar_width", ser: (v) => String(v) },
   panelHeight: { key: "panel_height", ser: (v) => String(v) },
@@ -167,6 +168,28 @@ export default function App() {
   // 保留 selected 作为“活动工作区”，避免各操作模块误跟随总览选择。
   const selected = projects.find((p) => p.id === activeProjectId) ?? null;
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
+  const lspProjectRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    void import("./lsp-client").then((lsp) => lsp.configureLspMode(settings.lspMode));
+  }, [settings.lspMode]);
+
+  useEffect(() => {
+    if (settings.lspMode !== "balanced") return;
+    const id = setInterval(() => {
+      void import("./lsp-client").then((lsp) => lsp.cleanupIdleLsp());
+    }, 60_000);
+    return () => clearInterval(id);
+  }, [settings.lspMode]);
+
+  useEffect(() => {
+    const next = selected?.path ?? null;
+    const previous = lspProjectRef.current;
+    lspProjectRef.current = next;
+    if (previous && previous !== next) {
+      void import("./lsp-client").then((lsp) => lsp.stopProjectLsp(previous));
+    }
+  }, [selected?.path]);
 
   // 文件树自动定位：当前激活 tab 的文件路径（file/diff 均为绝对路径）
   const revealPath =
@@ -654,7 +677,7 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [list, theme, lang, poll, badge, fontSize, tabSize, minimap, wordWrap, collapsed, aiBaseUrl, aiModel] =
+        const [list, theme, lang, poll, badge, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed, aiBaseUrl, aiModel] =
           await Promise.all([
             listProjects(),
             getSetting("theme"),
@@ -665,6 +688,7 @@ export default function App() {
             getSetting("editor_tab_size"),
             getSetting("editor_minimap"),
             getSetting("editor_word_wrap"),
+            getSetting("editor_lsp_mode"),
             getSetting("sidebar_collapsed"),
             getSetting("ai_base_url"),
             getSetting("ai_model"),
@@ -706,6 +730,7 @@ export default function App() {
         if (Number.isFinite(ts) && ts >= 1 && ts <= 8) next.tabSize = ts;
         if (minimap !== null) next.minimap = minimap === "1";
         if (wordWrap !== null) next.wordWrap = wordWrap === "1";
+        if (lspMode === "off" || lspMode === "balanced" || lspMode === "full") next.lspMode = lspMode;
         if (collapsed !== null) next.sidebarCollapsed = collapsed === "1";
         if (typeof aiBaseUrl === "string" && aiBaseUrl.trim()) next.aiBaseUrl = aiBaseUrl;
         if (typeof aiApiKey === "string") next.aiApiKey = aiApiKey;
@@ -1938,6 +1963,7 @@ export default function App() {
         project={gitProject}
         cursor={cursor}
         language={activeTab && activeTab.kind === "file" ? langForPath(activeTab.path) : null}
+        lspRoot={selected?.path ?? null}
         indent={`${settings.tabSize}`}
         onToast={showToast}
         onGitChanged={handleGitChanged}

@@ -4,6 +4,7 @@ import { Select } from "./Select";
 import { useT, type Lang } from "../i18n";
 
 export type Theme = "light" | "dark" | "system";
+export type LspMode = "off" | "balanced" | "full";
 
 export interface AppSettings {
   theme: Theme;
@@ -15,6 +16,8 @@ export interface AppSettings {
   tabSize: number;
   minimap: boolean;
   wordWrap: boolean;
+  /** 语言服务：off=关闭，balanced=按需启动，full=打开文件即启动 */
+  lspMode: LspMode;
   sidebarCollapsed: boolean;
   /** 侧栏宽度 px（可拖拽调整，持久化；折叠态不适用） */
   sidebarWidth: number;
@@ -35,6 +38,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   tabSize: 2,
   minimap: true,
   wordWrap: false,
+  lspMode: "balanced",
   sidebarCollapsed: false,
   sidebarWidth: 264,
   panelHeight: 300,
@@ -253,6 +257,21 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
                 label={t("set.wordWrap")}
               />
             </div>
+            <div className="modal-row">
+              <span className="modal-label">{t("set.lspMode")}</span>
+              <div className="segmented">
+                {(["off", "balanced", "full"] as const).map((value) => (
+                  <button
+                    key={value}
+                    className={`segmented-item ${settings.lspMode === value ? "active" : ""}`}
+                    onClick={() => onChange({ lspMode: value })}
+                  >
+                    {t(`set.lsp.${value}`)}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="modal-hint">{t("set.lspHint")}</div>
           </div>
 
           <div className="modal-section">

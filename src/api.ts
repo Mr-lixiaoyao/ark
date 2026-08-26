@@ -39,6 +39,29 @@ export interface IndexedFile {
   content: string;
 }
 
+export interface CodeDefinition {
+  abs_path: string;
+  line: number;
+  column: number;
+}
+
+export interface LspServerInfo {
+  id: string;
+  name: string;
+  languages: string[];
+  installed: boolean;
+  path: string | null;
+  running: boolean;
+  root: string | null;
+  status: "starting" | "ready" | "stopped" | string;
+}
+
+export interface LspStartResult {
+  server: string;
+  status: string;
+  capabilities: Record<string, unknown>;
+}
+
 export interface FileContent {
   binary: boolean;
   content: string;
@@ -63,10 +86,16 @@ export interface GitStatus {
 }
 
 export interface GitLogEntry {
+  id: string;
   short_id: string;
   message: string;
   author: string;
   time: number;
+  parents: string[];
+  refs: Array<{ name: string; kind: "head" | "local" | "remote" | "tag" | string }>;
+  changed_files: number;
+  additions: number;
+  deletions: number;
 }
 
 export interface BranchInfo {
@@ -121,9 +150,22 @@ export const searchFiles = (path: string, query: string, limit?: number) =>
 /** 全局内容搜索（⌘⇧F）：返回命中行列表，按路径+行号排序 */
 export const grepFiles = (path: string, query: string, limit?: number) =>
   invoke<GrepMatch[]>("grep_files", { path, query, limit });
-/** 项目 TS/JS 源文件索引（带内容，供 Monaco TS worker 跨文件解析） */
+/** 项目源文件索引（TS/JS worker + Java/Kotlin 类与方法导航） */
 export const indexSourceFiles = (path: string, limit?: number) =>
   invoke<IndexedFile[]>("index_source_files", { path, limit });
+/** 大仓库按需查找 Java/Kotlin 类或指定类中的方法定义 */
+export const findCodeDefinitions = (path: string, symbol: string, owner?: string) =>
+  invoke<CodeDefinition[]>("find_code_definitions", { path, symbol, owner: owner ?? null });
+export const lspDetect = () => invoke<LspServerInfo[]>("lsp_detect");
+export const lspStart = (root: string, language: string) =>
+  invoke<LspStartResult>("lsp_start", { root, language });
+export const lspRequest = <T>(root: string, language: string, method: string, params: unknown) =>
+  invoke<T>("lsp_request", { root, language, method, params });
+export const lspNotify = (root: string, language: string, method: string, params: unknown) =>
+  invoke<void>("lsp_notify", { root, language, method, params });
+export const lspStop = (root: string) => invoke<void>("lsp_stop", { root });
+export const lspCleanupIdle = (maxIdleSecs?: number) =>
+  invoke<number>("lsp_cleanup_idle", { maxIdleSecs: maxIdleSecs ?? null });
 export const readFile = (path: string) => invoke<FileContent>("read_file", { path });
 /** 读取文件原始字节（docx/xlsx/pptx 预览用）：命令返回 tauri::ipc::Response，resolve 为 ArrayBuffer */
 export const readFileBinary = (path: string) => invoke<ArrayBuffer>("read_file_binary", { path });
@@ -205,6 +247,12 @@ export const gitCreateBranch = (path: string, name: string) =>
   invoke<string>("git_create_branch_cmd", { path, name });
 export const gitDeleteBranch = (path: string, name: string) =>
   invoke<string>("git_delete_branch_cmd", { path, name });
+/** 合并分支到当前分支（工作区须干净；冲突时报错并保留冲突状态） */
+export const gitMerge = (path: string, branch: string) =>
+  invoke<string>("git_merge_cmd", { path, branch });
+/** 将当前分支变基到目标分支之上（工作区须干净） */
+export const gitRebase = (path: string, branch: string) =>
+  invoke<string>("git_rebase_cmd", { path, branch });
 export const gitUndoCommit = (path: string) => invoke<string>("git_undo_commit_cmd", { path });
 export const gitFetch = (path: string) => invoke<string>("git_fetch_cmd", { path });
 /** 克隆仓库：dest 为父目录，仓库子目录按地址自动命名；返回克隆出的仓库路径 */

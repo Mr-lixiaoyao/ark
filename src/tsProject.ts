@@ -1,6 +1,7 @@
 import * as monaco from "monaco-editor";
 import "./monaco-setup";
 import { indexSourceFiles } from "./api";
+import { clearProjectNavigationIndex, setProjectNavigationIndex } from "./project-navigation";
 
 /** 用 file:// URI 注册的索引 model 的 URI scheme（与标签页 inmemory:// URI 区分） */
 const INDEX_SCHEME = "file";
@@ -33,22 +34,22 @@ export function setupTsDefaults() {
 
 let lastRoot: string | null = null;
 
-/** 清理上一个项目的索引 model（file:// scheme 且以 root 为前缀） */
+/** 清理上一个项目未被编辑器占用的索引 model；已打开标签保留自己的 model。 */
 export function clearIndex(): void {
+  clearProjectNavigationIndex();
   if (!lastRoot) return;
   const root = lastRoot;
   lastRoot = null;
   for (const m of monaco.editor.getModels()) {
-    if (m.uri.scheme === INDEX_SCHEME && m.uri.path.startsWith(root + "/")) {
+    if (m.uri.scheme === INDEX_SCHEME && m.uri.path.startsWith(root + "/") && !m.isAttachedToEditor()) {
       m.dispose();
     }
   }
 }
 
 /**
- * 项目级 TS/JS 智能提示：把项目源文件注册为只读 Monaco model，
- * TS worker 据此解析跨文件 import（补全/跳转）。同 URI 已存在（用户打开过的标签）
- * 时跳过；项目切换先 clearIndex。
+ * 项目级代码导航：TS/JS 文件注册为 Monaco model 供 worker 解析 import；
+ * Java/Kotlin 文件构建轻量类与成员方法索引。项目切换先 clearIndex。
  */
 export async function indexProject(root: string): Promise<void> {
   if (!lastRoot) {
@@ -59,7 +60,9 @@ export async function indexProject(root: string): Promise<void> {
   lastRoot = root;
   try {
     const files = await indexSourceFiles(root, 800);
+    setProjectNavigationIndex(root, files);
     for (const f of files) {
+      if (!/\.(?:tsx?|jsx?|mjs|cjs)$/i.test(f.abs_path)) continue;
       const uri = monaco.Uri.file(f.abs_path);
       if (monaco.editor.getModel(uri)) continue; // 用户已打开：标签 model 的 inmemory URI 不同，但保险起见
       const lang = /\.tsx?$/i.test(f.abs_path)

@@ -417,15 +417,71 @@ pub async fn git_diff_file_cmd(path: String, file: String) -> Result<Vec<GitGutt
 }
 
 #[derive(Serialize, Clone, Debug)]
+pub struct GitRefLabel {
+    pub name: String,
+    /// head=当前分支，local=本地分支，remote=远程分支，tag=标签
+    pub kind: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct GitLogEntry {
+    pub id: String,
     pub short_id: String,
     pub message: String,
     pub author: String,
     pub time: i64,
+    pub parents: Vec<String>,
+    pub refs: Vec<GitRefLabel>,
+    pub changed_files: usize,
+    pub additions: usize,
+    pub deletions: usize,
 }
 
 pub fn git_log(path: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
     let repo = open(path)?;
+    let head_name = repo.head().ok().and_then(|head| head.name().map(str::to_string));
+    let mut refs_by_commit: HashMap<git2::Oid, Vec<GitRefLabel>> = HashMap::new();
+    if let Ok(references) = repo.references() {
+        for reference in references.flatten() {
+            let Some(full_name) = reference.name() else { continue };
+            // origin/HEAD 等符号引用只会制造重复标签，VS Code 图表也默认不显示。
+            if full_name.starts_with("refs/remotes/") && full_name.ends_with("/HEAD") {
+                continue;
+            }
+            let (name, kind) = if let Some(name) = full_name.strip_prefix("refs/heads/") {
+                (name, if head_name.as_deref() == Some(full_name) { "head" } else { "local" })
+            } else if let Some(name) = full_name.strip_prefix("refs/remotes/") {
+                (name, "remote")
+            } else if let Some(name) = full_name.strip_prefix("refs/tags/") {
+                (name, "tag")
+            } else {
+                continue;
+            };
+            if let Ok(commit) = reference.peel_to_commit() {
+                refs_by_commit.entry(commit.id()).or_default().push(GitRefLabel {
+                    name: name.to_string(),
+                    kind: kind.to_string(),
+                });
+            }
+        }
+    }
+    // detached HEAD 没有 refs/heads/* 标签，仍显式标出当前位置。
+    if repo.head_detached().unwrap_or(false) {
+        if let Ok(head) = repo.head().and_then(|value| value.peel_to_commit()) {
+            refs_by_commit.entry(head.id()).or_default().push(GitRefLabel {
+                name: "HEAD".to_string(),
+                kind: "head".to_string(),
+            });
+        }
+    }
+    for labels in refs_by_commit.values_mut() {
+        labels.sort_by_key(|label| match label.kind.as_str() {
+            "head" => 0,
+            "local" => 1,
+            "remote" => 2,
+            _ => 3,
+        });
+    }
     let mut revwalk = repo.revwalk().map_err(|e| e.to_string())?;
     revwalk.push_head().map_err(|e| e.to_string())?;
     revwalk
@@ -436,11 +492,23 @@ pub fn git_log(path: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
         let Ok(oid) = oid else { continue };
         let Ok(commit) = repo.find_commit(oid) else { continue };
         let author = commit.author();
+        let parent_tree = commit.parent(0).and_then(|parent| parent.tree()).ok();
+        let stats = commit
+            .tree()
+            .ok()
+            .and_then(|tree| repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None).ok())
+            .and_then(|diff| diff.stats().ok());
         out.push(GitLogEntry {
+            id: oid.to_string(),
             short_id: oid.to_string().chars().take(7).collect(),
             message: commit.message().unwrap_or("").trim().to_string(),
             author: author.name().unwrap_or("").to_string(),
             time: author.when().seconds(),
+            parents: commit.parent_ids().map(|parent| parent.to_string()).collect(),
+            refs: refs_by_commit.remove(&oid).unwrap_or_default(),
+            changed_files: stats.as_ref().map(|value| value.files_changed()).unwrap_or(0),
+            additions: stats.as_ref().map(|value| value.insertions()).unwrap_or(0),
+            deletions: stats.as_ref().map(|value| value.deletions()).unwrap_or(0),
         });
     }
     Ok(out)
@@ -1149,6 +1217,41 @@ pub fn git_rename_branch(path: &str, old: &str, new: &str) -> Result<String, Str
     git_cli(path, &["branch", "-m", old, new])
 }
 
+/// Merge/Rebase 的共同前置检查：目标是另一条存在的本地分支，且工作区干净。
+fn ensure_integrate_ready(path: &str, branch: &str) -> Result<(), String> {
+    if !valid_branch_name(branch) {
+        return Err(format!("分支名不合法：{branch}"));
+    }
+    let repo = open(path)?;
+    let current = repo.head().ok().and_then(|h| h.shorthand().map(|s| s.to_string()))
+        .ok_or_else(|| "HEAD 未指向分支，无法操作".to_string())?;
+    if current == branch {
+        return Err(format!("不能操作分支自身：{branch}"));
+    }
+    if repo.find_branch(branch, BranchType::Local).is_err() {
+        return Err(format!("本地分支不存在：{branch}"));
+    }
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true);
+    let dirty = repo.statuses(Some(&mut opts)).map_err(|e| e.to_string())?.iter().count();
+    if dirty > 0 {
+        return Err(format!("工作区有 {dirty} 处未提交变更，请先提交或还原后再操作"));
+    }
+    Ok(())
+}
+
+/// 将目标分支 merge 到当前分支；冲突状态保留在工作区。
+pub fn git_merge(path: &str, branch: &str) -> Result<String, String> {
+    ensure_integrate_ready(path, branch)?;
+    git_cli(path, &["merge", "--no-edit", branch])
+}
+
+/// 将当前分支 rebase 到目标分支之上；冲突时保留 rebase 状态。
+pub fn git_rebase(path: &str, branch: &str) -> Result<String, String> {
+    ensure_integrate_ready(path, branch)?;
+    git_cli(path, &["rebase", branch])
+}
+
 /// AI 提交信息素材：(完整变更文件清单, 暂存 diff)。
 /// 文件清单走 --name-status 且不截断——diff 超长被裁时模型仍能知道全部改动范围
 pub fn git_commit_material(path: &str) -> Result<(String, String), String> {
@@ -1414,6 +1517,20 @@ pub async fn git_rename_branch_cmd(path: String, old: String, new: String) -> Re
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn git_merge_cmd(path: String, branch: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_merge(&path, &branch))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_rebase_cmd(path: String, branch: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_rebase(&path, &branch))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1430,6 +1547,44 @@ mod tests {
         cfg.set_str("user.email", "ark@test.local").unwrap();
         drop(cfg);
         (dir.to_str().unwrap().to_string(), repo)
+    }
+
+    fn commit_file(repo: &Repository, name: &str, content: &str, message: &str) {
+        let p = repo.workdir().unwrap();
+        std::fs::write(p.join(name), content).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(name)).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@t").unwrap();
+        let parents = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let refs = parents.iter().collect::<Vec<_>>();
+        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &refs).unwrap();
+    }
+
+    #[test]
+    fn git_merge_and_rebase_branches() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "base.txt", "base", "base");
+        let main = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("merge-me", &repo.head().unwrap().peel_to_commit().unwrap(), false).unwrap();
+        repo.branch("rebase-me", &repo.head().unwrap().peel_to_commit().unwrap(), false).unwrap();
+
+        git_cli(&dir, &["switch", "merge-me"]).unwrap();
+        commit_file(&Repository::open(&dir).unwrap(), "merged.txt", "ok", "merge work");
+        git_cli(&dir, &["switch", &main]).unwrap();
+        git_merge(&dir, "merge-me").unwrap();
+        assert!(repo.workdir().unwrap().join("merged.txt").exists());
+
+        git_cli(&dir, &["switch", "rebase-me"]).unwrap();
+        commit_file(&Repository::open(&dir).unwrap(), "rebased.txt", "ok", "rebase work");
+        git_rebase(&dir, &main).unwrap();
+        assert!(repo.workdir().unwrap().join("merged.txt").exists());
+        assert!(repo.workdir().unwrap().join("rebased.txt").exists());
+
+        std::fs::write(repo.workdir().unwrap().join("dirty.txt"), "dirty").unwrap();
+        assert!(git_rebase(&dir, &main).unwrap_err().contains("未提交变更"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1451,6 +1606,10 @@ mod tests {
         let log = git_log(&dir, 5).unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].message, "init");
+        assert_eq!(log[0].id.len(), 40);
+        assert!(log[0].parents.is_empty());
+        assert_eq!(log[0].changed_files, 1);
+        assert!(log[0].refs.iter().any(|label| label.kind == "head"));
         let branches = git_branches(&dir).unwrap();
         assert_eq!(branches.len(), 1);
         assert!(branches[0].current);

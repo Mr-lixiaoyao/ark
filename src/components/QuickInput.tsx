@@ -6,6 +6,8 @@ export interface AskField {
   label?: string;
   initial?: string;
   placeholder?: string;
+  /** 提供时渲染为下拉选择（值限定在列表内，如分支选择） */
+  options?: string[];
 }
 
 export interface AskConfig {
@@ -28,7 +30,7 @@ interface Props {
 /** VSCode 式顶部居中输入框/确认框。注意：Tauri macOS 的 window.prompt/confirm 不可用（wry 未实现 JS 对话框代理），所有交互式询问都走这里 */
 export const QuickInput = memo(function QuickInput({ config, onResolve }: Props) {
   const t = useT();
-  const inputsRef = useRef<(HTMLInputElement | null)[]>([]);
+  const inputsRef = useRef<(HTMLInputElement | HTMLSelectElement | null)[]>([]);
   const boxRef = useRef<HTMLFormElement>(null);
 
   // 确认框模式下让 Enter/Escape 可用：焦点放到弹层本身
@@ -44,8 +46,10 @@ export const QuickInput = memo(function QuickInput({ config, onResolve }: Props)
       const el = inputsRef.current[i];
       if (el) el.value = f.initial ?? "";
     });
-    inputsRef.current[0]?.focus();
-    inputsRef.current[0]?.select();
+    const first = inputsRef.current[0];
+    first?.focus();
+    // 文本输入全选便于覆盖；下拉选择无此 API
+    if (first instanceof HTMLInputElement) first.select();
   }, [config]);
 
   if (!config) return null;
@@ -58,7 +62,7 @@ export const QuickInput = memo(function QuickInput({ config, onResolve }: Props)
     if (e.key !== "Tab") return;
     const box = boxRef.current;
     if (!box) return;
-    const focusables = box.querySelectorAll<HTMLElement>('input, button, [tabindex]:not([tabindex="-1"])');
+    const focusables = box.querySelectorAll<HTMLElement>('input, select, button, [tabindex]:not([tabindex="-1"])');
     if (focusables.length === 0) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
@@ -103,15 +107,32 @@ export const QuickInput = memo(function QuickInput({ config, onResolve }: Props)
         {config.fields?.map((f, i) => (
           <div key={i} className="qi-field">
             {f.label && <span className="qi-label">{f.label}</span>}
-            <input
-              ref={(el) => {
-                inputsRef.current[i] = el;
-              }}
-              className="qi-input"
-              placeholder={f.placeholder}
-              defaultValue={f.initial}
-              autoFocus={i === 0}
-            />
+            {f.options ? (
+              <select
+                ref={(el) => {
+                  inputsRef.current[i] = el;
+                }}
+                className="qi-input"
+                defaultValue={f.initial ?? f.options[0]}
+                autoFocus={i === 0}
+              >
+                {f.options.map((o) => (
+                  <option key={o} value={o}>
+                    {o}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                ref={(el) => {
+                  inputsRef.current[i] = el;
+                }}
+                className="qi-input"
+                placeholder={f.placeholder}
+                defaultValue={f.initial}
+                autoFocus={i === 0}
+              />
+            )}
           </div>
         ))}
         <div className="qi-actions">

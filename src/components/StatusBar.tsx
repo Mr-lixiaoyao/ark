@@ -6,6 +6,7 @@ import {
   type ProjectInfo,
 } from "../api";
 import { useT } from "../i18n";
+import { getLspUiStatus, subscribeLspStatus } from "../lsp-status";
 import { CheckIcon } from "./Chevron";
 
 /** 分支图标（等宽 stroke，与其他 SVG 图标统一） */
@@ -25,18 +26,24 @@ interface Props {
   cursor: { line: number; col: number } | null;
   /** 活动文件语言 id（Monaco 语言名，如 typescript/rust）；非文件标签为 null */
   language: string | null;
+  /** 正式打开的项目根；LSP 生命周期不跟随总览预览或子 Git 仓库切换 */
+  lspRoot: string | null;
   /** 制表符宽度（tabSize 设置值） */
   indent: string;
   onToast: (msg: string) => void;
   onGitChanged: () => void;
 }
 
-export const StatusBar = memo(function StatusBar({ project, cursor, language, indent, onToast, onGitChanged }: Props) {
+export const StatusBar = memo(function StatusBar({ project, cursor, language, lspRoot, indent, onToast, onGitChanged }: Props) {
   const t = useT();
   const [branchPicker, setBranchPicker] = useState(false);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
   const [busy, setBusy] = useState(false);
+  const [, refreshLsp] = useState(0);
   const projectPath = project?.path ?? null;
+  const lspStatus = getLspUiStatus(lspRoot, language);
+
+  useEffect(() => subscribeLspStatus(() => refreshLsp((n) => n + 1)), []);
 
   // 切换项目：关闭弹层并清空旧项目的分支列表（避免显示/切换到别的仓库的分支）
   useEffect(() => {
@@ -162,6 +169,11 @@ export const StatusBar = memo(function StatusBar({ project, cursor, language, in
         {language && (
           <span className="status-item" title={t("status.language")}>
             {language}
+          </span>
+        )}
+        {lspStatus && (
+          <span className={`status-item status-lsp ${lspStatus}`} title={t(`status.lsp.${lspStatus}`)}>
+            {t(`status.lsp.${lspStatus}`)}
           </span>
         )}
         {language && (

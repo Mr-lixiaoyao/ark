@@ -9,6 +9,7 @@ const EXT_TO_LANG: Record<string, string> = {
   py: "python", pyw: "python",
   go: "go",
   java: "java",
+  kt: "kotlin", kts: "kotlin",
   c: "c", h: "c",
   cpp: "cpp", hpp: "cpp", cc: "cpp", cxx: "cpp",
   cs: "csharp",
