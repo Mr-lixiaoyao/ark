@@ -61,6 +61,8 @@ const DICT: Record<string, Entry> = {
   "drop.title": { zh: "松开以打开", en: "Drop to open" },
   "drop.sub": { zh: "文件在此查看编辑，文件夹将添加为项目", en: "Files open in the editor; folders are added as projects" },
   "toast.close": { zh: "关闭通知", en: "Dismiss notification" },
+  "toast.expand": { zh: "展开", en: "Show details" },
+  "toast.collapse": { zh: "收起", en: "Hide details" },
 
   // ===== 全局搜索（⌘⇧F）=====
   "search.placeholder": { zh: "输入要搜索的内容，回车搜索…", en: "Type to search, press Enter…" },

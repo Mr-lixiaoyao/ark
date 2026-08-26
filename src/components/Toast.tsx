@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useT } from "../i18n";
 
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -20,6 +20,20 @@ const ToastIcon = ({ kind }: { kind: ToastKind }) => {
 export function Toast({ toast, onClose }: { toast: ToastMessage | null; onClose: () => void }) {
   const t = useT();
   const [paused, setPaused] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const messageRef = useRef<HTMLSpanElement>(null);
+
+  useLayoutEffect(() => {
+    setExpanded(false);
+    const frame = window.requestAnimationFrame(() => {
+      const el = messageRef.current;
+      const hasMoreThanTwoExplicitLines = (toast?.message.split("\n").length ?? 0) > 2;
+      const isClearlyLong = (toast?.message.length ?? 0) > 110;
+      setOverflowing((!!el && el.scrollHeight > el.clientHeight + 1) || hasMoreThanTwoExplicitLines || isClearlyLong);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [toast?.id]);
 
   useEffect(() => {
     if (!toast || paused) return;
@@ -37,7 +51,14 @@ export function Toast({ toast, onClose }: { toast: ToastMessage | null; onClose:
       onMouseLeave={() => setPaused(false)}
     >
       <span className="toast-icon"><ToastIcon kind={toast.kind} /></span>
-      <span className="toast-message">{toast.message}</span>
+      <span className="toast-content">
+        <span ref={messageRef} className={`toast-message ${expanded ? "expanded" : ""}`}>{toast.message}</span>
+        {overflowing && (
+          <button type="button" className="toast-expand" onClick={() => setExpanded((value) => !value)}>
+            {t(expanded ? "toast.collapse" : "toast.expand")}
+          </button>
+        )}
+      </span>
       <button type="button" className="toast-close" aria-label={t("toast.close")} title={t("toast.close")} onClick={onClose}>
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 6 8 8m0-8-8 8" /></svg>
       </button>
