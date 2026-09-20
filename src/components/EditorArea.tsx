@@ -3,6 +3,7 @@ import Editor, { DiffEditor } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import "../monaco-setup";
+import { ARK_DARK_THEME, ARK_LIGHT_THEME } from "../monaco-theme";
 import { configureEditorLinks, setModelPath } from "../editor-links";
 import { attachLspModel, notifyLspSaved, registerLspClient } from "../lsp-client";
 import { gitDiffFile, listDir, type TreeNode } from "../api";
@@ -106,11 +107,11 @@ const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
 
 type EditorInstance = monaco.editor.IStandaloneCodeEditor | monaco.editor.IStandaloneDiffEditor;
 
-/** git gutter 概览标尺颜色（与 VS Code 一致：新增绿 / 修改琥珀 / 删除红） */
+/** git gutter 概览标尺颜色：与 styles.css 的 .git-gutter-* 同色（新增绿 / 修改橙 / 删除红） */
 const GUTTER_COLORS: Record<string, string> = {
-  added: "#2ea043",
-  modified: "#b7950b",
-  deleted: "#f85149",
+  added: "#98c379",
+  modified: "#d19a66",
+  deleted: "#e06c75",
 };
 
 const CloseIcon = () => (
@@ -267,7 +268,7 @@ const FilePane = memo(function FilePane({
     <Editor
       height="100%"
       path={monaco.Uri.file(path).toString()}
-      theme={theme === "dark" ? "vs-dark" : "light"}
+      theme={theme === "dark" ? ARK_DARK_THEME : ARK_LIGHT_THEME}
       language={langForPath(path)}
       defaultValue={initial}
       onChange={(v) => onDirty(tabId, (v ?? "") !== savedRef.current)}
@@ -346,7 +347,7 @@ function DiffPane({
       original={tab.head}
       modified={initial}
       language={langForPath(tab.path)}
-      theme={theme === "dark" ? "vs-dark" : "light"}
+      theme={theme === "dark" ? ARK_DARK_THEME : ARK_LIGHT_THEME}
       onMount={(ed) => {
         editors.set(tab.tabId, ed);
         const me = ed.getModifiedEditor();

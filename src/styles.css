@@ -3,35 +3,38 @@
    冷中性色表面、清晰字阶、紧凑几何；强调色只表达焦点与状态。
    ============================================================ */
 :root {
-  /* 中性灰参考 VS Code Light+：正文对比度略降，长时间看不刺眼 */
+  /* 让 webview 自带的滚动条/表单控件跟着主题走，深色界面里别插白滚动条 */
+  color-scheme: light;
+
+  /* 浅色：冷调中性灰。原来整套偏暖的 #f3f3f3/#e5e5e5 显闷，统一往蓝偏 2~3 度做"清新" */
   --bg: #ffffff;
-  --bg-sidebar: #f3f3f3;
-  --bg-subtle: #ececec;
-  --bg-hover: #e8e8e8;
-  --bg-active: #e4e6f1;
+  --bg-sidebar: #f7f8fa;
+  --bg-subtle: #eef1f5;
+  --bg-hover: #e9edf3;
+  --bg-active: #e2e9f5;
   --bg-elevated: #ffffff;
 
-  --border: #e5e5e5;
-  --border-strong: #cecece;
+  --border: #e4e7ec;
+  --border-strong: #cbd2dc;
 
-  --fg: #333333;
-  --fg-secondary: #616161;
-  --fg-muted: #8a8a8a;
+  --fg: #2f343b;
+  --fg-secondary: #5b6572;
+  --fg-muted: #8b94a1;
 
-  --accent: #5b78f6;
-  --accent-hover: #4969ee;
+  --accent: #2b6fc4;
+  --accent-hover: #245da8;
   --accent-fg: #ffffff;
-  --accent-soft: #e8edff;
+  --accent-soft: #e7f0fc;
 
-  /* 语义色（iOS 系统色，只用于小圆点/图标/描边，不上正文） */
-  --green: #34c759;
-  --green-soft: #e8f9ee;
-  --red: #ff3b30;
-  --red-soft: #ffeceb;
-  --orange: #ff9500;
-  --branch: #4f6fe8;
-  --branch-soft: #e8edff;
-  --dirty-soft: #fdf3e3;
+  /* 语义色（只用于小圆点/图标/描边，不上正文）：白底上要略深才看得见 */
+  --green: #4c9a5b;
+  --green-soft: #e8f5ec;
+  --red: #d64545;
+  --red-soft: #fdecec;
+  --orange: #c97a1a;
+  --branch: #2b6fc4;
+  --branch-soft: #e7f0fc;
+  --dirty-soft: #fdf3e0;
   --remote-soft: #fdf0e1;
 
   --radius-sm: 4px;
@@ -51,50 +54,54 @@
   /* 缓动：全局统一 150ms */
   --ease: 150ms cubic-bezier(0.25, 0.1, 0.25, 1);
 
-  --bg-gradient: linear-gradient(180deg, #ffffff 0%, #fafafa 100%);
+  --bg-gradient: linear-gradient(180deg, #ffffff 0%, #f7f9fc 100%);
 
-  /* 底部面板（终端/日志）固定深色：与终端背景一致，不随主题切换 */
-  --panel-bg: #1a1a1e;
-  --panel-bar: #202024;
-  --panel-fg: #e8e8ec;
-  --panel-fg-muted: #9d9da6;
-  --panel-fg-faint: #8a8a93;
+  /* 底部面板（终端/日志）固定深色：与 xterm 的背景色保持一致，不随主题切换 */
+  --panel-bg: #1f242b;
+  --panel-bar: #262b33;
+  --panel-fg: #dfe4ec;
+  --panel-fg-muted: #9ba4b2;
+  --panel-fg-faint: #7f8896;
   --panel-hover: rgba(255, 255, 255, 0.06);
   --panel-active: rgba(255, 255, 255, 0.12);
-  --panel-border: #3a3a42;
-  --panel-btn-bg: #26262c;
-  --panel-btn-bg-hover: #2e2e36;
-  --panel-btn-fg: #c8c8cf;
+  --panel-border: #383e48;
+  --panel-btn-bg: #2b313a;
+  --panel-btn-bg-hover: #343b46;
+  --panel-btn-fg: #c8cfda;
 }
 
 [data-theme="dark"] {
-  /* VS Code Dark+ 同款表面色：#1e1e1e 系，比纯黑柔和 */
-  --bg: #1e1e1e;
-  --bg-sidebar: #252526;
-  --bg-subtle: #2d2d2d;
-  --bg-hover: #2a2d2e;
-  --bg-active: #37373d;
-  --bg-elevated: #252526;
+  color-scheme: dark;
 
-  --border: #3c3c3c;
-  --border-strong: #4f4f4f;
+  /* One Dark 系冷蓝灰：中性灰（#1e1e1e/#252526）看久了发闷，换成带蓝的灰阶，
+     并把编辑器底提亮一档、侧栏压深一档做出层次（active tab 与编辑器同色） */
+  --bg: #282c34;
+  --bg-sidebar: #21252b;
+  --bg-subtle: #21252b;
+  --bg-hover: #2c313a;
+  --bg-active: #3a4150;
+  --bg-elevated: #2f343d;
 
-  --fg: #cccccc;
-  --fg-secondary: #a8a8a8;
-  --fg-muted: #808080;
+  --border: #383e48;
+  --border-strong: #4a515c;
 
-  --accent: #7892ff;
-  --accent-hover: #8da3ff;
-  --accent-fg: #ffffff;
-  --accent-soft: #242d50;
+  --fg: #d3d8e0;
+  --fg-secondary: #a4aebb;
+  --fg-muted: #828c9a;
 
-  --green: #30d158;
-  --green-soft: #14352c;
-  --red: #ff453a;
-  --red-soft: #3d2323;
-  --orange: #ff9f0a;
-  --branch: #8aa0ff;
-  --branch-soft: #242d50;
+  --accent: #61afef;
+  --accent-hover: #7cc2f7;
+  /* 浅蓝底上用深色字：白字对比度只有 2.4:1，深色字 7.5:1，也更清爽 */
+  --accent-fg: #131720;
+  --accent-soft: #2a3846;
+
+  --green: #98c379;
+  --green-soft: #2c3a2f;
+  --red: #e06c75;
+  --red-soft: #3d2b2f;
+  --orange: #d19a66;
+  --branch: #61afef;
+  --branch-soft: #2a3846;
   --dirty-soft: #3a2f14;
   --remote-soft: #3a2b14;
 
@@ -103,14 +110,14 @@
 
   --bg-gradient: linear-gradient(180deg, #1e1e1e 0%, #1b1b1b 100%);
 
-  --panel-bg: #1e1e1e;
-  --panel-bar: #252526;
-  --panel-fg: #eef0f5;
-  --panel-fg-muted: #aab0bc;
-  --panel-fg-faint: #858c9a;
-  --panel-border: #3c3c3c;
-  --panel-btn-bg: #2d2d2d;
-  --panel-btn-bg-hover: #37373d;
+  --panel-bg: #1f242b;
+  --panel-bar: #262b33;
+  --panel-fg: #dfe4ec;
+  --panel-fg-muted: #9ba4b2;
+  --panel-fg-faint: #7f8896;
+  --panel-border: #383e48;
+  --panel-btn-bg: #2b313a;
+  --panel-btn-bg-hover: #343b46;
 }
 
 * {
@@ -122,6 +129,12 @@ body,
 #root {
   height: 100%;
   margin: 0;
+}
+
+/* 首帧底色：React 挂载前画布用的就是它（配合 index.html 里同步设 data-theme 的脚本）。
+   color-scheme 顺便让 webview 自带的滚动条/表单控件跟着主题走，不然深色界面里会插一条白滚动条。 */
+html {
+  background: var(--bg);
 }
 
 body {
@@ -167,7 +180,7 @@ textarea {
   background-clip: content-box;
 }
 [data-theme="dark"] ::-webkit-scrollbar-thumb {
-  background: #45454d;
+  background: #4a515c;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-track {
@@ -550,7 +563,7 @@ body[data-platform="macos"] .title-bar {
   background: var(--dirty-soft);
 }
 [data-theme="dark"] .tag.dirty {
-  color: #e8b96a;
+  color: #e5c07b;
 }
 .tag.warn {
   color: var(--red);
@@ -1066,13 +1079,13 @@ body[data-platform="macos"] .title-bar {
 .tree-dir .folder-kind-docs { background: color-mix(in srgb, #278787 14%, transparent); }
 .tree-dir .folder-assets { color: #ad5b83; }
 .tree-dir .folder-kind-assets { background: color-mix(in srgb, #ad5b83 14%, transparent); }
-[data-theme="dark"] .tree-dir .folder-icon { color: #e0b65d; }
-[data-theme="dark"] .tree-dir .folder-source { color: #70b0ea; }
-[data-theme="dark"] .tree-dir .folder-dependency { color: #ae94e5; }
-[data-theme="dark"] .tree-dir .folder-config { color: #a5afbc; }
-[data-theme="dark"] .tree-dir .folder-build { color: #e59a62; }
-[data-theme="dark"] .tree-dir .folder-test { color: #75c58e; }
-[data-theme="dark"] .tree-dir .folder-docs { color: #63b9b9; }
+[data-theme="dark"] .tree-dir .folder-icon { color: #e5c07b; }
+[data-theme="dark"] .tree-dir .folder-source { color: #61afef; }
+[data-theme="dark"] .tree-dir .folder-dependency { color: #c678dd; }
+[data-theme="dark"] .tree-dir .folder-config { color: #9aa4b2; }
+[data-theme="dark"] .tree-dir .folder-build { color: #d19a66; }
+[data-theme="dark"] .tree-dir .folder-test { color: #98c379; }
+[data-theme="dark"] .tree-dir .folder-docs { color: #56b6c2; }
 [data-theme="dark"] .tree-dir .folder-assets { color: #dc91b3; }
 /* 点文件/点目录独立于工程分类：保留可见性，但以 VS Code 式低强调层级展示。 */
 .tree-node.tree-hidden {
@@ -1158,7 +1171,7 @@ body[data-platform="macos"] .title-bar {
   display: inline-flex;
 }
 [data-theme="dark"] .tree-icon .b-img {
-  color: #34d399;
+  color: #98c379;
 }
 .tree-name {
   /* flex 子项默认 min-width:auto，不加会被长文件名撑破而不是 ellipsis */
@@ -1236,7 +1249,7 @@ body[data-platform="macos"] .title-bar {
   cursor: pointer;
   transition: background-color 0.1s ease, color 0.1s ease;
 }
-/* macOS 原生菜单高亮：Apple 蓝底白字 */
+/* 菜单高亮：强调色底 + --accent-fg 字（深色主题下是深字，见该变量注释） */
 .ctx-item:hover {
   background: var(--accent);
   color: var(--accent-fg);
@@ -1268,14 +1281,14 @@ body[data-platform="macos"] .title-bar {
   letter-spacing: 2px;
 }
 [data-theme="dark"] .editor-empty-title {
-  color: #3a3a40;
+  color: #4a5260;
 }
 .editor-empty .dim {
   font-size: 12px;
   color: #b8b8bf;
 }
 [data-theme="dark"] .editor-empty .dim {
-  color: #55555c;
+  color: #6b7480;
 }
 .editor-wrap {
   flex: 1;
@@ -1388,7 +1401,7 @@ body[data-platform="macos"] .title-bar {
   font-size: 12px;
 }
 [data-theme="dark"] .external-bar {
-  color: #e8b96a;
+  color: #e5c07b;
 }
 /* 路径与 Markdown 模式共用一条紧凑栏，避免工具切换单独占行。 */
 .editor-context-bar {
@@ -1517,13 +1530,13 @@ body[data-platform="macos"] .title-bar {
 }
 /* 编辑器行内 git 改动标记（Monaco linesDecorationsClassName） */
 .git-gutter-added {
-  background: #2ea043;
+  background: #98c379;
 }
 .git-gutter-modified {
-  background: #b7950b;
+  background: #d19a66;
 }
 .git-gutter-deleted {
-  background: #f85149;
+  background: #e06c75;
 }
 /* 编辑器路径链接（IDEA 风格）：平时无装饰，按住 ⌘/Ctrl 悬停才出现下划线
    （detected-link-active 由 Monaco 在触发键按下时套用，含手型与高亮色） */
@@ -2803,7 +2816,7 @@ body[data-platform="macos"] .title-bar {
 .status-lsp.error { color: #f48771; }
 .status-lsp.off { opacity: 0.72; }
 [data-theme="dark"] .status-dirty {
-  color: #e8a55a;
+  color: #d9a066;
 }
 
 /* ---------- 设置弹窗（毛玻璃遮罩 + 卡片浮层） ---------- */
@@ -3217,7 +3230,9 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: #17171c;
+  /* 必须跟 xterm 的背景同色：.term-host 有 10px/6px 内边距，留白处就是这个底色，
+     写死近黑（曾经是 #17171c）会在终端左侧和顶部露出一圈"黑边" */
+  background: var(--panel-bg);
 }
 .term-hosts {
   position: relative;
@@ -3247,10 +3262,16 @@ body[data-platform="macos"] .title-bar {
   display: block;
 }
 .term-hosts.split .term-host.active + .term-host.active {
-  border-left: 1px solid #2a2a32;
+  border-left: 1px solid var(--panel-border);
 }
 .term-host .xterm {
   height: 100%;
+}
+/* xterm 自带 `.xterm .xterm-viewport { background-color: #000 }`：画布网格按整数行列算，
+   容器除不尽时露出的那条缝就是这个底色（看起来就是"终端有黑边"）。跟随终端底色即可——
+   xterm 要的是"不透明"（macOS 滚动条才实心），换成什么颜色都成立。 */
+.term-host .xterm .xterm-viewport {
+  background-color: var(--panel-bg);
 }
 
 /* ---------- 差异视图提示条 ---------- */

@@ -72,6 +72,19 @@ import {
   type EditorNavigationState,
 } from "./editor-navigation";
 
+/** 上次生效的主题；index.html 里的首帧脚本读同一个 key（改名字要两处一起改） */
+export const THEME_CACHE_KEY = "ark.theme.effective";
+
+/** 读缓存的主题：读不到（首次启动/隐私策略）返回 null，交给默认值走 */
+function cachedEffectiveTheme(): "light" | "dark" | null {
+  try {
+    const v = localStorage.getItem(THEME_CACHE_KEY);
+    return v === "dark" || v === "light" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 /** AppSettings 字段 → settings 表键名与序列化（aiApiKey 走 ~/.ark/config.json，不在此表） */
 const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: AppSettings[K]) => string } }> = {
   theme: { key: "theme", ser: (v) => String(v) },
@@ -139,7 +152,12 @@ export default function App() {
   const [sessionReady, setSessionReady] = useState(false);
   const [externalModified, setExternalModified] = useState(false);
   const [updates, setUpdates] = useState<Record<number, number>>({});
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  // 主题初值取上次生效值：默认是 "system"，等 SQLite 设置回来才 apply 的话，
+  // 系统浅色 + Ark 深色会先渲染一帧浅色再翻成深色——启动白闪的另一半原因
+  const [settings, setSettings] = useState<AppSettings>(() => {
+    const cached = cachedEffectiveTheme();
+    return cached ? { ...DEFAULT_SETTINGS, theme: cached } : DEFAULT_SETTINGS;
+  });
   const [effectiveTheme, setEffectiveTheme] = useState<"light" | "dark">("light");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<"terminal" | "log" | "search">("terminal");
@@ -838,6 +856,12 @@ export default function App() {
       const eff = theme === "system" ? (media.matches ? "dark" : "light") : theme;
       setEffectiveTheme(eff);
       document.documentElement.dataset.theme = eff;
+      // 缓存生效主题：index.html 的首帧脚本靠它同步上色，避免启动白闪
+      try {
+        localStorage.setItem(THEME_CACHE_KEY, eff);
+      } catch {
+        /* 隐私策略下不可写：不影响主题应用 */
+      }
     };
     document.body.dataset.platform = /Macintosh|Mac OS X|macOS/i.test(navigator.userAgent) ? "macos" : "other";
     apply();

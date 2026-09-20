@@ -5,6 +5,20 @@
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Ark</title>
+    <script>
+      /* 首帧主题：主题设置存在 SQLite 里，等 IPC 回来才 apply 的话，页面会先用 :root 的
+         浅色画一遍（macOS 系统浅色时窗口底色也是白的）——启动白闪就是这么来的。
+         这里同步读上次生效的主题（App 每次应用主题时写入），没有则跟随系统外观。 */
+      (function () {
+        try {
+          var cached = localStorage.getItem("ark.theme.effective");
+          var dark = cached ? cached === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+        } catch (e) {
+          /* localStorage 被隐私策略禁用：退回浅色，不阻塞启动 */
+        }
+      })();
+    </script>
   </head>
 
   <body>

@@ -97,6 +97,19 @@ pub fn run() {
                 ),
             );
 
+            // 兜底：前端若 3s 内没上报 ui_ready（脚本异常等），也别让窗口一直藏着
+            {
+                let handle_show = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if let Some(win) = handle_show.get_webview_window("main") {
+                        if !win.is_visible().unwrap_or(true) {
+                            let _ = win.show();
+                        }
+                    }
+                });
+            }
+
             app.manage(terminal::TerminalState {
                 handle: handle.clone(),
                 next_id: std::sync::Mutex::new(1),
@@ -479,11 +492,18 @@ unsafe fn menu_key_first(handle: &AppHandle, event: NonNull<NSEvent>) -> *mut NS
         return std::ptr::null_mut();
     }
 
-    // 其余按键：主菜单键等效优先于 WKWebView（与原生 app 一致）
-    let handled = app
-        .mainMenu()
-        .map(|m| m.performKeyEquivalent(ev))
-        .unwrap_or(false);
+    // 其余按键：主菜单键等效优先于 WKWebView（与原生 app 一致）。
+    // 只处理带 ⌘/⌥/⌃ 的组合：menu.rs 里没有"裸键"快捷键，而把普通打字键也丢给
+    // 菜单系统会干扰输入法——中文输入法用 CapsLock 切中英文时，performKeyEquivalent
+    // 会让这次切换以"原样提交预编辑"结束（拼音音节之间的分隔空格被写进终端；
+    // 同样的操作在 Safari 里是规范化后提交的）。裸键一律直接放行。
+    let handled = if cmd || opt || ctrl {
+        app.mainMenu()
+            .map(|m| m.performKeyEquivalent(ev))
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     // 诊断：带 ⌘/⌥/⌃ 的 keyDown 全记录（定位快捷键问题）；无修饰键的打字不记
     if cmd || opt || ctrl {
@@ -619,6 +639,13 @@ fn ui_ready(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>) {
     if let Ok(mut s) = state.ui_ready.lock() {
         s.insert(window.label().to_string());
     }
+    // 窗口创建时是隐藏的（tauri.conf.json 的 visible:false）：等前端把首帧画完再显示，
+    // 否则会先看到 WKWebView 的白底、随后才变成主题色（启动白闪）。
+    // macOS 上 set_background_color 需要 wry 的 transparent feature 才生效，不能靠它。
+    if !window.is_visible().unwrap_or(true) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
     // 冷启动期间排队的「打开方式」路径：首窗就绪即补发（静态队列见定义处注释）
     let mut pending: Vec<String> = Vec::new();
     if let Ok(mut q) = PENDING_OPEN.lock() {
@@ -659,6 +686,8 @@ fn open_new_window(app: &AppHandle) -> tauri::Result<()> {
     let label = format!("main-{n}");
     let window = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
         .title("")
+        // 与主窗口一致：先隐藏，等前端 ui_ready 再显示，避免白底闪一下
+        .visible(false)
         .inner_size(1200.0, 800.0)
         .min_inner_size(940.0, 600.0)
         .accept_first_mouse(true)

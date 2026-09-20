@@ -20,6 +20,7 @@
         "minWidth": 940,
         "minHeight": 600,
         "decorations": true,
+        "visible": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": false,
         "transparent": false,

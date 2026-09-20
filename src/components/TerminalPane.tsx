@@ -4,6 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { logAdd, terminalClose, terminalInput, terminalOpen, terminalResize } from "../api";
+import { createImeKeyFilter } from "../terminal-ime";
 import { useT } from "../i18n";
 
 export interface SessionInfo {
@@ -41,6 +42,8 @@ interface TermHandle {
   term: Terminal;
   fit: FitAddon;
   ro: ResizeObserver;
+  /** 解绑输入法的 composition 监听（textarea 随 term.dispose 一起销毁，这里只是显式收尾） */
+  detachIme: () => void;
 }
 
 export function baseName(dir: string): string {
@@ -204,6 +207,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     return () => {
       void unlisten.then((fn) => fn());
       for (const [id, h] of handlesRef.current) {
+        h.detachIme();
         h.ro.disconnect();
         h.term.dispose();
         void terminalClose(id);
@@ -225,7 +229,30 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         lineHeight: 1.18,
         letterSpacing: 0.1,
         cursorBlink: true,
-        theme: { background: "#111216", foreground: "#eef0f5", cursor: "#8aa0ff", selectionBackground: "#2b355c" },
+        // 与 styles.css 的 --panel-bg 同色（原来的 #111216 接近纯黑，整块面板压得发闷），
+        // ANSI 八色取 One Dark 一套，让 ls / git 的彩色输出也跟界面同色系
+        theme: {
+          background: "#1f242b",
+          foreground: "#dfe4ec",
+          cursor: "#61afef",
+          selectionBackground: "#39445c",
+          black: "#282c34",
+          red: "#e06c75",
+          green: "#98c379",
+          yellow: "#e5c07b",
+          blue: "#61afef",
+          magenta: "#c678dd",
+          cyan: "#56b6c2",
+          white: "#d3d8e0",
+          brightBlack: "#5c6370",
+          brightRed: "#e06c75",
+          brightGreen: "#98c379",
+          brightYellow: "#e5c07b",
+          brightBlue: "#61afef",
+          brightMagenta: "#c678dd",
+          brightCyan: "#56b6c2",
+          brightWhite: "#ffffff",
+        },
       });
       const fit = new FitAddon();
       term.loadAddon(fit);
@@ -235,10 +262,14 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       } catch {
         /* 容器暂不可见 */
       }
+      const textarea = term.textarea;
       term.onData((d) => void terminalInput(id, d));
-      // 合成期间（中文输入法预编辑）把键盘事件全部交给 IME：否则 xterm 会在 keydown
-      // 时同步提交一次、compositionend 再提交一次，切输入法时拼音会重复出现
-      term.attachCustomKeyEventHandler((e) => (e.isComposing ? false : true));
+      // 输入法：合成中的按键与「确认候选词」那次按键的尾巴都不能交给 xterm，
+      // 否则会把拼音或空格/回车重复发到 PTY（详见 terminal-ime.ts）
+      const ime = createImeKeyFilter();
+      textarea?.addEventListener("compositionstart", ime.onCompositionStart);
+      textarea?.addEventListener("compositionend", ime.onCompositionEnd);
+      term.attachCustomKeyEventHandler((e) => ime.shouldHandle(e));
 
       const ro = new ResizeObserver(() => {
         try {
@@ -249,7 +280,15 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         }
       });
       ro.observe(node);
-      handlesRef.current.set(id, { term, fit, ro });
+      handlesRef.current.set(id, {
+        term,
+        fit,
+        ro,
+        detachIme: () => {
+          textarea?.removeEventListener("compositionstart", ime.onCompositionStart);
+          textarea?.removeEventListener("compositionend", ime.onCompositionEnd);
+        },
+      });
       // 新会话挂载即聚焦：让用户可以直接输入命令
       term.focus();
     },

@@ -79,7 +79,8 @@ ark/
 │   ├── api.ts                # invoke 封装（唯一 IPC 通道）
 │   ├── lang.ts               # 扩展名 → Monaco 语言映射
 │   ├── App.tsx               # 布局与状态编排
-│   ├── styles.css            # VS Code 风格深色主题
+│   ├── styles.css            # 设计 token（冷蓝灰，深/浅两套 CSS 变量）
+│   ├── monaco-theme.ts       # Monaco 主题（ark-dark / ark-light，与 token 同色系）
 │   └── components/
 │       ├── ActivityBar.tsx   # 活动栏（项目 / 文件切换）
 │       ├── ProjectList.tsx   # 项目卡片列表
@@ -158,7 +159,7 @@ CREATE TABLE settings (
 - **项目行徽标**：远程更新橙色圆点（脉动）、分支名、脏文件数、路径不存在红字；
 - **文件树**：遵循 .gitignore，git 状态着色（A/M/D/C），懒加载（展开目录才读一层）、文件名搜索（后端递归遍历）、右键菜单、全部折叠；
 - **设置弹窗**：外观（主题/默认折叠侧栏）、编辑器（字号/Tab 宽度/小地图/自动换行）、远程提醒间隔，全部存 settings 表；
-- **主题**：浅色（暖白纸面 + 浅灰侧栏 + 发丝边框）/ 深色 / 跟随系统，CSS 变量驱动。
+- **主题**：浅色（冷白纸面 + 冷灰侧栏 + 发丝边框）/ 深色（One Dark 系冷蓝灰：编辑器 #282c34、侧栏 #21252b）/ 跟随系统，全部由 styles.css 的 CSS 变量驱动；编辑器语法色在同色系的 `src/monaco-theme.ts` 里定义，改配色时两处一起改。
 
 ---
 
