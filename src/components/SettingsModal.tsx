@@ -40,7 +40,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   wordWrap: false,
   lspMode: "balanced",
   sidebarCollapsed: false,
-  sidebarWidth: 264,
+  sidebarWidth: 300, // 与 VS Code 默认一致（原来 264 偏窄，长文件名老是被截断）
   panelHeight: 300,
   aiBaseUrl: "https://api.openai.com/v1",
   aiApiKey: "",

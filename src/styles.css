@@ -2241,14 +2241,22 @@ body[data-platform="macos"] .title-bar {
   border-radius: 999px;
   background: var(--fg-muted);
 }
-.git-dot-staged {
+/* 圆点与下面的字母都按「改动语义」上色（U/A 绿、M/T 橙、D/C 红、R 蓝），与 VS Code 一致；
+   按 staged/worktree 上色会让未跟踪的 U 变成"已修改"的橙色。已暂存/未暂存的区分由分组标题承担 */
+.git-dot-untracked,
+.git-dot-added {
   background: var(--green);
 }
-.git-dot-worktree {
+.git-dot-modified,
+.git-dot-typechange {
   background: var(--orange);
 }
+.git-dot-deleted,
 .git-dot-conflict {
   background: var(--red);
+}
+.git-dot-renamed {
+  background: var(--accent);
 }
 .git-dot-clean {
   background: var(--fg-muted);
@@ -2263,14 +2271,20 @@ body[data-platform="macos"] .title-bar {
   text-align: center;
   line-height: 1;
 }
-.git-letter-staged {
+.git-letter-untracked,
+.git-letter-added {
   color: var(--green);
 }
-.git-letter-worktree {
+.git-letter-modified,
+.git-letter-typechange {
   color: var(--orange);
 }
+.git-letter-deleted,
 .git-letter-conflict {
   color: var(--red);
+}
+.git-letter-renamed {
+  color: var(--accent);
 }
 .git-file-name {
   flex: 1;

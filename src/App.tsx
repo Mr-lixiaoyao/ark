@@ -38,7 +38,7 @@ import {
   type TreeNode,
   type GitInfo,
 } from "./api";
-import { Sidebar, type View } from "./components/Sidebar";
+import { SIDEBAR_MAX, SIDEBAR_MIN, Sidebar, type View } from "./components/Sidebar";
 import { ProjectList } from "./components/ProjectList";
 import { ProjectOverview } from "./components/ProjectOverview";
 import { FileTree } from "./components/FileTree";
@@ -102,6 +102,10 @@ const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: 
   aiBaseUrl: { key: "ai_base_url", ser: (v) => v },
   aiModel: { key: "ai_model", ser: (v) => v },
 };
+
+/** 底部面板高度范围：拖拽与读取持久化值共用一套边界 */
+const PANEL_MIN_H = 80;
+const PANEL_MAX_H = 900;
 
 const WORKSPACE_SESSION_KEY = "ark.workspace.v1";
 type WorkspaceSession = {
@@ -697,8 +701,10 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [list, theme, lang, poll, badge, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed, aiBaseUrl, aiModel] =
-          await Promise.all([
+        const [
+          list, theme, lang, poll, badge, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed,
+          sidebarWidth, panelHeight, aiBaseUrl, aiModel,
+        ] = await Promise.all([
             listProjects(),
             getSetting("theme"),
             getSetting("language"),
@@ -710,6 +716,8 @@ export default function App() {
             getSetting("editor_word_wrap"),
             getSetting("editor_lsp_mode"),
             getSetting("sidebar_collapsed"),
+            getSetting("sidebar_width"),
+            getSetting("panel_height"),
             getSetting("ai_base_url"),
             getSetting("ai_model"),
           ]);
@@ -752,6 +760,11 @@ export default function App() {
         if (wordWrap !== null) next.wordWrap = wordWrap === "1";
         if (lspMode === "off" || lspMode === "balanced" || lspMode === "full") next.lspMode = lspMode;
         if (collapsed !== null) next.sidebarCollapsed = collapsed === "1";
+        // 侧栏宽度与面板高度以前只写不读：拖过的宽度重启就回到默认值（默认偏窄、长文件名老被截断）
+        const sw = Number(sidebarWidth);
+        if (Number.isFinite(sw) && sw >= SIDEBAR_MIN && sw <= SIDEBAR_MAX) next.sidebarWidth = sw;
+        const ph = Number(panelHeight);
+        if (Number.isFinite(ph) && ph >= PANEL_MIN_H && ph <= PANEL_MAX_H) next.panelHeight = ph;
         if (typeof aiBaseUrl === "string" && aiBaseUrl.trim()) next.aiBaseUrl = aiBaseUrl;
         if (typeof aiApiKey === "string") next.aiApiKey = aiApiKey;
         if (typeof aiModel === "string" && aiModel.trim()) next.aiModel = aiModel;
@@ -1638,8 +1651,6 @@ export default function App() {
   const handleLastSessionClosed = useCallback(() => setPanelCollapsed(true), []);
 
   // ===== 底部面板高度拖拽（顶部手柄）=====
-  const PANEL_MIN_H = 80;
-  const PANEL_MAX_H = 900;
   const panelDrag = useRef<{ startY: number; startH: number } | null>(null);
   const startPanelResize = useCallback(
     (e: React.MouseEvent) => {

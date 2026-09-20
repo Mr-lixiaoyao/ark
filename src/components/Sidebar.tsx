@@ -95,9 +95,9 @@ interface Props {
   children: ReactNode;
 }
 
-/** 侧栏最小/最大宽度 */
-const SIDEBAR_MIN = 180;
-const SIDEBAR_MAX = 480;
+/** 侧栏最小/最大宽度（App 读取持久化宽度时按同一对边界夹） */
+export const SIDEBAR_MIN = 180;
+export const SIDEBAR_MAX = 480;
 
 export function Sidebar({
   view,

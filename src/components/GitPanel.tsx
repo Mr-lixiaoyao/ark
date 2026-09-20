@@ -30,6 +30,7 @@ import {
   type ProjectInfo,
 } from "../api";
 import { useT } from "../i18n";
+import { changeLetter, changeTone } from "../git-status-badge";
 import { withCredentialGuide, withIdentityGuide } from "../gitAuth";
 import type { AskFn } from "./QuickInput";
 import { Chevron } from "./Chevron";
@@ -183,32 +184,18 @@ const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard 
   const idx = f.path.lastIndexOf("/");
   const dir = idx > 0 ? f.path.slice(0, idx + 1) : "";
   const base = idx > 0 ? f.path.slice(idx + 1) : f.path;
+  // 文件名配色按暂存状态；字母与圆点按改动语义（见 git-status-badge.ts，别再按 staged/worktree 上色）
   const kind = f.staged ? "staged" : f.worktree ? "worktree" : "clean";
-  // git 状态字母：U=未跟踪新增 A=已暂存新增 M=修改 D=删除 R=重命名 C=冲突 T=类型改变
-  const letter =
-    f.kind === "added"
-      ? f.staged
-        ? "A"
-        : "U"
-      : f.kind === "modified"
-        ? "M"
-        : f.kind === "deleted"
-          ? "D"
-          : f.kind === "renamed"
-            ? "R"
-            : f.kind === "conflict"
-              ? "C"
-              : f.kind === "typechange"
-                ? "T"
-                : "";
+  const tone = changeTone(f);
+  const letter = changeLetter(f);
   return (
     <div className="gv-file" title={`${f.path}（${KIND_LABEL[f.kind] ?? f.kind}）\n${t("git.diffTitle")}`}>
       <span
-        className={`git-dot git-dot-${kind}`}
+        className={`git-dot git-dot-${tone}`}
         aria-label={f.staged ? t("ov.staged") : t("ov.unstaged")}
         title={`${f.staged ? t("ov.staged") : t("ov.unstaged")} · ${KIND_LABEL[f.kind] ?? f.kind}`}
       />
-      <span className={`git-letter git-letter-${kind}`}>{letter}</span>
+      <span className={`git-letter git-letter-${tone}`}>{letter}</span>
       <span
         className={`gv-file-name git-status-${kind}`}
         role="button"

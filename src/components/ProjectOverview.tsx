@@ -4,6 +4,7 @@ import { gitLog, gitPull, gitPush, gitPushUpstream, gitStatus, type GitLogEntry,
 import { withCredentialGuide } from "../gitAuth";
 import type { AskFn } from "./QuickInput";
 import { useT } from "../i18n";
+import { changeLetter, changeTone } from "../git-status-badge";
 
 const stroke = {
   fill: "none",
@@ -329,10 +330,10 @@ export const ProjectOverview = memo(function ProjectOverview({ project, isActive
                   {status.files.slice(0, 30).map((f) => (
                     <div key={`${f.staged}-${f.path}`} className="overview-file">
                       <span
-                        className={`git-letter ${f.staged ? "git-letter-staged" : "git-letter-worktree"}`}
+                        className={`git-letter git-letter-${changeTone(f)}`}
                         title={`${f.staged ? t("ov.staged") : t("ov.unstaged")} · ${KIND_LABEL[f.kind] ?? f.kind}`}
                       >
-                        {(KIND_LETTER[f.kind] ?? "M")}
+                        {changeLetter(f) || (KIND_LETTER[f.kind] ?? "M")}
                       </span>
                       <span className="git-file-name" title={f.path}>
                         {f.path}
