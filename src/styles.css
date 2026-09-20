@@ -3727,8 +3727,8 @@ select.qi-input {
   opacity: 0.55;
 }
 .gv-log-body {
-  flex: 1;
-  min-height: 0;
+  /* 高度由行内样式给（拖拽值）：不能写 flex:1，否则 flex-basis:0 会盖掉 height */
+  flex: 0 0 auto;
   overflow-y: auto;
   padding: 0 8px 8px;
 }

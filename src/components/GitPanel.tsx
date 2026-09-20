@@ -1359,24 +1359,27 @@ export const GitPanel = memo(function GitPanel({
 
       {/* 最近提交：独立成块（高度由顶边手柄拖拽），不再和变更列表挤同一个滚动区 */}
       {logs && (
-        <div className={`gv-log ${logResizing ? "dragging" : ""}`} style={{ height: logHeight }}>
-          <span
-            className="gv-log-resizer"
-            title={t("git.logResize")}
-            onMouseDown={startLogResize}
-            onDoubleClick={() => {
-              // 双击复原默认高度（手柄 title 里承诺了）
-              setLogHeight(GIT_LOG_DEFAULT_H);
-              localStorage.setItem("ark.gitLog.height", String(GIT_LOG_DEFAULT_H));
-            }}
-            data-dragging={logResizing || undefined}
-          />
+        <div className={`gv-log ${logResizing ? "dragging" : ""}`}>
+          {/* 手柄只在展开时存在：收起状态这块只剩标题行，贴在侧栏底部，没有可调的高度 */}
+          {groupOpen("log") && (
+            <span
+              className="gv-log-resizer"
+              title={t("git.logResize")}
+              onMouseDown={startLogResize}
+              onDoubleClick={() => {
+                // 双击复原默认高度（手柄 title 里承诺了）
+                setLogHeight(GIT_LOG_DEFAULT_H);
+                localStorage.setItem("ark.gitLog.height", String(GIT_LOG_DEFAULT_H));
+              }}
+              data-dragging={logResizing || undefined}
+            />
+          )}
           <div className="gv-group-head" onClick={() => toggleGroup("log")}>
             <Chevron open={groupOpen("log")} size={15} />
             <span className="gv-group">{t("git.recent")}</span>
           </div>
           <Collapse open={groupOpen("log")}>
-          <div className="gv-log-body">
+          <div className="gv-log-body" style={{ height: logHeight }}>
           {logs.length === 0 ? (
             <div className="sidebar-hint">{t("git.noCommits")}</div>
           ) : (
