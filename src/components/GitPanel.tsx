@@ -31,6 +31,7 @@ import {
 } from "../api";
 import { useT } from "../i18n";
 import { changeLetter, changeTone } from "../git-status-badge";
+import { Collapse } from "./Collapse";
 import { withCredentialGuide, withIdentityGuide } from "../gitAuth";
 import type { AskFn } from "./QuickInput";
 import { Chevron } from "./Chevron";
@@ -350,6 +351,13 @@ function GitGraphCell({ row, width }: { row: GraphRow; width: number }) {
   );
 }
 
+/** 最近提交区高度范围（顶边拖拽调高，localStorage 持久化；与文件树"外部文件"分组同一套做法） */
+const GIT_LOG_MIN_H = 120;
+const GIT_LOG_MAX_H = 640;
+const GIT_LOG_DEFAULT_H = 240;
+/** 变更列表至少保留的高度（与 .gv-list 的 min-height 一致） */
+const GIT_FILE_MIN_H = 120;
+
 export const GitPanel = memo(function GitPanel({
   project,
   repos,
@@ -407,6 +415,53 @@ export const GitPanel = memo(function GitPanel({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ log: true });
   const groupOpen = (key: string) => !collapsed[key];
   const toggleGroup = (key: string) => setCollapsed((c) => ({ ...c, [key]: !c[key] }));
+
+  // 最近提交区高度：拖顶边手柄调整（原先它和变更列表挤在同一个滚动区里，长历史只能靠整个侧栏滚）
+  const [logHeight, setLogHeight] = useState(() => {
+    const n = Number(localStorage.getItem("ark.gitLog.height"));
+    return Number.isFinite(n) && n >= GIT_LOG_MIN_H && n <= GIT_LOG_MAX_H ? n : GIT_LOG_DEFAULT_H;
+  });
+  const [logResizing, setLogResizing] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+  const logDrag = useRef<{ startY: number; startH: number; cap: number } | null>(null);
+  const startLogResize = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      // 上限在起点算一次：拖拽中日志区变高、变更列表就会变矮，若实时重算会自我压缩。
+      // 起点高度用"当前渲染值"，窗口变小或持久化值偏大时不会先空走一段
+      const avail = (listRef.current?.clientHeight ?? GIT_LOG_MAX_H) + logHeight;
+      const cap = Math.max(GIT_LOG_MIN_H, Math.min(GIT_LOG_MAX_H, avail - GIT_FILE_MIN_H));
+      logDrag.current = { startY: e.clientY, startH: Math.min(logHeight, cap), cap };
+      setLogResizing(true);
+    },
+    [logHeight],
+  );
+  // 拖拽期间全局监听（与底部面板同款）：向上拖变高
+  useEffect(() => {
+    if (!logResizing) return;
+    const move = (e: MouseEvent) => {
+      const d = logDrag.current;
+      if (!d) return;
+      const h = Math.min(d.cap, Math.max(GIT_LOG_MIN_H, d.startH + (d.startY - e.clientY)));
+      setLogHeight(h);
+      localStorage.setItem("ark.gitLog.height", String(h));
+    };
+    const end = () => {
+      logDrag.current = null;
+      setLogResizing(false);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", end);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "row-resize";
+    return () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", end);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [logResizing]);
 
   // 点击别处关闭 ⋯ 菜单
   useEffect(() => {
@@ -1164,7 +1219,7 @@ export const GitPanel = memo(function GitPanel({
         </div>
       </div>
 
-      <div className="gv-list">
+      <div className="gv-list" ref={listRef}>
         {loading ? (
           <div className="sidebar-hint">{t("tree.loading")}</div>
         ) : !status ? (
@@ -1189,7 +1244,8 @@ export const GitPanel = memo(function GitPanel({
                     </button>
                   </span>
                 </div>
-                {groupOpen("staged") && staged.map((f) => (
+                <Collapse open={groupOpen("staged")}>
+                {staged.map((f) => (
                   <FileRow
                     key={`s-${f.path}`}
                     f={f}
@@ -1199,6 +1255,7 @@ export const GitPanel = memo(function GitPanel({
                     onDiscard={discardOne}
                   />
                 ))}
+                </Collapse>
               </>
             )}
             {unstaged.length > 0 && (
@@ -1230,7 +1287,8 @@ export const GitPanel = memo(function GitPanel({
                     </button>
                   </span>
                 </div>
-                {groupOpen("changes") && unstaged.map((f) => (
+                <Collapse open={groupOpen("changes")}>
+                {unstaged.map((f) => (
                   <FileRow
                     key={`u-${f.path}`}
                     f={f}
@@ -1240,118 +1298,8 @@ export const GitPanel = memo(function GitPanel({
                     onDiscard={discardOne}
                   />
                 ))}
+                </Collapse>
               </>
-            )}
-            {logs && (
-              <div className="gv-log">
-                <div className="gv-group-head" onClick={() => toggleGroup("log")}>
-                  <Chevron open={groupOpen("log")} size={15} />
-                  <span className="gv-group">{t("git.recent")}</span>
-                </div>
-                {groupOpen("log") && (logs.length === 0 ? (
-                  <div className="sidebar-hint">{t("git.noCommits")}</div>
-                ) : (
-                  logs.map((l, index) => {
-                    const files = commitFiles[l.id];
-                    const graphRow = commitGraph.rows[index];
-                    // 只为当前行实际存在的轨道预留宽度。此前使用整段历史的
-                    // 最大轨道数，导致普通单线提交与标题之间也留下大块空白。
-                    const graphWidth = Math.min(76, 10 + (graphRow?.laneCount ?? 1) * 11);
-                    const [subject = l.short_id, ...bodyLines] = l.message.split("\n");
-                    const body = bodyLines.join("\n").trim();
-                    return (
-                      <div key={l.id} className={`git-log-wrap ${openCommit === l.id ? "open" : ""}`}>
-                        <div
-                          className="git-log-item"
-                          role="button"
-                          tabIndex={0}
-                          title={`${l.message}\n${l.author} · ${new Date(l.time * 1000).toLocaleString()}\n${t("git.commitExpand")}`}
-                          onClick={() => toggleCommit(l.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              toggleCommit(l.id);
-                            }
-                          }}
-                        >
-                          {graphRow && <GitGraphCell row={graphRow} width={graphWidth} />}
-                          <span className="git-log-content">
-                            <span className="git-log-subject-row">
-                              <span className="git-log-msg">{subject}</span>
-                              {l.refs.map((ref) => (
-                                <span key={`${ref.kind}-${ref.name}`} className={`git-ref-label ${ref.kind}`} title={ref.name}>
-                                  {ref.kind === "head" && <span className="git-ref-head-dot" />}
-                                  {ref.name}
-                                </span>
-                              ))}
-                              <span className="git-log-author">{l.author || t("git.unknownAuthor")}</span>
-                              {l.parents.length > 1 && <span className="git-merge-mark">{t("git.mergeCommit")}</span>}
-                            </span>
-                          </span>
-                          <Chevron open={openCommit === l.id} size={11} />
-                        </div>
-                        {openCommit === l.id && (
-                          <div className="git-commit-detail" style={{ marginLeft: graphWidth + 8 }}>
-                            <div className="git-commit-identity">
-                              {l.author || t("git.unknownAuthor")} · {new Date(l.time * 1000).toLocaleString()}
-                            </div>
-                            {body && <div className="git-commit-body">{body}</div>}
-                            <div className="git-commit-summary">
-                              <span>{t("git.commitChanged", { n: l.changed_files })}</span>
-                              <span className="git-stat-add">+{l.additions}</span>
-                              <span className="git-stat-del">−{l.deletions}</span>
-                              <button
-                                className="git-hash-copy"
-                                title={t("git.copyHash")}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void navigator.clipboard.writeText(l.id)
-                                    .then(() => onToast(t("git.hashCopied")))
-                                    .catch(() => onToast(t("tab.copyFailed")));
-                                }}
-                              >
-                                <span>{l.short_id}</span>
-                                <CopyIcon />
-                              </button>
-                            </div>
-                            <div className="git-commit-files">
-                            {files === undefined || files === "loading" ? (
-                              <div className="sidebar-hint">{t("git.commitLoading")}</div>
-                            ) : files === "error" ? (
-                              <div className="sidebar-hint">{t("git.commitLoadFail")}</div>
-                            ) : files.length === 0 ? (
-                              <div className="sidebar-hint">{t("git.commitNoFiles")}</div>
-                            ) : (
-                              files.map((f) => (
-                                <div
-                                  key={f.path}
-                                  className="git-commit-file"
-                                  role="button"
-                                  tabIndex={0}
-                                  title={`${f.path}（${CF_LABEL[f.status] ?? f.status}）\n${t("git.diffTitle")}`}
-                                  onClick={() => onOpenCommitFile(f.path, l.short_id)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Enter" || e.key === " ") {
-                                      e.preventDefault();
-                                      onOpenCommitFile(f.path, l.short_id);
-                                    }
-                                  }}
-                                >
-                                  <span className={`git-letter git-letter-cf-${f.status.toLowerCase()}`}>
-                                    {f.status}
-                                  </span>
-                                  <span className="git-commit-file-path">{f.path}</span>
-                                </div>
-                              ))
-                            )}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-                ))}
-              </div>
             )}
             {remotes && (
               <div className="gv-remotes">
@@ -1369,7 +1317,8 @@ export const GitPanel = memo(function GitPanel({
                     </button>
                   </span>
                 </div>
-                {groupOpen("remotes") && (remotes.length === 0 ? (
+                <Collapse open={groupOpen("remotes")}>
+                {remotes.length === 0 ? (
                   <div className="sidebar-hint">{t("git.remotesEmpty")}</div>
                 ) : (
                   remotes.map((r) => (
@@ -1400,12 +1349,141 @@ export const GitPanel = memo(function GitPanel({
                       </span>
                     </div>
                   ))
-                ))}
+                )}
+                </Collapse>
               </div>
             )}
           </>
         )}
       </div>
+
+      {/* 最近提交：独立成块（高度由顶边手柄拖拽），不再和变更列表挤同一个滚动区 */}
+      {logs && (
+        <div className={`gv-log ${logResizing ? "dragging" : ""}`} style={{ height: logHeight }}>
+          <span
+            className="gv-log-resizer"
+            title={t("git.logResize")}
+            onMouseDown={startLogResize}
+            onDoubleClick={() => {
+              // 双击复原默认高度（手柄 title 里承诺了）
+              setLogHeight(GIT_LOG_DEFAULT_H);
+              localStorage.setItem("ark.gitLog.height", String(GIT_LOG_DEFAULT_H));
+            }}
+            data-dragging={logResizing || undefined}
+          />
+          <div className="gv-group-head" onClick={() => toggleGroup("log")}>
+            <Chevron open={groupOpen("log")} size={15} />
+            <span className="gv-group">{t("git.recent")}</span>
+          </div>
+          <Collapse open={groupOpen("log")}>
+          <div className="gv-log-body">
+          {logs.length === 0 ? (
+            <div className="sidebar-hint">{t("git.noCommits")}</div>
+          ) : (
+            logs.map((l, index) => {
+              const files = commitFiles[l.id];
+              const graphRow = commitGraph.rows[index];
+              // 只为当前行实际存在的轨道预留宽度。此前使用整段历史的
+              // 最大轨道数，导致普通单线提交与标题之间也留下大块空白。
+              const graphWidth = Math.min(76, 10 + (graphRow?.laneCount ?? 1) * 11);
+              const [subject = l.short_id, ...bodyLines] = l.message.split("\n");
+              const body = bodyLines.join("\n").trim();
+              return (
+                <div key={l.id} className={`git-log-wrap ${openCommit === l.id ? "open" : ""}`}>
+                  <div
+                    className="git-log-item"
+                    role="button"
+                    tabIndex={0}
+                    title={`${l.message}\n${l.author} · ${new Date(l.time * 1000).toLocaleString()}\n${t("git.commitExpand")}`}
+                    onClick={() => toggleCommit(l.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        toggleCommit(l.id);
+                      }
+                    }}
+                  >
+                    {graphRow && <GitGraphCell row={graphRow} width={graphWidth} />}
+                    <span className="git-log-content">
+                      <span className="git-log-subject-row">
+                        <span className="git-log-msg">{subject}</span>
+                        {l.refs.map((ref) => (
+                          <span key={`${ref.kind}-${ref.name}`} className={`git-ref-label ${ref.kind}`} title={ref.name}>
+                            {ref.kind === "head" && <span className="git-ref-head-dot" />}
+                            {ref.name}
+                          </span>
+                        ))}
+                        <span className="git-log-author">{l.author || t("git.unknownAuthor")}</span>
+                        {l.parents.length > 1 && <span className="git-merge-mark">{t("git.mergeCommit")}</span>}
+                      </span>
+                    </span>
+                    <Chevron open={openCommit === l.id} size={11} />
+                  </div>
+                  <Collapse open={openCommit === l.id} innerStyle={{ marginLeft: graphWidth + 8 }}>
+                    <div className="git-commit-detail">
+                      <div className="git-commit-identity">
+                        {l.author || t("git.unknownAuthor")} · {new Date(l.time * 1000).toLocaleString()}
+                      </div>
+                      {body && <div className="git-commit-body">{body}</div>}
+                      <div className="git-commit-summary">
+                        <span>{t("git.commitChanged", { n: l.changed_files })}</span>
+                        <span className="git-stat-add">+{l.additions}</span>
+                        <span className="git-stat-del">−{l.deletions}</span>
+                        <button
+                          className="git-hash-copy"
+                          title={t("git.copyHash")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void navigator.clipboard.writeText(l.id)
+                              .then(() => onToast(t("git.hashCopied")))
+                              .catch(() => onToast(t("tab.copyFailed")));
+                          }}
+                        >
+                          <span>{l.short_id}</span>
+                          <CopyIcon />
+                        </button>
+                      </div>
+                      <div className="git-commit-files">
+                      {files === undefined || files === "loading" ? (
+                        <div className="sidebar-hint">{t("git.commitLoading")}</div>
+                      ) : files === "error" ? (
+                        <div className="sidebar-hint">{t("git.commitLoadFail")}</div>
+                      ) : files.length === 0 ? (
+                        <div className="sidebar-hint">{t("git.commitNoFiles")}</div>
+                      ) : (
+                        files.map((f) => (
+                          <div
+                            key={f.path}
+                            className="git-commit-file"
+                            role="button"
+                            tabIndex={0}
+                            title={`${f.path}（${CF_LABEL[f.status] ?? f.status}）\n${t("git.diffTitle")}`}
+                            onClick={() => onOpenCommitFile(f.path, l.short_id)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                onOpenCommitFile(f.path, l.short_id);
+                              }
+                            }}
+                          >
+                            <span className={`git-letter git-letter-cf-${f.status.toLowerCase()}`}>
+                              {f.status}
+                            </span>
+                            <span className="git-commit-file-path">{f.path}</span>
+                          </div>
+                        ))
+                      )}
+                      </div>
+                    </div>
+                  </Collapse>
+                </div>
+              );
+            })
+          )}
+          </div>
+          </Collapse>
+        </div>
+      )}
     </div>
   );
 });

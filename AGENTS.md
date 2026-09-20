@@ -26,6 +26,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml  # 只跑 Rust 测试
 - **HTML 预览**：任何渲染外部/文档 HTML 必须经 `src/html-safety.ts` 的 `sanitizePreviewHtml`（DOMPurify）。
 - **主题**：全部用 `src/styles.css` 的 CSS 变量（冷蓝灰：深色为 One Dark 系，浅色为冷白 + 冷灰侧栏），新 UI 不要写死颜色。改配色要一起动三处：`styles.css` 的 token、`src/monaco-theme.ts`（`ark-dark`/`ark-light` 编辑器语法色）、`src/components/TerminalPane.tsx` 的 xterm 主题（底色＝`--panel-bg`），漏一处就会露出对不上色的色块。
 - **日志**：Rust 侧用 `logger.rs` 的 `logAdd` 写入应用日志，关键用户操作（git 操作、粘贴等）记录 `info` 级。
+- **折叠/展开动画统一用 `src/components/Collapse.tsx`**：内容常驻 + CSS `grid-template-rows: 0fr ↔ 1fr` 过渡（不用 JS 量高度，内容变化也不跳），折叠时靠 `visibility` 延迟隐藏，避免 Tab 焦点落进看不见的内容里。别再写 `{open && <div>…</div>}` 的条件渲染——那样没有动画。
 - 注释风格：中文注释，且只解释“为什么”（坑、约束、历史 bug），不复述代码。
 - 数据库：SQLite WAL，连接用 `Arc<Mutex<Connection>>` 共享。
 

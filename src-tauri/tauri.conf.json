@@ -49,7 +49,7 @@
         "name": "Text File",
         "description": "Text or source code file",
         "ext": ["txt", "md", "json", "yml", "yaml", "toml", "js", "ts", "tsx", "jsx", "css", "html", "rs", "py", "sh"],
-        "contentTypes": ["public.text", "public.source-code", "public.data"],
+        "contentTypes": ["public.text", "public.source-code", "public.data", "public.utf8-plain-text", "net.daringfireball.markdown"],
         "role": "Editor",
         "rank": "Alternate"
       },

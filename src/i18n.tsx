@@ -124,6 +124,7 @@ const DICT: Record<string, Entry> = {
   "tree.external.expand": { zh: "展开外部文件", en: "Expand external files" },
   "tree.external.collapse": { zh: "折叠外部文件", en: "Collapse external files" },
   "tree.external.resize": { zh: "拖拽调整高度", en: "Drag to resize" },
+  "git.logResize": { zh: "拖拽调整高度（双击复原）", en: "Drag to resize (double-click to reset)" },
   "tree.external.close": { zh: "关闭此外部文件", en: "Close external file" },
   "tree.pasting": { zh: "正在粘贴…", en: "Pasting…" },
   "tree.newFileName": { zh: "新建文件名：", en: "New file name:" },
