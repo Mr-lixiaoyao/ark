@@ -34,6 +34,12 @@ fi
 echo "==> 安装到 $DEST"
 cp -R "$APP" "$DEST"
 
+# 保险：若曾有人手动覆盖过 bundle 内部分文件，旧 CodeResources 会与内容
+# 不匹配，macOS 会把 app 视为损坏、Dock 图标显示为「?」。安装后统一
+# ad-hoc 重签，保证签名与内容一致。
+echo "==> ad-hoc 重签名"
+codesign --force --deep -s - "$DEST"
+
 echo "==> 重注册 LaunchServices"
 "$LSREG" -f "$DEST"
 

@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { aiListModels } from "../api";
 import { Select } from "./Select";
 import { useT, type Lang } from "../i18n";
@@ -128,6 +128,8 @@ function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; la
 
 export const SettingsModal = memo(function SettingsModal({ open, settings, onClose, onChange }: Props) {
   const t = useT();
+  const modalRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   // 模型自动获取：null = 手填模式；列表非空则显示下拉（主流 OpenAI 兼容服务都
   // 实现 /models；失败回落手填，见 fetchModels）
   const [models, setModels] = useState<string[] | null>(null);
@@ -142,7 +144,43 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
+
+  // 打开时把键盘焦点移入弹窗，关闭后交还给触发控件。
+  useEffect(() => {
+    if (!open) return;
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const modal = modalRef.current;
+    const first = modal?.querySelector<HTMLElement>('button, input, select, textarea, [tabindex]:not([tabindex="-1"])');
+    (first ?? modal)?.focus();
+    return () => {
+      previousFocusRef.current?.focus();
+      previousFocusRef.current = null;
+    };
+  }, [open]);
   if (!open) return null;
+
+  const trapTab = (e: React.KeyboardEvent) => {
+    if (e.key !== "Tab") return;
+    const modal = modalRef.current;
+    if (!modal) return;
+    const focusables = modal.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    );
+    if (focusables.length === 0) {
+      e.preventDefault();
+      modal.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
 
   const fetchModels = async () => {
     setFetching(true);
@@ -159,7 +197,16 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
   };
   return (
     <div className="modal-mask" onClick={onClose}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label={t("set.title")} onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={modalRef}
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("set.title")}
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={trapTab}
+      >
         <div className="modal-header">
           <span className="modal-title">{t("set.title")}</span>
           <button className="icon-btn" title={t("set.close")} aria-label={t("set.close")} onClick={onClose}>
@@ -179,6 +226,7 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
                   <button
                     key={o.value}
                     className={`segmented-item ${settings.theme === o.value ? "active" : ""}`}
+                    aria-pressed={settings.theme === o.value}
                     onClick={() => onChange({ theme: o.value })}
                   >
                     {t(o.label)}
@@ -193,6 +241,7 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
                   <button
                     key={o.value}
                     className={`segmented-item ${settings.language === o.value ? "active" : ""}`}
+                    aria-pressed={settings.language === o.value}
                     onClick={() => onChange({ language: o.value })}
                   >
                     {t(o.label)}
@@ -220,6 +269,7 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
                   <button
                     key={s}
                     className={`segmented-item ${settings.fontSize === s ? "active" : ""}`}
+                    aria-pressed={settings.fontSize === s}
                     onClick={() => onChange({ fontSize: s })}
                   >
                     {s}
@@ -234,6 +284,7 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
                   <button
                     key={s}
                     className={`segmented-item ${settings.tabSize === s ? "active" : ""}`}
+                    aria-pressed={settings.tabSize === s}
                     onClick={() => onChange({ tabSize: s })}
                   >
                     {s}
@@ -264,6 +315,7 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
                   <button
                     key={value}
                     className={`segmented-item ${settings.lspMode === value ? "active" : ""}`}
+                    aria-pressed={settings.lspMode === value}
                     onClick={() => onChange({ lspMode: value })}
                   >
                     {t(`set.lsp.${value}`)}

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+type PendingRequests = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>;
 
 #[derive(Clone, Serialize)]
 pub struct LspServerInfo {
@@ -78,7 +79,7 @@ struct LspSession {
     server_id: String,
     stdin: Arc<Mutex<ChildStdin>>,
     child: Mutex<Child>,
-    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>,
+    pending: PendingRequests,
     next_id: AtomicU64,
     status: Arc<Mutex<String>>,
     capabilities: Mutex<Value>,
@@ -209,7 +210,7 @@ fn spawn_reader(
     server_id: String,
     stdout: std::process::ChildStdout,
     stdin: Arc<Mutex<ChildStdin>>,
-    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>,
+    pending: PendingRequests,
     status: Arc<Mutex<String>>,
 ) {
     std::thread::spawn(move || {

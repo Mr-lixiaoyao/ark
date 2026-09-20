@@ -44,8 +44,7 @@ const DICT: Record<string, Entry> = {
   "cmd.noMatches": { zh: "没有匹配的命令", en: "No matching commands" },
   "cmd.toLight": { zh: "切换为浅色主题", en: "Switch to Light Theme" },
   "cmd.toDark": { zh: "切换为深色主题", en: "Switch to Dark Theme" },
-  "cmd.collapseSidebar": { zh: "折叠侧栏", en: "Collapse Sidebar" },
-  "cmd.expandSidebar": { zh: "展开侧栏", en: "Expand Sidebar" },
+
   "cmd.openPanel": { zh: "打开底部面板", en: "Open Panel" },
   "cmd.closePanel": { zh: "关闭底部面板", en: "Close Panel" },
   "cmd.settings": { zh: "打开设置", en: "Open Settings" },
@@ -83,12 +82,12 @@ const DICT: Record<string, Entry> = {
   "status.tabSize": { zh: "制表符: {n}", en: "Tab: {n}" },
 
   // ===== 顶部标题栏 =====
-  "tb.back": { zh: "后退", en: "Back" },
-  "tb.forward": { zh: "前进", en: "Forward" },
-  "tb.searchPlaceholder": { zh: "搜索当前项目文件…（⌘P）", en: "Search files in current project… (⌘P)" },
-  "tb.searchNoProject": { zh: "选择项目后可搜索文件", en: "Select a project to search files" },
-  "tb.noResults": { zh: "无匹配文件", en: "No matching files" },
-  "tb.toggleSidebar": { zh: "切换主侧栏（⌘B）", en: "Toggle Primary Side Bar (⌘B)" },
+  "tb.back": { zh: "上一编辑位置", en: "Previous editor location" },
+  "tb.forward": { zh: "下一编辑位置", en: "Next editor location" },
+  "tb.searchPlaceholder": { zh: "搜索文件名或内容…（⌘P）", en: "Search filenames or contents… (⌘P)" },
+  "tb.searchNoProject": { zh: "选择项目后可搜索文件和内容", en: "Select a project to search files and contents" },
+  "tb.noResults": { zh: "无匹配文件或内容", en: "No matching files or contents" },
+  "tb.searching": { zh: "正在搜索文件名和内容…", en: "Searching filenames and contents…" },
   "tb.togglePanel": { zh: "切换面板（⌘J）", en: "Toggle Panel (⌘J)" },
 
   // ===== 终端 =====
@@ -117,13 +116,15 @@ const DICT: Record<string, Entry> = {
   "tree.reveal": { zh: "在访达中显示", en: "Reveal in Finder" },
   "tree.openTerminal": { zh: "在终端中打开", en: "Open in Terminal" },
   "tree.openEditor": { zh: "在编辑器中打开", en: "Open in Editor" },
-  "tree.search": { zh: "搜索文件…", en: "Search files…" },
   "tree.collapseAll": { zh: "全部折叠", en: "Collapse all" },
   "tree.refresh": { zh: "刷新", en: "Refresh" },
   "tree.loading": { zh: "加载中…", en: "Loading…" },
   "tree.empty": { zh: "目录为空", en: "Directory is empty" },
-  "tree.noMatch": { zh: "没有匹配的文件", en: "No matching files" },
   "tree.external": { zh: "外部文件", en: "External Files" },
+  "tree.external.expand": { zh: "展开外部文件", en: "Expand external files" },
+  "tree.external.collapse": { zh: "折叠外部文件", en: "Collapse external files" },
+  "tree.external.resize": { zh: "拖拽调整高度", en: "Drag to resize" },
+  "tree.external.close": { zh: "关闭此外部文件", en: "Close external file" },
   "tree.pasting": { zh: "正在粘贴…", en: "Pasting…" },
   "tree.newFileName": { zh: "新建文件名：", en: "New file name:" },
   "tree.newFolderName": { zh: "新建文件夹名：", en: "New folder name:" },
@@ -232,6 +233,8 @@ const DICT: Record<string, Entry> = {
   "bin.actualSize": { zh: "原始尺寸", en: "Actual size" },
   "bin.fitWindow": { zh: "适应窗口", en: "Fit to window" },
   "bin.docError": { zh: "文档预览失败", en: "Failed to preview document" },
+  "bin.imageError": { zh: "图片加载失败", en: "Failed to load image" },
+  "bin.assetDenied": { zh: "无法读取该文件，请确认它仍然存在", en: "Cannot read this file — make sure it still exists" },
 
   // ===== 变更视图 =====
   "git.title": { zh: "变更", en: "Changes" },
@@ -436,6 +439,8 @@ const DICT: Record<string, Entry> = {
   "log.clearConfirm": { zh: "清空所有日志？", en: "Clear all logs?" },
 
   // ===== 通用 =====
+  "select.placeholder": { zh: "请选择", en: "Select…" },
+  "select.empty": { zh: "暂无选项", en: "No options" },
   "common.allSynced": { zh: "所有项目均已同步 ✓", en: "All projects are in sync ✓" },
   "common.remoteUpdates": { zh: "{n} 个项目有远程更新（{list}）", en: "{n} project(s) have remote updates ({list})" },
   "common.confirm": { zh: "确定", en: "OK" },

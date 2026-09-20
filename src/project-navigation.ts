@@ -1,5 +1,6 @@
 import * as monaco from "monaco-editor";
 import { findCodeDefinitions, type IndexedFile } from "./api";
+import { ensureDefinitionModels } from "./definition-model";
 
 type SymbolLocation = {
   name: string;
@@ -141,7 +142,7 @@ async function remoteDefinitions(name: string, owner?: string): Promise<monaco.l
   if (!indexedRoot) return [];
   try {
     const found = await findCodeDefinitions(indexedRoot, name, owner);
-    return found.map((item) => ({
+    const locations = found.map((item) => ({
       uri: monaco.Uri.file(item.abs_path),
       range: {
         startLineNumber: item.line,
@@ -150,6 +151,8 @@ async function remoteDefinitions(name: string, owner?: string): Promise<monaco.l
         endColumn: item.column + name.length,
       },
     }));
+    await ensureDefinitionModels(locations);
+    return locations;
   } catch {
     return [];
   }

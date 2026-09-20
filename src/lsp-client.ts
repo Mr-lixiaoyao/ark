@@ -8,6 +8,7 @@ import {
   setLspUiStatus,
   type LspMode,
 } from "./lsp-status";
+import { ensureDefinitionModels } from "./definition-model";
 
 type DocumentState = {
   model: monaco.editor.ITextModel;
@@ -324,7 +325,9 @@ function registerProviders(): void {
         textDocument: textDocument(model),
         position: position(pos),
       });
-      return locations(result);
+      const found = locations(result);
+      await ensureDefinitionModels(found);
+      return found;
     },
   });
 

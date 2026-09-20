@@ -125,7 +125,7 @@ pub async fn generate_commit_message(
     let content = extract_content(msg).ok_or_else(|| {
         let snippet = body.chars().take(300).collect::<String>();
         logger::log(&logger, "error", "ai", &format!("AI 响应缺少提交信息，原始响应：{snippet}"));
-        format!("AI 响应缺少提交信息（原始响应已写入日志）")
+        "AI 响应缺少提交信息（原始响应已写入日志）".to_string()
     })?;
 
     // 清理整体首尾的代码块围栏/引号与空行，保留多行结构（subject + body 要点）

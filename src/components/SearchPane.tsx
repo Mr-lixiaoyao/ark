@@ -54,7 +54,10 @@ export function SearchPane({ projectPath, focusSignal, onOpenFile, onToast }: Pr
     setSearching(true);
     const s = ++seq.current;
     try {
-      const res = await grepFiles(projectPath, trimmed, 500);
+      const res = await grepFiles(projectPath, trimmed, 500, {
+        scope: "search-pane",
+        generation: s,
+      });
       if (s !== seq.current) return;
       setGroups(groupMatches(res));
       if (res.length === 0) setGroups([]);

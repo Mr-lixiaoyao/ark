@@ -35,7 +35,7 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ignore = "0.4"
 notify = "7"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "process", "io-util", "sync"] }
 # 关闭 ssh/https（M4 网络操作走系统 git CLI），仅保留本地读操作，避免 openssl 依赖
 git2 = { version = "0.19", default-features = false, features = ["vendored-libgit2"] }
 # 内嵌终端（PTY）

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import DOMPurify from "dompurify";
-import { docToHtml, readFileBinary } from "../api";
+import { allowAssetFile, docToHtml, readFileBinary } from "../api";
+import { sanitizePreviewHtml } from "../html-safety";
 import { useT } from "../i18n";
 
 /** 二进制可预览类型：图片/PDF/音视频走 asset 协议直读；Office 文档走 read_file_binary / textutil 解析 */
@@ -34,19 +34,30 @@ function ImageViewer({ src, name }: { src: string; name: string }) {
   const t = useT();
   const [zoomed, setZoomed] = useState(false);
   const [dims, setDims] = useState<string | null>(null);
+  // 文件损坏、超大、或 asset 未放行时 <img> 都只会静默失败，只剩空白棋盘格，
+  // 用户看不出是加载失败还是图本来就是空的——所以显式报出来
+  const [failed, setFailed] = useState(false);
   return (
     <>
       <div className="bin-viewer image">
-        <img
-          className={zoomed ? "bin-image pixel" : "bin-image"}
-          src={src}
-          alt={name}
-          draggable={false}
-          onLoad={(e) => {
-            const img = e.currentTarget;
-            if (img.naturalWidth > 0) setDims(formatDims(img.naturalWidth, img.naturalHeight));
-          }}
-        />
+        {failed ? (
+          <div className="bin-error">
+            <p>{t("bin.imageError")}</p>
+            <p className="dim">{name}</p>
+          </div>
+        ) : (
+          <img
+            className={zoomed ? "bin-image pixel" : "bin-image"}
+            src={src}
+            alt={name}
+            draggable={false}
+            onError={() => setFailed(true)}
+            onLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth > 0) setDims(formatDims(img.naturalWidth, img.naturalHeight));
+            }}
+          />
+        )}
       </div>
       <div className="bin-status">
         <span className="bin-name" title={name}>{name}</span>
@@ -97,12 +108,12 @@ function DocumentPreview({ path }: { path: string }) {
         if (kind === "docx") {
           const mammoth = await import("mammoth");
           const { value } = await mammoth.convertToHtml({ arrayBuffer: buf! });
-          if (!cancelled) setState({ status: "docx", html: DOMPurify.sanitize(value) });
+          if (!cancelled) setState({ status: "docx", html: sanitizePreviewHtml(value) });
         } else if (kind === "doc") {
           // 旧式二进制格式 mammoth 不支持：macOS textutil 转 HTML，取 body 复用 docx 渲染
           const full = await docToHtml(path);
           const body = new DOMParser().parseFromString(full, "text/html").body.innerHTML;
-          if (!cancelled) setState({ status: "docx", html: DOMPurify.sanitize(body) });
+          if (!cancelled) setState({ status: "docx", html: sanitizePreviewHtml(body) });
         } else if (kind === "xlsx") {
           const XLSX = await import("xlsx");
           // dense:true 兼容稀疏工作表；sheet_to_html 输出完整 HTML 文档，取其中的 table
@@ -110,7 +121,7 @@ function DocumentPreview({ path }: { path: string }) {
           const sheets = wb.SheetNames.map((name) => {
             const full = XLSX.utils.sheet_to_html(wb.Sheets[name]);
             const table = new DOMParser().parseFromString(full, "text/html").querySelector("table");
-            return { name, html: table?.outerHTML ?? "" };
+            return { name, html: sanitizePreviewHtml(table?.outerHTML ?? "") };
           }).filter((s) => s.html);
           if (!cancelled) setState({ status: "xlsx", sheets });
         } else if (kind === "pptx") {
@@ -187,20 +198,46 @@ function DocumentPreview({ path }: { path: string }) {
   );
 }
 
-/** 按扩展名渲染对应的二进制预览视图；仅当 previewKind(path) 非 null 时使用 */
-export function BinaryFileView({ path, name }: { path: string; name: string }) {
-  const kind = previewKind(path);
-  if (!kind) return null;
-  if (kind === "docx" || kind === "doc" || kind === "xlsx" || kind === "pptx") {
+/** asset 协议按需放行：tauri.conf.json 的 assetProtocol.scope 是空数组（即不放行任何
+ *  路径），必须先把目标文件授权进 scope，否则 <img>/<video>/<iframe> 发出的 asset://
+ *  请求会被 asset 处理器判 403 并返回空 body——表现为一片空白且没有任何报错。
+ *  只授权当前这一个文件，不等于放开整块磁盘。 */
+function useAssetScope(path: string): "pending" | "ready" | "failed" {
+  const [status, setStatus] = useState<"pending" | "ready" | "failed">("pending");
+  useEffect(() => {
+    let cancelled = false;
+    setStatus("pending");
+    allowAssetFile(path)
+      .then(() => {
+        if (!cancelled) setStatus("ready");
+      })
+      .catch(() => {
+        if (!cancelled) setStatus("failed");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+  return status;
+}
+
+/** asset 协议直读类预览（图片 / PDF / 音视频）：先授权，再交给 WebView 加载 */
+function AssetFileView({ path, name, kind }: { path: string; name: string; kind: BinaryPreviewKind }) {
+  const t = useT();
+  const status = useAssetScope(path);
+  if (status !== "ready") {
     return (
-      <div className="bin-preview">
-        <DocumentPreview path={path} />
+      <div className="bin-viewer">
+        <div className="bin-error">
+          <p>{status === "failed" ? t("bin.assetDenied") : t("ed.loading")}</p>
+          <p className="dim">{path}</p>
+        </div>
       </div>
     );
   }
   const src = convertFileSrc(path);
   return (
-    <div className="bin-preview">
+    <>
       {kind === "image" && <ImageViewer src={src} name={name} />}
       {kind === "pdf" && (
         // WKWebView / WebView2 内置 PDF 渲染；asset 协议直读磁盘，不受文本预览 2MB 上限约束
@@ -217,6 +254,23 @@ export function BinaryFileView({ path, name }: { path: string; name: string }) {
             </>
           )}
         </div>
+      )}
+    </>
+  );
+}
+
+const DOCUMENT_KINDS: BinaryPreviewKind[] = ["docx", "doc", "xlsx", "pptx"];
+
+/** 按扩展名渲染对应的二进制预览视图；仅当 previewKind(path) 非 null 时使用 */
+export function BinaryFileView({ path, name }: { path: string; name: string }) {
+  const kind = previewKind(path);
+  if (!kind) return null;
+  return (
+    <div className="bin-preview">
+      {DOCUMENT_KINDS.includes(kind) ? (
+        <DocumentPreview path={path} />
+      ) : (
+        <AssetFileView path={path} name={name} kind={kind} />
       )}
     </div>
   );

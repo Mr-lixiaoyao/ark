@@ -3,19 +3,20 @@
    冷中性色表面、清晰字阶、紧凑几何；强调色只表达焦点与状态。
    ============================================================ */
 :root {
-  --bg: #fbfbfc;
-  --bg-sidebar: #f3f4f7;
-  --bg-subtle: #eef0f4;
-  --bg-hover: #e7e9ee;
-  --bg-active: #dfe4ee;
+  /* 中性灰参考 VS Code Light+：正文对比度略降，长时间看不刺眼 */
+  --bg: #ffffff;
+  --bg-sidebar: #f3f3f3;
+  --bg-subtle: #ececec;
+  --bg-hover: #e8e8e8;
+  --bg-active: #e4e6f1;
   --bg-elevated: #ffffff;
 
-  --border: #dfe1e7;
-  --border-strong: #c7cbd4;
+  --border: #e5e5e5;
+  --border-strong: #cecece;
 
-  --fg: #17191f;
-  --fg-secondary: #555b67;
-  --fg-muted: #747b89;
+  --fg: #333333;
+  --fg-secondary: #616161;
+  --fg-muted: #8a8a8a;
 
   --accent: #5b78f6;
   --accent-hover: #4969ee;
@@ -50,7 +51,7 @@
   /* 缓动：全局统一 150ms */
   --ease: 150ms cubic-bezier(0.25, 0.1, 0.25, 1);
 
-  --bg-gradient: linear-gradient(180deg, #fbfbfc 0%, #f7f8fa 100%);
+  --bg-gradient: linear-gradient(180deg, #ffffff 0%, #fafafa 100%);
 
   /* 底部面板（终端/日志）固定深色：与终端背景一致，不随主题切换 */
   --panel-bg: #1a1a1e;
@@ -67,19 +68,20 @@
 }
 
 [data-theme="dark"] {
-  --bg: #111216;
-  --bg-sidebar: #15161b;
-  --bg-subtle: #1b1d23;
-  --bg-hover: #242730;
-  --bg-active: #292d38;
-  --bg-elevated: #1a1c22;
+  /* VS Code Dark+ 同款表面色：#1e1e1e 系，比纯黑柔和 */
+  --bg: #1e1e1e;
+  --bg-sidebar: #252526;
+  --bg-subtle: #2d2d2d;
+  --bg-hover: #2a2d2e;
+  --bg-active: #37373d;
+  --bg-elevated: #252526;
 
-  --border: #292c34;
-  --border-strong: #3a3e49;
+  --border: #3c3c3c;
+  --border-strong: #4f4f4f;
 
-  --fg: #f1f3f7;
-  --fg-secondary: #b4bac6;
-  --fg-muted: #858c9a;
+  --fg: #cccccc;
+  --fg-secondary: #a8a8a8;
+  --fg-muted: #808080;
 
   --accent: #7892ff;
   --accent-hover: #8da3ff;
@@ -99,16 +101,16 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.34);
   --shadow-lg: 0 16px 42px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.34);
 
-  --bg-gradient: linear-gradient(180deg, #131419 0%, #101115 100%);
+  --bg-gradient: linear-gradient(180deg, #1e1e1e 0%, #1b1b1b 100%);
 
-  --panel-bg: #111216;
-  --panel-bar: #17191f;
+  --panel-bg: #1e1e1e;
+  --panel-bar: #252526;
   --panel-fg: #eef0f5;
   --panel-fg-muted: #aab0bc;
   --panel-fg-faint: #858c9a;
-  --panel-border: #292c34;
-  --panel-btn-bg: #1d2027;
-  --panel-btn-bg-hover: #272a33;
+  --panel-border: #3c3c3c;
+  --panel-btn-bg: #2d2d2d;
+  --panel-btn-bg-hover: #37373d;
 }
 
 * {
@@ -295,7 +297,8 @@ textarea {
   animation: modal-in 0.12s ease;
 }
 .tb-search-item {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
   width: 100%;
@@ -310,7 +313,8 @@ textarea {
   cursor: pointer;
   white-space: nowrap;
 }
-.tb-search-item:hover {
+.tb-search-item:hover,
+.tb-search-item.selected {
   background: var(--bg-hover);
 }
 .tb-search-name {
@@ -319,12 +323,20 @@ textarea {
   white-space: nowrap;
 }
 .tb-search-dir {
-  margin-left: auto;
-  max-width: 45%;
+  max-width: 210px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg-muted);
+  font-size: 11px;
+}
+.tb-search-preview {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-secondary);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 11px;
 }
 .tb-search-empty {
@@ -340,294 +352,7 @@ body[data-platform="macos"] .title-bar {
 /* 拖动由 Tauri 的 data-tauri-drag-region 属性 + core:window:allow-start-dragging 权限处理，
    空白左右区（.tb-side.left / .right）即拖动热区，按钮仍可点击 */
 
-/* ---------- 侧栏（Codex 风格，可折叠） ---------- */
-.sidebar-wrap {
-  flex: 0 0 auto;
-  width: 264px;
-  display: flex;
-  min-height: 0;
-  overflow: hidden;
-  transition: width 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-}
-.sidebar-wrap.collapsed {
-  width: 48px;
-  transition: width 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-}
-/* 拖拽调宽：实时跟随不加过渡动画（松开/折叠时恢复过渡） */
-.sidebar-wrap.dragging {
-  transition: none;
-}
-/* 右侧拖拽手柄 */
-.drag-handle {
-  flex: 0 0 5px;
-  cursor: col-resize;
-  background: transparent;
-  position: relative;
-  z-index: 5;
-}
-.drag-handle:hover,
-.drag-handle[data-dragging] {
-  background: var(--accent, #4a6cf7);
-  opacity: 0.55;
-}
-.sidebar {
-  flex: 1;
-  width: 264px;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  min-width: 0;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--border);
-  overflow: hidden;
-  transition: background-color var(--ease);
-}
 
-/* 品牌与折叠按钮行已移除（⌘B / 标题栏布局开关折叠侧栏）；导航顶格 */
-.side-nav {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 10px 10px 11px;
-}
-.side-nav-item {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 34px;
-  padding: 6px 10px 6px 12px;
-  border: none;
-  border-radius: var(--radius);
-  background: none;
-  color: var(--fg-secondary);
-  font-size: var(--font-body);
-  cursor: pointer;
-  text-align: left;
-  transition: background-color var(--ease), color var(--ease);
-}
-.side-nav-item:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-.side-nav-item.active {
-  background: color-mix(in srgb, var(--accent) 10%, var(--bg-sidebar));
-  color: var(--fg);
-  font-weight: 600;
-}
-.side-nav-item.active::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--accent);
-}
-.side-nav-item svg {
-  flex: 0 0 auto;
-  opacity: 0.85;
-}
-.side-nav-kbd {
-  margin-left: auto;
-  font-size: 10px;
-  color: var(--fg-muted);
-  font-family: ui-monospace, "SF Mono", Menlo, monospace;
-}
-
-/* 分区标签（Apple 式：小字 + 字距） */
-.side-section {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px 6px;
-}
-.side-section-label {
-  font-size: var(--font-caption);
-  font-weight: 600;
-  letter-spacing: var(--label-tracking);
-  color: var(--fg-muted);
-  text-transform: none;
-}
-.side-section .icon-btn {
-  width: 22px;
-  height: 22px;
-  font-size: 13px;
-}
-
-.sidebar-content {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-}
-.sidebar-pane {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-}
-
-/* 旧结构兼容（FileTree 自带头部） */
-.sidebar-header {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end; /* 项目名由搜索框空态展示，按钮靠右 */
-  padding: 10px 12px 6px 12px;
-}
-.sidebar-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sidebar-actions {
-  display: flex;
-  gap: 2px;
-  flex: 0 0 auto;
-}
-.sidebar-body {
-  flex: 1;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 2px 8px 12px;
-}
-
-/* 底部栏 */
-.sidebar-footer {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border);
-}
-.sidebar-footer-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  min-width: 0;
-  padding: 6px 9px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: none;
-  color: var(--fg-secondary);
-  font-size: 13.5px;
-  cursor: pointer;
-  text-align: left;
-  transition: background-color 0.12s ease, color 0.12s ease;
-}
-.sidebar-footer-btn:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-
-/* 折叠后的浮动重开按钮 */
-/* 折叠态：VSCode 式图标栏 */
-.rail {
-  flex: 1;
-  width: 48px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  min-height: 0;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--border);
-}
-.rail-top {
-  flex: 0 0 auto;
-  padding: 12px 0 8px;
-}
-.rail-nav {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.rail-bottom {
-  margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-bottom: 10px;
-}
-.rail-item {
-  width: 34px;
-  height: 34px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: none;
-  border-radius: 8px;
-  background: none;
-  color: var(--fg-muted);
-  cursor: pointer;
-  transition: background-color 0.12s ease, color 0.12s ease;
-}
-.rail-item:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-.rail-item.active {
-  background: var(--bg-active);
-  color: var(--fg);
-}
-.rail-item:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-/* 文件树工具栏与搜索 */
-.tree-toolbar {
-  flex: 0 0 auto;
-  padding: 0 12px 8px;
-}
-.tree-search {
-  width: 100%;
-  background: var(--bg);
-  color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 5px 10px;
-  font-size: 12px;
-  outline: none;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-.tree-search:focus {
-  border-color: var(--border-strong);
-  box-shadow: 0 0 0 3px rgba(16, 16, 20, 0.05);
-}
-[data-theme="dark"] .tree-search:focus {
-  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.06);
-}
-.tree-search::placeholder {
-  /* 空态显示项目名（需求）：比普通提示更醒目 */
-  color: var(--fg-secondary);
-  font-weight: 500;
-}
-.sidebar-hint {
-  color: var(--fg-muted);
-  padding: 10px 8px;
-  text-align: center;
-  font-size: 12px;
-}
-.sidebar-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  padding: 48px 10px;
-  color: var(--fg-muted);
-}
 
 /* ---------- 通用控件 ---------- */
 .icon-btn {
@@ -847,12 +572,14 @@ body[data-platform="macos"] .title-bar {
 }
 
 /* ---------- 文件树 ---------- */
+/* 字号与行高参考 VS Code 资源管理器（13px / 紧凑行高） */
 .tree-node {
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 28px;
-  padding: 4px 8px 4px 0;
+  min-height: 26px;
+  padding: 3px 8px 3px 0;
+  font-size: 13px;
   white-space: nowrap;
   cursor: pointer;
   border-radius: var(--radius);
@@ -902,24 +629,384 @@ body[data-platform="macos"] .title-bar {
   border-radius: 50%;
   animation: spin 0.7s linear infinite;
 }
-/* 外部文件分组（项目外打开的文件） */
+/* 外部文件分组：独立面板钉在侧栏底部，不随主树滚动。
+   默认高度由 CSS 给出，展开时 inline style（externalHeight）覆盖；
+   折叠后只剩标题栏贴在最下面 */
 .tree-external {
-  margin-top: 8px;
-  padding-top: 6px;
+  flex: 0 0 auto;
+  height: 180px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--border);
+  background: var(--bg-sidebar);
+}
+.tree-external.collapsed {
+  height: auto;
+}
+.tree-external.dragging {
+  transition: none;
+}
+/* 顶边拖拽手柄：向上拖变高 / 向下拖变矮（同底部面板 resizer） */
+.external-resizer {
+  flex: 0 0 5px;
+  cursor: row-resize;
+  background: transparent;
+  position: relative;
+  z-index: 5;
+}
+.external-resizer:hover,
+.external-resizer[data-dragging] {
+  background: var(--accent, #4a6cf7);
+  opacity: 0.55;
+}
+
+/* ---------- 侧边栏（Sidebar）----------
+   横向两列：面板本体 + 右侧拖拽手柄（对应 Sidebar.tsx 里 .sidebar 与 .drag-handle 的
+   DOM 顺序）。别改成 flex-direction: column —— 手柄自带 min-height:100%，在列方向会
+   占满整列高度，.sidebar（flex:1 且 overflow:hidden）被挤成 0 高，左侧栏就只剩一条
+   背景色空栏（历史 bug：删 AI 面板重构 CSS 时踩过）。 */
+.sidebar-wrap {
+  flex: 0 0 auto;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  transition: width 0.2s cubic-bezier(0.4, 0, 0.2, 1), background-color var(--ease), border-color var(--ease);
+}
+
+/* 拖拽调宽：实时跟随不加过渡动画（松开/折叠时恢复过渡） */
+.sidebar-wrap.dragging {
+  transition: none;
+}
+
+/* 展开态 */
+.sidebar {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.side-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.side-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  font-size: 13px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.side-nav-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.side-nav-item.active {
+  background: var(--bg-active);
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.side-nav-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* 侧栏分区标题（项目列表用：小字 + 字距） */
+.side-section {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px 6px;
+}
+
+.side-section-label {
+  font-size: var(--font-caption);
+  font-weight: 600;
+  letter-spacing: var(--label-tracking);
+  color: var(--fg-muted);
+}
+
+.side-section .icon-btn {
+  width: 22px;
+  height: 22px;
+  font-size: 13px;
+}
+
+/* 内容区：FileTree/ProjectList/GitPanel 自带 pane → header + body 三段结构，
+   所以这里必须是「列方向 + 隐藏溢出」而不是可滚动容器（滚动交给 .sidebar-body），
+   否则 pane/body 的 flex:1 与内部滚动都失效，外部文件分组也钉不到底部 */
+.sidebar-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sidebar-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* FileTree 自带工具行（新建文件/目录、刷新、折叠全部） */
+.sidebar-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 2px 12px 6px 12px;
+}
+
+.sidebar-actions {
+  display: flex;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.sidebar-body {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* 底部留出一块可点击空白：滚到底也能点空白取消选区（⌘V 回到项目根） */
+  padding: 2px 8px 48px;
+}
+
+.sidebar-hint {
+  color: var(--fg-muted);
+  padding: 10px 8px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.sidebar-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 48px 10px;
+  color: var(--fg-muted);
+}
+
+.sidebar-footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px;
   border-top: 1px solid var(--border);
 }
+
+.sidebar-footer-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  font-size: 13px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.sidebar-footer-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+/* 拖拽手柄：高度靠父级 align-items: stretch 撑满，不要再写 min-height:100%，
+   否则一旦父级变成列方向，这里会把 .sidebar 的高度吃光 */
+.drag-handle {
+  flex: 0 0 6px;
+  cursor: col-resize;
+  position: relative;
+  z-index: 10;
+  background: transparent;
+  transition: background-color 0.12s ease;
+}
+
+.drag-handle:hover,
+.drag-handle[data-dragging="true"] {
+  background: var(--accent);
+}
+
+/* 折叠态：垂直导航条 */
+.sidebar-wrap.collapsed {
+  flex: 0 0 auto;
+  width: 52px;
+  flex-direction: column;
+  overflow: visible;
+}
+
+.rail {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.rail-top,
+.rail-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 6px;
+}
+
+.rail-top {
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.rail-bottom {
+  margin-top: auto;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.rail-nav {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+}
+
+.rail-item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: none;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+  padding: 0;
+}
+
+.rail-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.rail-item.active {
+  background: var(--bg-active);
+  color: var(--fg);
+}
+
+.rail-item:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.rail-item svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* 折叠态下的 icon-btn */
+.sidebar-wrap.collapsed .icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
 .tree-external-title {
-  padding: 2px 8px 6px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.04em;
   color: var(--fg-muted);
   text-transform: uppercase;
+  background: none;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+.tree-external-title:hover {
+  color: var(--fg-secondary);
+}
+.tree-external-title .chevron {
+  flex: 0 0 auto;
+}
+/* 文件列表：面板内独立滚动 */
+.tree-external-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 8px 6px;
 }
 /* 紧凑折叠行（A/B/C）：目录感更强，斜杠路径不换行 */
 .tree-compact .tree-name {
   font-weight: 600;
   color: var(--fg-secondary);
+}
+/* 外部文件行内关闭按钮：hover 行时浮现（opacity 不占位、不抖动），
+   点击关闭对应标签，不触发行点击 */
+.tree-close-btn {
+  margin-left: auto;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--fg-muted);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--ease), background-color var(--ease), color var(--ease);
+}
+.tree-node:hover .tree-close-btn,
+.tree-close-btn:focus-visible {
+  opacity: 1;
+}
+.tree-close-btn:hover {
+  background: color-mix(in srgb, var(--fg) 12%, transparent);
+  color: var(--fg);
 }
 .tree-arrow {
   width: 16px;
@@ -1625,6 +1712,18 @@ body[data-platform="macos"] .title-bar {
   flex: none;
   image-rendering: pixelated;
 }
+/* 加载中 / 加载失败：与图片一样在查看区居中，避免只留一片空白让人猜 */
+.bin-error {
+  margin: auto;
+  max-width: 72%;
+  padding: 18px;
+  text-align: center;
+  color: var(--fg);
+  font-size: 13px;
+}
+.bin-error p {
+  margin: 0 0 4px;
+}
 .bin-pdf {
   flex: 1;
   min-height: 0;
@@ -1762,28 +1861,69 @@ body[data-platform="macos"] .title-bar {
 .gv-empty {
   padding: 16px 12px;
 }
-/* 多仓库工作区：仓库切换条 */
-.gv-repo-bar {
+/* 多仓库工作区：仓库切换列表（单击切换，当前仓库高亮） */
+.gv-repo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 8px 2px;
+}
+.gv-repo-item {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px 2px;
+  gap: 7px;
+  min-height: 26px;
+  padding: 3px 8px 3px 12px;
+  border: none;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--ease), color var(--ease);
 }
-.gv-repo-label {
+.gv-repo-item:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.gv-repo-item.active {
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-sidebar));
+  color: var(--fg);
+  font-weight: 600;
+}
+.gv-repo-item.active::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.gv-repo-dot {
   flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--fg-muted);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
 }
-.gv-repo-select {
+.gv-repo-item.active .gv-repo-dot {
+  background: var(--accent);
+}
+.gv-repo-name {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-/* 让仓库下拉跟随主题（与设置面板里的 Select 一致），不固定深色 */
-.gv-repo-select .select-btn {
-  width: 100%;
-  font-size: 11.5px;
-  border-radius: 6px;
-  padding: 3px 8px;
+.gv-repo-check {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--accent);
 }
 .gv-header {
   display: flex;
@@ -1924,10 +2064,15 @@ body[data-platform="macos"] .title-bar {
   align-items: stretch;
   background: var(--accent);
   border-radius: 8px;
-  transition: background-color var(--ease), transform var(--ease);
+  transition: background-color var(--ease);
 }
-.gv-commit-split-btn:not(.disabled):active {
-  transform: scale(0.98);
+/* 按压反馈只放在两个按钮自身：容器上的 transform 会让其中的 fixed 弹层
+   被拉进按钮坐标系（transform 祖先 = fixed 包含块），弹层会跳动 */
+.gv-commit-main:not(:disabled):active {
+  transform: scale(0.985);
+}
+.gv-commit-caret:not(:disabled):active {
+  transform: scale(0.96);
 }
 .gv-commit-split-btn.disabled {
   background: var(--bg-active);
@@ -1993,10 +2138,8 @@ body[data-platform="macos"] .title-bar {
   transform: rotate(180deg);
 }
 .gv-commit-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 200;
+  position: fixed; /* fixed + 高 z-index：与 .ctx-menu 同为顶层浮层，命中测试不依赖侧栏层叠 */
+  z-index: 400;
   min-width: 170px;
   background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
   backdrop-filter: saturate(180%) blur(24px);
@@ -2037,9 +2180,10 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 10px;
+  padding: 4px 10px;
   border-radius: var(--radius);
-  font-size: var(--font-body);
+  /* 与文件树行一致（13px），两个列表并排时不跳字号 */
+  font-size: 13px;
 }
 .gv-file:hover {
   background: var(--bg-hover);
@@ -2121,7 +2265,7 @@ body[data-platform="macos"] .title-bar {
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
-  font-size: var(--font-body);
+  font-size: 13px;
   color: var(--fg);
 }
 .git-status-staged,
@@ -2743,7 +2887,7 @@ body[data-platform="macos"] .title-bar {
 }
 .modal-select {
   flex: 0 0 auto;
-  width: 140px;
+  width: 150px;
 }
 /* AI 模型行：下拉/输入框 + 获取按钮 */
 .ai-model-row {
@@ -2754,6 +2898,17 @@ body[data-platform="macos"] .title-bar {
 }
 .ai-model-select {
   width: 230px;
+}
+/* 模型 ID 往往比触发按钮宽（deepseek-ai/… 、LoRA/Qwen/…），弹层按内容伸缩，
+   否则各项都被截成同一个前缀没法区分。靠右对齐（而非默认的左对齐）是必须的：
+   弹层一旦比触发按钮宽，左对齐会顶到设置弹窗右边界，被 modal-body 裁掉半截。
+   上限 320px 保证仍在弹窗内。 */
+.ai-model-select .select-popup {
+  left: auto;
+  right: 0;
+  width: max-content;
+  min-width: 100%;
+  max-width: 320px;
 }
 .ai-fetch-btn {
   display: inline-flex;
@@ -3054,10 +3209,6 @@ body[data-platform="macos"] .title-bar {
   font-size: 12px;
   color: var(--fg-muted);
   text-align: center;
-}
-.modal-select {
-  flex: 0 0 auto;
-  width: 150px;
 }
 
 /* ---------- 底部终端（VS Code 风格，工具条在面板栏） ---------- */
@@ -3398,10 +3549,8 @@ select.qi-input {
   position: relative;
 }
 .gv-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 200;
+  position: fixed; /* fixed + 高 z-index：与 .ctx-menu 同为顶层浮层，命中测试不依赖侧栏层叠 */
+  z-index: 400;
   min-width: 190px;
   background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
   backdrop-filter: saturate(180%) blur(24px);
@@ -3548,6 +3697,8 @@ select.qi-input {
 .bottom-panel {
   flex: 0 0 auto;
   height: 300px; /* 默认高度；拖拽时由 inline style 覆盖 */
+  /* 随窗口高度限制面板，始终给编辑/总览主区保留可操作空间。 */
+  max-height: calc(100% - 120px);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -3697,6 +3848,7 @@ select.qi-input {
 }
 .main-col.panel-max .bottom-panel {
   flex: 1 1 auto;
+  max-height: none;
 }
 .panel-body {
   flex: 1;
@@ -3704,6 +3856,10 @@ select.qi-input {
   display: flex;
   flex-direction: column;
 }
+
+/* ---------- 底部面板视图容器（终端/日志/搜索共用） ----------
+   历史上这两条被写在「AI Harness 面板」区块里，删除 AI 面板时差点连带误删
+   （.panel-view 是 App.tsx 底部三个 panel-view 的布局与 hidden 切换，全局唯一定义） */
 .panel-view {
   flex: 1;
   min-height: 0;

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use tauri::State;
 
@@ -23,6 +24,11 @@ fn config_path() -> Result<PathBuf, String> {
 /// 读取整个配置文件（不存在/为空返回空表）
 fn load_all() -> Result<BTreeMap<String, String>, String> {
     let p = config_path()?;
+    if let Ok(meta) = fs::symlink_metadata(&p) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("~/.ark/config.json 必须是普通文件".to_string());
+        }
+    }
     match fs::read_to_string(&p) {
         Ok(s) if s.trim().is_empty() => Ok(BTreeMap::new()),
         Ok(s) => serde_json::from_str(&s).map_err(|e| format!("解析 ~/.ark/config.json 失败：{e}")),
@@ -33,13 +39,69 @@ fn load_all() -> Result<BTreeMap<String, String>, String> {
 /// 写整个配置文件；目录 0700 / 文件 0600，仅当前用户可读
 fn store_all(map: &BTreeMap<String, String>) -> Result<(), String> {
     let dir = ark_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 ~/.ark 失败：{e}"))?;
+    create_private_dir(&dir)?;
     restrict_perms(&dir);
     let p = config_path()?;
+    if let Ok(meta) = fs::symlink_metadata(&p) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("~/.ark/config.json 必须是普通文件".to_string());
+        }
+    }
     let body = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    fs::write(&p, body).map_err(|e| format!("写入 ~/.ark/config.json 失败：{e}"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".config.json.{}.{nonce}.tmp", std::process::id()));
+    let write_result = (|| -> Result<(), String> {
+        let mut file = create_private_file(&tmp)?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("写入临时配置失败：{e}"))?;
+        file.sync_all().map_err(|e| format!("同步临时配置失败：{e}"))?;
+        fs::rename(&tmp, &p).map_err(|e| format!("替换 ~/.ark/config.json 失败：{e}"))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result?;
     restrict_perms(&p);
     Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("创建 ~/.ark 失败：{e}"))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &std::path::Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| format!("创建 ~/.ark 失败：{e}"))
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &std::path::Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("创建临时配置失败：{e}"))
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &std::path::Path) -> Result<fs::File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("创建临时配置失败：{e}"))
 }
 
 #[cfg(unix)]

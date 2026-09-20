@@ -6,6 +6,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   addProject,
+  allowAssetFile,
   appClose,
   checkRemotesNow,
   createDir,
@@ -61,6 +62,15 @@ import { Toast, type ToastKind, type ToastMessage } from "./components/Toast";
 import { LangProvider, t } from "./i18n";
 import { langForPath } from "./lang";
 import { joinPath } from "./path";
+import {
+  EMPTY_EDITOR_NAVIGATION,
+  editorNavigationAvailability,
+  recordEditorNavigation,
+  stepEditorNavigation,
+  syncEditorNavigation,
+  type EditorLocation,
+  type EditorNavigationState,
+} from "./editor-navigation";
 
 /** AppSettings 字段 → settings 表键名与序列化（aiApiKey 走 ~/.ark/config.json，不在此表） */
 const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: AppSettings[K]) => string } }> = {
@@ -105,19 +115,23 @@ export default function App() {
   const [activeRepoGit, setActiveRepoGit] = useState<GitInfo | null>(null);
   const activeRepoRef = useRef<string | null>(null);
   activeRepoRef.current = activeRepoPath;
-  // 文件树刷新信号：watcher 事件 / git 操作 / 文件增删改后自增，FileTree 收到后重载
-  const [treeVersion, setTreeVersion] = useState(0);
-  const bumpTree = useCallback(() => setTreeVersion((v) => v + 1), []);
+  // 文件树刷新信号：paths=null 整树重载（切项目/git 操作/手动刷新）；带路径走增量（tree-refresh）
+  const [treeRefresh, setTreeRefresh] = useState<{ seq: number; paths: string[] | null }>({ seq: 0, paths: null });
+  const bumpTree = useCallback(() => setTreeRefresh((r) => ({ seq: r.seq + 1, paths: null })), []);
+  const bumpTreePaths = useCallback((paths: string[]) => setTreeRefresh((r) => ({ seq: r.seq + 1, paths })), []);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   // 活动编辑器光标位置（行/列，1 基），状态栏右下角显示
   const [cursor, setCursor] = useState<{ line: number; col: number } | null>(null);
-  const handleCursor = useCallback((pos: { line: number; col: number } | null) => setCursor(pos), []);
+  const cursorByTab = useRef(new Map<string, { line: number; col: number }>());
   // 命令面板（⌘⇧P）
   const [commandOpen, setCommandOpen] = useState(false);
   // 全局搜索跳行（搜索结果点击 → 打开文件后定位到行）
   const revealSeq = useRef(0);
-  const [revealRequest, setRevealRequest] = useState<{ path: string; line: number; key: number } | null>(null);
+  const [revealRequest, setRevealRequest] = useState<{ path: string; line: number; column?: number; key: number } | null>(null);
+  // 所有编辑器文件切换统一触发文件树定位；key 允许重复点击活动 Tab 再次定位。
+  const treeRevealSeq = useRef(0);
+  const [treeRevealRequest, setTreeRevealRequest] = useState<{ path: string; key: number } | null>(null);
   // 搜索 tab 聚焦信号（⌘⇧F 触发时聚焦输入框）
   const [searchFocusSignal, setSearchFocusSignal] = useState(0);
   const [listLoading, setListLoading] = useState(false);
@@ -191,9 +205,13 @@ export default function App() {
     }
   }, [selected?.path]);
 
-  // 文件树自动定位：当前激活 tab 的文件路径（file/diff 均为绝对路径）
-  const revealPath =
+  // 当前激活文件只用于文件树高亮，不触发自动展开或滚动定位。
+  const treeHighlightPath =
     activeTab && (activeTab.kind === "file" || activeTab.kind === "diff") ? activeTab.path : null;
+  useEffect(() => {
+    if (!activeTab || (activeTab.kind !== "file" && activeTab.kind !== "diff")) return;
+    setTreeRevealRequest({ path: activeTab.path, key: ++treeRevealSeq.current });
+  }, [activeTabId, activeTab?.path]); // eslint-disable-line react-hooks/exhaustive-deps
   // 项目外打开的文件（拖入等场景）：文件树单独分组展示
   const externalFiles = useMemo(
     () =>
@@ -227,9 +245,12 @@ export default function App() {
   tabsRef.current = tabs;
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
-  const projectsRef = useRef(projects);
-  projectsRef.current = projects;
   const termTbRef = useRef<TermToolbar | null>(null);
+  const handleCursor = useCallback((pos: { line: number; col: number } | null) => {
+    setCursor(pos);
+    const tabId = activeTabIdRef.current;
+    if (tabId && pos) cursorByTab.current.set(tabId, pos);
+  }, []);
 
   const toastSeq = useRef(0);
   const treeTimer = useRef(0);
@@ -322,55 +343,40 @@ export default function App() {
     [bumpTree],
   );
 
-  // ===== 顶部标题栏：视图导航历史（前进/后退） =====
-  type NavEntry = { view: View; projectId: number | null };
-  const navHist = useRef<NavEntry[]>([{ view: "projects", projectId: null }]);
-  const navIdx = useRef(0);
+  // ===== 顶部标题栏：编辑器文件/代码位置历史（不记录侧栏视图） =====
+  const editorNav = useRef<EditorNavigationState>(EMPTY_EDITOR_NAVIGATION);
 
-  /// 记录一次导航（连续相同条目去重；新条目截断前进栈）
-  const pushNav = useCallback((e: NavEntry) => {
-    const cur = navHist.current[navIdx.current];
-    if (cur && cur.view === e.view && cur.projectId === e.projectId) return;
-    navHist.current.splice(navIdx.current + 1);
-    navHist.current.push(e);
-    navIdx.current = navHist.current.length - 1;
-    setNavCan({ back: true, fwd: false });
+  const currentEditorLocation = useCallback((): EditorLocation | null => {
+    const tab = tabsRef.current.find((item) => item.tabId === activeTabIdRef.current);
+    if (!tab) return null;
+    const pos = cursorByTab.current.get(tab.tabId) ?? { line: 1, col: 1 };
+    return { tabId: tab.tabId, path: tab.path, line: pos.line, column: pos.col };
   }, []);
 
-  /// 应用历史条目：切换视图，进入文件浏览时按需重载文件树
-  const applyNav = useCallback(
-    (e: NavEntry) => {
-      setSelectedId(e.projectId);
-      setView(e.view);
-      if (e.view === "explorer" || e.view === "git") {
-        const proj = projectsRef.current.find((p) => p.id === e.projectId);
-        if (proj) {
-          setActiveProjectId(proj.id);
-          if (e.view === "explorer") {
-            bumpTree();
-            void refreshBadge(proj.path);
-            void watchProject(proj.path);
-          }
-          void ensureRepos(proj.path);
-        }
-      }
-    },
-    [bumpTree, refreshBadge, ensureRepos],
-  );
+  const updateNavAvailability = useCallback(() => {
+    setNavCan(editorNavigationAvailability(editorNav.current));
+  }, []);
 
-  const navBack = useCallback(() => {
-    if (navIdx.current <= 0) return;
-    navIdx.current -= 1;
-    applyNav(navHist.current[navIdx.current]);
-    setNavCan({ back: navIdx.current > 0, fwd: true });
-  }, [applyNav]);
-
-  const navFwd = useCallback(() => {
-    if (navIdx.current >= navHist.current.length - 1) return;
-    navIdx.current += 1;
-    applyNav(navHist.current[navIdx.current]);
-    setNavCan({ back: true, fwd: navIdx.current < navHist.current.length - 1 });
-  }, [applyNav]);
+  /** 所有文件/Tab/定义跳转的统一入口：同步编辑器、文件树与顶栏位置历史。 */
+  const activateEditorLocation = useCallback((
+    target: EditorLocation,
+    options: { record?: boolean; revealPosition?: boolean } = {},
+  ) => {
+    if (options.record !== false) {
+      editorNav.current = recordEditorNavigation(editorNav.current, currentEditorLocation(), target);
+      updateNavAvailability();
+    }
+    setActiveTabId(target.tabId);
+    setTreeRevealRequest({ path: target.path, key: ++treeRevealSeq.current });
+    if (options.revealPosition) {
+      setRevealRequest({
+        path: target.tabId,
+        line: target.line,
+        column: target.column,
+        key: ++revealSeq.current,
+      });
+    }
+  }, [currentEditorLocation, updateNavAvailability]);
 
   /// 终端工具条状态同步（TerminalPane → 面板栏）
   const handleTermToolbar = useCallback((tb: TermToolbar) => {
@@ -392,8 +398,9 @@ export default function App() {
   const selectProject = useCallback(async (p: ProjectInfo) => {
     setSelectedId(p.id);
     setSidebarOpen(true);
-    pushNav({ view: "projects", projectId: p.id });
-  }, [pushNav]);
+    // 总览会读取实时 Git 状态；同步刷新侧栏缓存，避免同屏修改数不一致。
+    void refreshBadge(p.path);
+  }, [refreshBadge]);
 
   /// 双击项目：进入项目详情（文件树 + 编辑器），启动文件监听，后台索引 TS/JS 源文件
   const openProject = useCallback(
@@ -409,9 +416,8 @@ export default function App() {
       // 项目级 TS/JS 智能提示：动态加载（monaco 已在编辑器首次使用时加载）
       void import("./tsProject").then((m) => m.indexProject(p.path));
       void ensureRepos(p.path);
-      pushNav({ view: "explorer", projectId: p.id });
     },
-    [bumpTree, refreshBadge, pushNav, ensureRepos],
+    [bumpTree, refreshBadge, ensureRepos],
   );
 
   /// 侧栏导航 / ⌘⇧E / ⌘⇧G 统一入口：切换视图（侧栏折叠时自动展开），
@@ -420,12 +426,6 @@ export default function App() {
     (v: View) => {
       setView(v);
       setSidebarOpen(true);
-      pushNav({
-        view: v,
-        projectId: v === "projects"
-          ? inspectedProjectRef.current?.id ?? null
-          : selectedRef.current?.id ?? null,
-      });
       if (v === "explorer") {
         const proj = selectedRef.current;
         if (proj) {
@@ -441,7 +441,7 @@ export default function App() {
         if (proj) void ensureRepos(proj.path);
       }
     },
-    [bumpTree, refreshBadge, pushNav, ensureRepos],
+    [bumpTree, refreshBadge, ensureRepos],
   );
 
   /// 侧栏导航：切换视图（侧栏折叠时自动展开）
@@ -496,7 +496,9 @@ export default function App() {
         const current = openTabs.findIndex((tab) => tab.tabId === activeTabIdRef.current);
         const delta = e.shiftKey ? -1 : 1;
         const next = (Math.max(0, current) + delta + openTabs.length) % openTabs.length;
-        setActiveTabId(openTabs[next].tabId);
+        const tab = openTabs[next];
+        const pos = cursorByTab.current.get(tab.tabId) ?? { line: 1, col: 1 };
+        activateEditorLocation({ tabId: tab.tabId, path: tab.path, line: pos.line, column: pos.col });
         return;
       }
       // Ctrl+`：显示/隐藏底部终端面板。
@@ -549,7 +551,7 @@ export default function App() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("contextmenu", onCtx);
     };
-  }, [toggleSidebar, navigateTo]);
+  }, [toggleSidebar, navigateTo, activateEditorLocation]);
 
   // 文件树操作：完成后刷新树 + git 徽标
   const afterFsChange = useCallback(async () => {
@@ -765,6 +767,11 @@ export default function App() {
         const restored = await Promise.all(paths.map(async (path): Promise<Tab | null> => {
           if (previewKind(path)) {
             // 二进制预览文件无需读内容（恢复时文件可能已超大，readFile 会失败）
+            try {
+              await allowAssetFile(path);
+            } catch {
+              return null;
+            }
             return {
               kind: "file", tabId: path, name: path.split("/").pop() ?? path, path,
               content: "", binary: true, dirty: false, reloadToken: 0, gitVersion: 0,
@@ -853,14 +860,18 @@ export default function App() {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let reloadSeq = 0; // 外部修改检测序号：事件连发时只认最后一次 readFile 的结果
+    let pendingPaths: string[] = []; // watcher 路径累积：节流窗口内合并，到期一次增量刷新
     void listen<string[]>("fs://changed", (event) => {
       const paths = event.payload;
-      // 文件树刷新（500ms 节流）
+      // 文件树增量刷新（500ms 节流）
       if (selectedRef.current) {
+        pendingPaths.push(...paths);
         if (treeTimer.current === 0) {
           treeTimer.current = window.setTimeout(() => {
             treeTimer.current = 0;
-            bumpTree();
+            const merged = pendingPaths;
+            pendingPaths = [];
+            bumpTreePaths(merged);
           }, 500);
         }
       }
@@ -1016,32 +1027,56 @@ export default function App() {
     }
   }, [askConfirm, tr, refreshProjects, showError]);
 
-  const handleOpenFile = useCallback(async (node: TreeNode) => {
+  const handleOpenFile = useCallback(async (
+    node: TreeNode,
+    location?: { line: number; column?: number; record?: boolean },
+  ) => {
     if (node.kind !== "file") return;
     // 默认文件编辑器行为：项目总览视图下打开外部文件（拖放/搜索等）时
     // 切到文件浏览视图，让编辑器可见；无需先进入项目
     if (viewRef.current === "projects") navigateTo("explorer");
     const existing = tabsRef.current.find((t) => t.kind === "file" && t.path === node.path);
     if (existing) {
-      setActiveTabId(existing.tabId);
+      const saved = cursorByTab.current.get(existing.tabId) ?? { line: 1, col: 1 };
+      activateEditorLocation({
+        tabId: existing.tabId,
+        path: existing.path,
+        line: location?.line ?? saved.line,
+        column: location?.column ?? saved.col,
+      }, { record: location?.record, revealPosition: location?.line !== undefined });
       return;
     }
     const tabId = node.path;
+    const target = {
+      tabId,
+      path: node.path,
+      line: location?.line ?? 1,
+      column: location?.column ?? 1,
+    };
     // 图片/PDF/音视频/Office 文档等二进制预览不走 readFile：前两者 asset 协议直读磁盘，
     // Office 文档由预览组件经 read_file_binary 拉取解析（均不受文本预览 2MB 上限约束）
     if (previewKind(node.path)) {
+      // asset 协议按需授权。项目目录通常已由 list_projects 整目录放行，但这里再显式放行
+      // 一次：否则预览能否成功就依赖「项目列表已加载过」这个前置条件——一旦目录授权没
+      // 跑到（或文件来自项目之外），图片/PDF/视频请求会被 asset 处理器判 403 而静默空白。
+      try {
+        await allowAssetFile(node.path);
+      } catch (e) {
+        showError(String(e));
+        return;
+      }
       setTabs((prev) => [
         ...prev,
         { kind: "file", tabId, name: node.name, path: node.path, content: "", binary: true, dirty: false, reloadToken: 0, gitVersion: 0 },
       ]);
-      setActiveTabId(tabId);
+      activateEditorLocation(target, { record: location?.record, revealPosition: location?.line !== undefined });
       return;
     }
     setTabs((prev) => [
       ...prev,
       { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0, gitVersion: 0 },
     ]);
-    setActiveTabId(tabId);
+    activateEditorLocation(target, { record: location?.record, revealPosition: location?.line !== undefined });
     try {
       const fc = await readFile(node.path);
       setTabs((prev) =>
@@ -1051,7 +1086,7 @@ export default function App() {
       setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
       showError(String(e));
     }
-  }, [showError, navigateTo]);
+  }, [showError, navigateTo, activateEditorLocation]);
 
   /// 拖放打开：文件直接打开查看（编辑/保存走绝对路径）；文件夹添加为项目并进入
   const handleDrop = useCallback(
@@ -1067,6 +1102,7 @@ export default function App() {
             const added = list?.find((x) => x.path === p);
             if (added) await openProject(added);
           } else {
+            await allowAssetFile(p);
             const name = p.split("/").pop() ?? p;
             await handleOpenFile({ name, path: p, kind: "file" });
           }
@@ -1120,14 +1156,49 @@ export default function App() {
 
   /// 搜索/大纲等通过绝对路径+行号打开文件：先打开/激活标签，再定位到行
   const handleOpenFileAtLine = useCallback(
-    (absPath: string, line: number) => {
+    (absPath: string, line: number, column = 1) => {
       const name = absPath.split("/").pop() ?? absPath;
-      void handleOpenFile({ name, path: absPath, kind: "file" }).then(() => {
-        setRevealRequest({ path: absPath, line, key: ++revealSeq.current });
-      });
+      void handleOpenFile({ name, path: absPath, kind: "file" }, { line, column });
     },
     [handleOpenFile],
   );
+
+  /** 用户点击编辑器顶部 Tab：切换编辑器，并明确请求文件树定位到对应文件。 */
+  const handleSelectEditorTab = useCallback((tabId: string) => {
+    const tab = tabsRef.current.find((item) => item.tabId === tabId);
+    if (tab && (tab.kind === "file" || tab.kind === "diff")) {
+      const saved = cursorByTab.current.get(tab.tabId) ?? { line: 1, col: 1 };
+      activateEditorLocation({ tabId: tab.tabId, path: tab.path, line: saved.line, column: saved.col });
+    }
+  }, [activateEditorLocation]);
+
+  const applyEditorNavTarget = useCallback(async (target: EditorLocation) => {
+    const existing = tabsRef.current.find((tab) => tab.tabId === target.tabId);
+    if (existing) {
+      activateEditorLocation(target, { record: false, revealPosition: true });
+      return;
+    }
+    // 普通文件标签关闭后仍可通过历史重新打开；历史 diff 缺少版本内容，不伪造。
+    if (target.tabId === target.path) {
+      const name = target.path.split("/").pop() ?? target.path;
+      await handleOpenFile(
+        { name, path: target.path, kind: "file" },
+        { line: target.line, column: target.column, record: false },
+      );
+    }
+  }, [activateEditorLocation, handleOpenFile]);
+
+  const stepEditorHistory = useCallback((delta: -1 | 1) => {
+    editorNav.current = syncEditorNavigation(editorNav.current, currentEditorLocation());
+    const stepped = stepEditorNavigation(editorNav.current, delta);
+    if (!stepped.target) return;
+    editorNav.current = stepped.state;
+    updateNavAvailability();
+    void applyEditorNavTarget(stepped.target);
+  }, [applyEditorNavTarget, currentEditorLocation, updateNavAvailability]);
+
+  const navBack = useCallback(() => stepEditorHistory(-1), [stepEditorHistory]);
+  const navFwd = useCallback(() => stepEditorHistory(1), [stepEditorHistory]);
 
   const handleCloseTab = useCallback(async (tabId: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
@@ -1290,7 +1361,8 @@ export default function App() {
     const absPath = joinPath(base, file);
     const existing = tabsRef.current.find((t) => t.kind === "diff" && t.path === absPath);
     if (existing) {
-      setActiveTabId(existing.tabId);
+      const pos = cursorByTab.current.get(existing.tabId) ?? { line: 1, col: 1 };
+      activateEditorLocation({ tabId: existing.tabId, path: existing.path, line: pos.line, column: pos.col });
       return;
     }
     // 并发去重：加载期间重复点击不再发起第二次（tabId 固定，重复添加会产生同 key 冲突）
@@ -1311,13 +1383,13 @@ export default function App() {
         ...prev.filter((t) => !(t.kind === "diff" && t.path === absPath)),
         { kind: "diff", tabId, name, path: absPath, head: head ?? "", worktree: current.content, dirty: false },
       ]);
-      setActiveTabId(tabId);
+      activateEditorLocation({ tabId, path: absPath, line: 1, column: 1 });
     } catch (e) {
       showError(String(e));
     } finally {
       openingDiffRef.current.delete(absPath);
     }
-  }, [showError, showToast, tr, handleOpenFile]);
+  }, [showError, showToast, tr, handleOpenFile, activateEditorLocation]);
 
   /// 点击提交历史里的文件：打开该提交与其父提交的只读 diff
   /// （左 = 父版本，右 = 提交版本；新增文件左空、删除文件右空）
@@ -1332,7 +1404,8 @@ export default function App() {
     const tabId = `${absPath}@@cdiff@@${id}`;
     const existing = tabsRef.current.find((t) => t.tabId === tabId);
     if (existing) {
-      setActiveTabId(existing.tabId);
+      const pos = cursorByTab.current.get(existing.tabId) ?? { line: 1, col: 1 };
+      activateEditorLocation({ tabId: existing.tabId, path: existing.path, line: pos.line, column: pos.col });
       return;
     }
     try {
@@ -1362,11 +1435,11 @@ export default function App() {
           rev: id,
         },
       ]);
-      setActiveTabId(tabId);
+      activateEditorLocation({ tabId, path: absPath, line: 1, column: 1 });
     } catch (e) {
       showError(String(e));
     }
-  }, [showError, showToast, tr]);
+  }, [showError, showToast, tr, activateEditorLocation]);
 
   /// 保存指定标签（content 由编辑器实例提供，非活动标签也能正确保存）
   const handleSave = useCallback(async (tabId: string, content: string) => {
@@ -1612,6 +1685,7 @@ export default function App() {
         onBack={navBack}
         onFwd={navFwd}
         onOpenFile={handleOpenFile}
+        onOpenFileAt={handleOpenFileAtLine}
         panelOpen={!panelCollapsed}
         onTogglePanel={togglePanel}
       />
@@ -1654,13 +1728,14 @@ export default function App() {
           ) : (
             <FileTree
               key={selected.id}
-              refreshKey={treeVersion}
+              refresh={treeRefresh}
               pasteSignal={pasteSignal}
               selectAllSignal={selectAllSignal}
-              projectName={selected.name}
               projectPath={selected.path}
-              revealPath={revealPath}
+              highlightPath={treeHighlightPath}
+              revealRequest={treeRevealRequest}
               externalFiles={externalFiles}
+              onCloseExternal={handleCloseTab}
               onOpenFile={handleOpenFile}
               onRefresh={afterFsChange}
               onNewFile={handleNewFile}
@@ -1699,7 +1774,7 @@ export default function App() {
                   tabSize={settings.tabSize}
                   minimap={settings.minimap}
                   wordWrap={settings.wordWrap}
-                  onSelectTab={setActiveTabId}
+                  onSelectTab={handleSelectEditorTab}
                   onCloseTab={handleCloseTab}
                   onCloseTabs={handleCloseTabs}
                   onDirty={handleDirty}

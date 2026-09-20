@@ -263,6 +263,7 @@ pub fn run() {
             projects::get_git_info,
             git::discover_repos_cmd,
             files::list_dir,
+            files::list_dirs,
             files::search_files,
             files::grep_files,
             files::index_source_files,
@@ -274,6 +275,7 @@ pub fn run() {
             lsp::lsp_stop,
             lsp::lsp_cleanup_idle,
             files::path_type,
+            files::allow_asset_file,
             files::read_file,
             files::read_file_binary,
             files::doc_to_html,
@@ -413,7 +415,7 @@ fn install_menu_key_monitor(app: &AppHandle) -> bool {
     unsafe {
         let ok = NSEvent::addLocalMonitorForEventsMatchingMask_handler(
             NSEventMask::KeyDown,
-            &*block,
+            &block,
         )
         .is_some();
         if ok {

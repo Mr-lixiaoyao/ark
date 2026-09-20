@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use serde::Serialize;
+use tauri::{AppHandle, Manager};
 
 /// M1 只读预览的最大文件大小（2 MB）
 pub const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -145,18 +148,29 @@ fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
     if !dir.is_dir() {
         return Err("目录不存在".to_string());
     }
-    let builder = tree_walker(&dir, Some(1));
     let repo_root = repo_workdir(&dir);
     let status_map = repo_root
         .as_deref()
         .map(|r| status_map_cached(r, force))
         .unwrap_or_default();
+    list_dir_with_status(&dir, repo_root.as_deref(), &status_map)
+}
+
+/// 读目录的实体：git 状态着色图由调用方提供。
+/// 拆出来是为了批量重读（list_dirs）能自己控制「哪个仓库需要重新扫描状态」——
+/// 每个目录各跑一次全仓 git status 是增量刷新最贵的一步。
+fn list_dir_with_status(
+    dir: &Path,
+    repo_root: Option<&Path>,
+    status_map: &HashMap<String, String>,
+) -> Result<Vec<TreeNode>, String> {
+    let builder = tree_walker(dir, Some(1));
 
     let mut nodes = Vec::new();
     for entry in builder.build() {
         let Ok(entry) = entry else { continue };
         let ep = entry.path();
-        let Ok(rel) = ep.strip_prefix(&dir) else { continue };
+        let Ok(rel) = ep.strip_prefix(dir) else { continue };
         // 跳过 dir 自身（max_depth(1) 会把根目录作为第一个条目）
         if rel.as_os_str().is_empty() {
             continue;
@@ -170,7 +184,6 @@ fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
             None
         } else {
             repo_root
-                .as_deref()
                 .and_then(|r| ep.strip_prefix(r).ok())
                 .and_then(|r| status_map.get(&r.to_string_lossy().into_owned()).cloned())
         };
@@ -198,18 +211,11 @@ fn search_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<TreeN
         return Err("目录不存在".to_string());
     }
     let q = query.to_lowercase();
-    let builder = tree_walker(&root_path, None);
-    let repo_root = repo_workdir(&root_path);
-    let status_map = repo_root
-        .as_deref()
-        .map(|r| status_map_cached(r, false))
-        .unwrap_or_default();
-
+    // 快速打开只展示工程文件：遵循 gitignore，并排除依赖/构建产物，避免
+    // target/*.class、node_modules 等噪声挤占真正的源码结果。
+    let builder = walker_for(&root_path, None);
     let mut out = Vec::new();
     for entry in builder.build() {
-        if out.len() >= limit {
-            break;
-        }
         let Ok(entry) = entry else { continue };
         let ep = entry.path();
         let Ok(rel) = ep.strip_prefix(&root_path) else { continue };
@@ -218,7 +224,9 @@ fn search_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<TreeN
         }
         if rel.components().any(|c| {
             let name = c.as_os_str().to_string_lossy();
-            is_tree_excluded_name(&name, true) || is_tree_excluded_name(&name, false)
+            is_tree_excluded_name(&name, true)
+                || is_tree_excluded_name(&name, false)
+                || is_skipped_dir(&name)
         }) {
             continue;
         }
@@ -227,18 +235,27 @@ fn search_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<TreeN
         if is_dir || !name.to_lowercase().contains(&q) {
             continue;
         }
-        let status = repo_root
-            .as_deref()
-            .and_then(|r| ep.strip_prefix(r).ok())
-            .and_then(|r| status_map.get(&r.to_string_lossy().into_owned()).cloned());
         out.push(TreeNode {
             name: name.into_owned(),
             path: ep.to_string_lossy().into_owned(),
             kind: "file".to_string(),
-            status,
+            // 快速打开不展示 git 着色；为它扫描一次全仓状态会让第一次输入明显卡顿。
+            status: None,
         });
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    // 必须在完整候选集上排序后再截断；遍历到 limit 就停会让后面的精确命中“搜不到”。
+    out.sort_by(|a, b| {
+        let an = a.name.to_lowercase();
+        let bn = b.name.to_lowercase();
+        let rank = |name: &str| {
+            if name == q { 0 } else if name.starts_with(&q) { 1 } else { 2 }
+        };
+        rank(&an)
+            .cmp(&rank(&bn))
+            .then(an.len().cmp(&bn.len()))
+            .then(a.path.cmp(&b.path))
+    });
+    out.truncate(limit);
     Ok(out)
 }
 
@@ -247,6 +264,52 @@ pub async fn list_dir(path: String, force: bool) -> Result<Vec<TreeNode>, String
     tauri::async_runtime::spawn_blocking(move || list_dir_inner(&path, force))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// 批量重读目录的结果。nodes 为 None 表示该目录已不存在（前端据此清掉它的缓存）。
+#[derive(Serialize)]
+pub struct DirListing {
+    pub path: String,
+    pub nodes: Option<Vec<TreeNode>>,
+}
+
+/// 批量重读实体（与命令分离，便于测试）。
+/// 两点关键：
+/// · 每个目录单独 list_dir 会在同一仓库上重复跑全仓 git status（force 语义是
+///   「跳过缓存」），所以这里按仓库根去重，每个仓库最多失效一次；
+/// · 目录在两次事件之间被删掉是常态（重命名/删除），返回 None 让前端剪掉缓存，
+///   不要整批报错——否则一个消失的目录会让同批其它目录的更新一起丢掉。
+fn list_dirs_inner(paths: Vec<String>) -> Vec<DirListing> {
+    let mut forced: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let dir = PathBuf::from(&path);
+        if !dir.is_dir() {
+            out.push(DirListing { path, nodes: None });
+            continue;
+        }
+        let repo_root = repo_workdir(&dir);
+        let status_map = match repo_root.as_deref() {
+            // 首次遇到该仓库：跳过缓存拿最新状态；同批后续目录复用这次结果
+            Some(r) => status_map_cached(r, forced.insert(r.to_path_buf())),
+            None => std::sync::Arc::new(HashMap::new()),
+        };
+        match list_dir_with_status(&dir, repo_root.as_deref(), &status_map) {
+            Ok(nodes) => out.push(DirListing { path, nodes: Some(nodes) }),
+            // 读取期间目录消失（检查与读取之间）：同样按"不存在"处理
+            Err(_) => out.push(DirListing { path, nodes: None }),
+        }
+    }
+    out
+}
+
+/// 增量刷新入口：一次 IPC 重读若干个已展开的目录（文件树只重读变更所在的目录，
+/// 而不是整棵树）。
+#[tauri::command]
+pub async fn list_dirs(paths: Vec<String>) -> Result<Vec<DirListing>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_dirs_inner(paths))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -267,8 +330,90 @@ const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// 命中行文本最大展示字符数（超出截断加省略号）
 const MAX_GREP_LINE_CHARS: usize = 240;
 
+/// 同一搜索入口的新请求会使旧扫描尽快退出，避免连续输入时多个全仓扫描叠加。
+static GREP_GENERATIONS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+
+fn grep_generation(scope: &str, generation: u64) -> Arc<AtomicU64> {
+    let mut all = GREP_GENERATIONS.get_or_init(Default::default).lock().unwrap();
+    let token = all
+        .entry(scope.to_string())
+        .or_insert_with(|| Arc::new(AtomicU64::new(generation)))
+        .clone();
+    token.store(generation, Ordering::Release);
+    token
+}
+
+fn line_contains_query(line: &[u8], query: &str, query_lower: &str) -> bool {
+    if query.is_ascii() {
+        let needle = query.as_bytes();
+        return line
+            .windows(needle.len())
+            .any(|part| part.eq_ignore_ascii_case(needle));
+    }
+    String::from_utf8_lossy(line).to_lowercase().contains(query_lower)
+}
+
+fn grep_file(
+    root: &Path,
+    path: &Path,
+    query: &str,
+    query_lower: &str,
+    max_matches: usize,
+) -> Vec<GrepMatch> {
+    let Ok(meta) = std::fs::metadata(path) else { return Vec::new() };
+    if meta.len() > MAX_GREP_FILE_BYTES {
+        return Vec::new();
+    }
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(rel) = path.strip_prefix(root) else { return Vec::new() };
+    let rel_path = rel.to_string_lossy().into_owned();
+    let abs_path = path.to_string_lossy().into_owned();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut line_number = 0;
+    let mut matches = Vec::new();
+    loop {
+        line.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut line) else { break };
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        if line.contains(&0) {
+            return Vec::new();
+        }
+        if !line_contains_query(&line, query, query_lower) {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&line);
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let text = if trimmed.chars().count() > MAX_GREP_LINE_CHARS {
+            format!("{}…", trimmed.chars().take(MAX_GREP_LINE_CHARS).collect::<String>())
+        } else {
+            trimmed.to_string()
+        };
+        matches.push(GrepMatch {
+            path: rel_path.clone(),
+            abs_path: abs_path.clone(),
+            line: line_number,
+            text,
+        });
+        if matches.len() >= max_matches {
+            break;
+        }
+    }
+    matches
+}
+
 /// 全局内容搜索（⌘⇧F）：.gitignore 过滤 + 跳过二进制/大文件，逐行子串匹配（不区分大小写）
-fn grep_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<GrepMatch>, String> {
+fn grep_files_inner(
+    root: &str,
+    query: &str,
+    limit: usize,
+    max_matches_per_file: usize,
+    complete: bool,
+    cancellation: Option<(Arc<AtomicU64>, u64)>,
+) -> Result<Vec<GrepMatch>, String> {
     let root_path = PathBuf::from(root);
     if !root_path.is_dir() {
         return Err("目录不存在".to_string());
@@ -277,56 +422,63 @@ fn grep_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<GrepMat
     if q.is_empty() {
         return Err("搜索内容为空".to_string());
     }
-    let builder = walker_for(&root_path, None);
-
-    let mut out = Vec::new();
-    for entry in builder.build() {
-        if out.len() >= limit {
-            break;
-        }
-        let Ok(entry) = entry else { continue };
-        let ep = entry.path();
-        let Some(ft) = entry.file_type() else { continue };
-        if !ft.is_file() {
-            continue;
-        }
-        let Ok(rel) = ep.strip_prefix(&root_path) else { continue };
-        if rel.components().any(|c| c.as_os_str() == ".git") {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(ep) else { continue };
-        if meta.len() > MAX_GREP_FILE_BYTES {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(ep) else { continue };
-        if bytes.iter().take(8192).any(|&b| b == 0) {
-            continue; // 二进制
-        }
-        let content = String::from_utf8_lossy(&bytes);
-        let rel_path = rel.to_string_lossy().into_owned();
-        let abs_path = ep.to_string_lossy().into_owned();
-        for (i, line_raw) in content.lines().enumerate() {
-            let line = line_raw.trim_end();
-            if line.to_lowercase().contains(&q) {
-                let text: String = if line.chars().count() > MAX_GREP_LINE_CHARS {
-                    let truncated: String = line.chars().take(MAX_GREP_LINE_CHARS).collect();
-                    format!("{truncated}…")
-                } else {
-                    line.to_string()
-                };
-                out.push(GrepMatch {
-                    path: rel_path.clone(),
-                    abs_path: abs_path.clone(),
-                    line: i + 1,
-                    text,
-                });
-                if out.len() >= limit {
-                    break;
-                }
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = walker_for(&root_path, None);
+    builder.threads(std::thread::available_parallelism().map_or(4, usize::from).min(8));
+    builder.build_parallel().run(|| {
+        let out = out.clone();
+        let root_path = root_path.clone();
+        let query = query.to_string();
+        let query_lower = q.clone();
+        let cancellation = cancellation.clone();
+        Box::new(move |entry| {
+            if cancellation
+                .as_ref()
+                .is_some_and(|(token, generation)| token.load(Ordering::Acquire) != *generation)
+            {
+                return WalkState::Quit;
             }
-        }
-    }
+            let Ok(entry) = entry else { return WalkState::Continue };
+            let Some(ft) = entry.file_type() else { return WalkState::Continue };
+            if ft.is_dir() {
+                let name = entry.file_name().to_string_lossy();
+                // 搜索结果只包含工程文件；依赖缓存里的哈希文件名既无可读性，也会挤占源码命中。
+                return if is_tree_excluded_name(&name, true) || is_skipped_dir(&name) {
+                    WalkState::Skip
+                } else {
+                    WalkState::Continue
+                };
+            }
+            if !ft.is_file() {
+                return WalkState::Continue;
+            }
+            let matches = grep_file(
+                &root_path,
+                entry.path(),
+                &query,
+                &query_lower,
+                max_matches_per_file,
+            );
+            if matches.is_empty() {
+                return WalkState::Continue;
+            }
+            let mut results = out.lock().unwrap();
+            if complete {
+                results.extend(matches);
+                WalkState::Continue
+            } else {
+                let remaining = limit.saturating_sub(results.len());
+                results.extend(matches.into_iter().take(remaining));
+                if results.len() >= limit { WalkState::Quit } else { WalkState::Continue }
+            }
+        })
+    });
+    let mut out = match Arc::try_unwrap(out) {
+        Ok(results) => results.into_inner().unwrap(),
+        Err(results) => results.lock().unwrap().drain(..).collect(),
+    };
     out.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    out.truncate(limit);
     Ok(out)
 }
 
@@ -335,9 +487,23 @@ pub async fn grep_files(
     path: String,
     query: String,
     limit: Option<usize>,
+    scope: Option<String>,
+    generation: Option<u64>,
+    max_matches_per_file: Option<usize>,
+    complete: Option<bool>,
 ) -> Result<Vec<GrepMatch>, String> {
+    let cancellation = scope.zip(generation).map(|(scope, generation)| {
+        (grep_generation(&format!("{path}\0{scope}"), generation), generation)
+    });
     tauri::async_runtime::spawn_blocking(move || {
-        grep_files_inner(&path, &query, limit.unwrap_or(500))
+        grep_files_inner(
+            &path,
+            &query,
+            limit.unwrap_or(500),
+            max_matches_per_file.unwrap_or(usize::MAX).max(1),
+            complete.unwrap_or(false),
+            cancellation,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -355,7 +521,29 @@ fn is_indexable_src(path: &std::path::Path) -> bool {
 fn is_skipped_dir(name: &str) -> bool {
     matches!(
         name,
-        "node_modules" | ".git" | ".idea" | ".gradle" | ".m2" | ".m2repo" | "dist" | "build" | "target" | ".next" | "out" | "vendor" | "coverage"
+        "node_modules"
+            | ".pnpm-store"
+            | ".yarn"
+            | ".git"
+            | ".idea"
+            | ".gradle"
+            | ".m2"
+            | ".m2repo"
+            | ".cache"
+            | ".turbo"
+            | ".next"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | "dist"
+            | "build"
+            | "target"
+            | "out"
+            | "vendor"
+            | "coverage"
     )
 }
 
@@ -438,7 +626,7 @@ fn is_method_definition(line: &str, symbol: &str) -> Option<usize> {
     }
     let prefix = line[..i].trim();
     let rejected = ["return", "throw", "new", "if", "for", "while", "switch", "when"];
-    if prefix.contains('=') || prefix.ends_with('.') || rejected.iter().any(|x| prefix == *x) {
+    if prefix.contains('=') || prefix.ends_with('.') || rejected.contains(&prefix) {
         return None;
     }
     // Java/Kotlin 声明在方法名前至少有返回类型、修饰符或 `fun`。
@@ -493,6 +681,19 @@ pub fn path_type(path: String) -> Result<String, String> {
     } else {
         Err("路径不存在".to_string())
     }
+}
+
+/// 外部文件（Finder 拖入/“打开方式”）必须由用户动作逐个授权给 asset 协议；
+/// 注册项目目录则由 projects 模块统一授权。
+#[tauri::command]
+pub fn allow_asset_file(app: AppHandle, path: String) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+    if !canonical.is_file() {
+        return Err("不是文件".to_string());
+    }
+    app.asset_protocol_scope()
+        .allow_file(canonical)
+        .map_err(|e| format!("无法授权文件预览：{e}"))
 }
 
 #[tauri::command]
@@ -644,7 +845,7 @@ pub async fn rename_path(path: String, new_name: String) -> Result<(), String> {
         if target.exists() {
             return Err("同名文件已存在".to_string());
         }
-        std::fs::rename(&p, &target).map_err(|e| format!("重命名失败：{e}"))
+        std::fs::rename(p, &target).map_err(|e| format!("重命名失败：{e}"))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -799,6 +1000,37 @@ mod tests {
         assert!(!json.is_empty());
     }
 
+    /// 批量重读：存在的目录返回列表（且按传入的状态图着色），已消失的目录返回
+    /// None 而不是报错——文件树的增量刷新靠这个信号去剪掉失效缓存。
+    #[test]
+    fn list_dirs_reports_missing_dir_as_none() {
+        let base = std::env::temp_dir().join(format!("ark-list-dirs-{}", std::process::id()));
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), "x").unwrap();
+        let missing = base.join("gone");
+
+        let mut status = HashMap::new();
+        status.insert("a.txt".to_string(), "M".to_string());
+        // 状态图的键是相对仓库根的路径，这里让 src 充当仓库根
+        let nodes = list_dir_with_status(&src, Some(&src), &status).unwrap();
+        assert_eq!(
+            nodes.iter().find(|n| n.name == "a.txt").and_then(|n| n.status.clone()),
+            Some("M".to_string())
+        );
+        // 目录项不参与 git 着色
+        assert!(nodes.iter().find(|n| n.name == "sub").unwrap().status.is_none());
+
+        let out = list_dirs_inner(vec![
+            src.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].nodes.is_some()); // 结果顺序与请求顺序一致
+        assert!(out[1].nodes.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn tree_excludes_vscode_and_os_junk_but_keeps_dotfiles() {
         assert!(is_tree_excluded_name(".git", true));
@@ -849,5 +1081,39 @@ mod tests {
         assert!(found
             .iter()
             .any(|n| n.path.ends_with("src-tauri/src/git.rs")));
+
+        let base = std::env::temp_dir().join(format!("ark-search-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("target/classes")).unwrap();
+        std::fs::create_dir_all(base.join(".pnpm-store/v11/files/ab")).unwrap();
+        std::fs::write(base.join("src/Needle.java"), "class Needle {}").unwrap();
+        std::fs::write(base.join("src/Needle"), "exact").unwrap();
+        std::fs::write(base.join("src/LongNeedleName.java"), "partial").unwrap();
+        std::fs::write(base.join("target/classes/Needle.class"), "noise").unwrap();
+        std::fs::write(
+            base.join(".pnpm-store/v11/files/ab/3a829232b7078e3df"),
+            "ENTITY_REPLACEMENT needle",
+        )
+        .unwrap();
+        let filtered = search_files_inner(base.to_str().unwrap(), "Needle", 20).unwrap();
+        assert!(filtered.iter().any(|n| n.path.ends_with("src/Needle.java")));
+        assert!(!filtered.iter().any(|n| n.path.contains("target/classes")));
+        let best = search_files_inner(base.to_str().unwrap(), "Needle", 1).unwrap();
+        assert_eq!(best[0].name, "Needle");
+
+        std::fs::write(
+            base.join("src/First.java"),
+            "COMMON needle\nsecond NEEDLE\n中文命中",
+        )
+        .unwrap();
+        std::fs::write(base.join("src/Second.java"), "another Needle").unwrap();
+        let spread = grep_files_inner(base.to_str().unwrap(), "needle", 20, 1, true, None).unwrap();
+        assert_eq!(spread.iter().filter(|m| m.path.ends_with("First.java")).count(), 1);
+        assert!(spread.iter().any(|m| m.path.ends_with("Second.java")));
+        assert!(!spread.iter().any(|m| m.path.contains(".pnpm-store")));
+        let unicode = grep_files_inner(base.to_str().unwrap(), "中文", 20, 20, true, None).unwrap();
+        assert_eq!(unicode.len(), 1);
+        assert_eq!(unicode[0].line, 3);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

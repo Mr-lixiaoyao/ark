@@ -10,6 +10,7 @@ import { langForPath } from "../lang";
 import { useT } from "../i18n";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { BinaryFileView, previewKind } from "./BinaryPreview";
+import { isMarkdown, shouldPreviewMarkdown } from "../document-preview";
 
 export type Tab =
   | {
@@ -64,18 +65,13 @@ interface Props {
   /** 当前项目根路径：用于面包屑显示相对路径；null 时隐藏面包屑 */
   projectRoot: string | null;
   /** 打开文件后定位到指定行（key 自增每次触发） */
-  revealRequest: { path: string; line: number; key: number } | null;
+  revealRequest: { path: string; line: number; column?: number; key: number } | null;
   /** 预览中点击相对链接 → 打开本地文件（markdown 预览用） */
   onOpenPath?: (path: string) => void;
   /** 编辑器内 ⌘/Ctrl+点击路径 → 打开文件并定位行（monaco 链接跳转用） */
-  onOpenFileAt?: (absPath: string, line: number) => void;
+  onOpenFileAt?: (absPath: string, line: number, column?: number) => void;
   /** 轻提示（复制路径等操作的反馈） */
   onToast?: (msg: string, kind?: "info" | "success" | "warning" | "error", duration?: number) => void;
-}
-
-/** markdown 文件（支持预览切换） */
-export function isMarkdown(path: string): boolean {
-  return /\.(md|markdown|mdown|mkd|mkdn)$/i.test(path);
 }
 
 function dirOf(path: string): string {
@@ -413,6 +409,7 @@ export function EditorArea({
   // 每个 tab 一个编辑器实例：常驻挂载（非活动 display:none），保留光标/滚动/撤销栈
   const editors = useRef<Map<string, EditorInstance>>(new Map());
   const diffCache = useRef<Map<string, string>>(new Map());
+  const tabBarRef = useRef<HTMLDivElement | null>(null);
   // markdown 预览：tabId → 是否预览模式；预览源（markdown 原文）单独存，
   // 编辑模式下不重渲染，切到预览时由编辑器实例的实时内容填充
   const [previewMode, setPreviewMode] = useState<Record<string, boolean>>({});
@@ -425,7 +422,9 @@ export function EditorArea({
     items: TreeNode[];
     loading: boolean;
   } | null>(null);
-  const inPreview = active ? previewMode[active.tabId] === true : false;
+  const inPreview = active?.kind === "file"
+    ? shouldPreviewMarkdown(active.path, previewMode[active.tabId])
+    : false;
   const previewActive = active && active.kind === "file" && isMarkdown(active.path) && active.content !== null;
   const parts = active?.kind === "file" && projectRoot ? breadcrumbParts(active.path, projectRoot) : [];
 
@@ -513,7 +512,7 @@ export function EditorArea({
 
   // 预览模式：从编辑器实例读取实时内容，并订阅后续内容变化（外部重载也能同步）
   useEffect(() => {
-    if (!active || active.kind !== "file" || previewMode[active.tabId] !== true) return;
+    if (!active || active.kind !== "file" || !shouldPreviewMarkdown(active.path, previewMode[active.tabId])) return;
     const ed = editors.current.get(active.tabId);
     if (!ed || isDiff(ed)) return;
     const model = ed.getModel();
@@ -547,6 +546,9 @@ export function EditorArea({
   useEffect(() => {
     if (!activeTabId) return;
     const id = requestAnimationFrame(() => {
+      tabBarRef.current
+        ?.querySelector(`[data-tab-id="${CSS.escape(activeTabId)}"]`)
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
       const ed = editors.current.get(activeTabId);
       if (!ed) return;
       if (isDiff(ed)) ed.getModifiedEditor().layout();
@@ -597,20 +599,34 @@ export function EditorArea({
   useEffect(() => {
     if (!revealRequest) return;
     // 跨文件跳转时目标编辑器上一帧仍可能处于 display:none，尺寸为 0；
-    // 此时立即 reveal 只会移动光标，不会滚动视口。等标签显示后先 layout 再居中。
-    const id = requestAnimationFrame(() => {
+    // 新文件的 Monaco 还可能尚未挂载，短暂逐帧等待后再 layout 并居中。
+    let frame = 0;
+    let cancelled = false;
+    const revealWhenReady = (attempt: number) => {
+      if (cancelled) return;
       const ed = editors.current.get(revealRequest.path);
-      if (!ed) return;
+      if (!ed) {
+        if (attempt < 120) frame = requestAnimationFrame(() => revealWhenReady(attempt + 1));
+        return;
+      }
       const target = isDiff(ed) ? ed.getModifiedEditor() : ed;
       const model = target.getModel();
-      if (!model) return;
+      if (!model) {
+        if (attempt < 120) frame = requestAnimationFrame(() => revealWhenReady(attempt + 1));
+        return;
+      }
       target.layout();
       const line = Math.max(1, Math.min(revealRequest.line, model.getLineCount()));
-      target.setPosition({ lineNumber: line, column: 1 });
+      const column = Math.max(1, Math.min(revealRequest.column ?? 1, model.getLineMaxColumn(line)));
+      target.setPosition({ lineNumber: line, column });
       target.revealLineInCenter(line);
       target.focus();
-    });
-    return () => cancelAnimationFrame(id);
+    };
+    frame = requestAnimationFrame(() => revealWhenReady(0));
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
   }, [revealRequest]);
 
   // 关闭的标签：dispose 编辑器实例（重量级对象，不释放会内存泄漏）并清理 diff 缓存。
@@ -662,12 +678,13 @@ export function EditorArea({
 
   return (
     <div className="editor-wrap">
-      <div className="tab-bar" role="tablist">
+      <div ref={tabBarRef} className="tab-bar" role="tablist">
         {tabs.map((tab) => (
           <button
             key={tab.tabId}
             type="button"
             role="tab"
+            data-tab-id={tab.tabId}
             aria-selected={tab.tabId === activeTabId}
             className={`tab ${tab.tabId === activeTabId ? "active" : ""} ${tab.dirty ? "dirty" : ""}`}
             onClick={() => onSelectTab(tab.tabId)}
@@ -901,7 +918,7 @@ export function EditorArea({
                 <div className="editor-empty">{t("ed.loading")}</div>
               ) : (
                 <>
-                  <div style={{ display: previewMode[tab.tabId] ? "none" : "block", height: "100%" }}>
+                  <div style={{ display: shouldPreviewMarkdown(tab.path, previewMode[tab.tabId]) ? "none" : "block", height: "100%" }}>
                     <FilePane
                       tabId={tab.tabId}
                       path={tab.path}
@@ -919,7 +936,7 @@ export function EditorArea({
                       onSave={onSave}
                     />
                   </div>
-                  {previewMode[tab.tabId] && (
+                  {shouldPreviewMarkdown(tab.path, previewMode[tab.tabId]) && (
                     <MarkdownPreview
                       content={previewSrc[tab.tabId] ?? tab.content}
                       fileDir={dirOf(tab.path)}

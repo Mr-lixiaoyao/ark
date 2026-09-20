@@ -51,7 +51,7 @@ async fn check_project(
         .await
         .map_err(|e| e.to_string())?;
     if !fetched {
-        let _ = logger::log(
+        logger::log(
             &handle.state::<LoggerState>(),
             "warn",
             "poller",
@@ -99,7 +99,7 @@ async fn check_project(
     drop(conn);
 
     if should_notify {
-        let _ = logger::log(
+        logger::log(
             &handle.state::<LoggerState>(),
             "info",
             "poller",

@@ -12,6 +12,20 @@ dist
 dist-ssr
 *.local
 
+# ---------- Agent / 本地工具目录（个人记忆、计划、脚手架，不入库） ----------
+.opencode/
+.workbuddy/
+.zcode/
+
+# ---------- 调试截图与临时产物 ----------
+diagnostics-screenshots/
+ark_shot*.png
+
+# ---------- 前端构建缓存 ----------
+.vite/
+coverage/
+*.tsbuildinfo
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

@@ -231,7 +231,7 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
         _ => (None, 0, 0),
     };
 
-    let upstream_configured = branch.as_deref().map_or(false, |name| {
+    let upstream_configured = branch.as_deref().is_some_and(|name| {
         repo.find_branch(name, BranchType::Local)
             .ok()
             .and_then(|b| b.upstream().ok())
@@ -618,7 +618,9 @@ pub fn git_branches(path: &str) -> Result<Vec<BranchInfo>, String> {
 }
 
 /// 落后统计（M4 poller 用）：返回 (当前分支, 落后数, 上游名, 远程 oid)
-pub fn behind_count(path: &str) -> Result<(Option<String>, usize, Option<String>, Option<String>), String> {
+pub type BehindInfo = (Option<String>, usize, Option<String>, Option<String>);
+
+pub fn behind_count(path: &str) -> Result<BehindInfo, String> {
     let repo = open(path)?;
     let head = repo.head().map_err(|e| e.to_string())?;
     let Some(branch) = head.shorthand().map(|s| s.to_string()) else {
@@ -1072,7 +1074,7 @@ pub fn git_switch(path: &str, branch: &str) -> Result<String, String> {
     }
     if repo.find_branch(branch, BranchType::Remote).is_ok() {
         let short = branch.split_once('/').map(|(_, rest)| rest).unwrap_or(branch);
-        if !valid_branch_name(&short) {
+        if !valid_branch_name(short) {
             return Err(format!("分支名不合法：{short}"));
         }
         if repo.find_branch(short, BranchType::Local).is_ok() {

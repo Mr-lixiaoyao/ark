@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   listDir,
-  searchFiles,
+  listDirs,
   clipboardFilePaths,
   clipboardGetFiles,
   clipboardSetFiles,
@@ -13,6 +13,8 @@ import {
   type TreeNode,
 } from "../api";
 import { useT } from "../i18n";
+import { isPathInProject, revealAncestorDirectories } from "../tree-reveal";
+import { affectedDirs, applyDirListings, mergeDirListing } from "../tree-refresh";
 import { logAdd } from "../api";
 import { Chevron, CollapseAllIcon } from "./Chevron";
 import { FileBadge } from "./FileBadge";
@@ -24,6 +26,12 @@ const stroke = {
   strokeLinecap: "round" as const,
   strokeLinejoin: "round" as const,
 };
+
+/** 外部文件分组高度范围（顶边拖拽调高，localStorage 持久化） */
+const EXTERNAL_DEFAULT_H = 180;
+const EXTERNAL_MIN_H = 60;
+/** 拖拽上限按侧栏可用高度动态计算，这里只留头部/工具栏/主区的保底空间 */
+const EXTERNAL_RESERVE_H = 170;
 
 const NewFileIcon = () => (
   <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
@@ -48,6 +56,11 @@ const RefreshIcon = () => (
   <svg width="14" height="14" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
     <path d="M21 12a9 9 0 1 1-2.64-6.36" />
     <path d="M21 3v6h-6" />
+  </svg>
+);
+const CloseIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M18 6 6 18M6 6l12 12" />
   </svg>
 );
 
@@ -138,13 +151,15 @@ const FileNode = memo(function FileNode({
   onClick,
   onContextMenu,
   onDelete,
+  /** 关闭按钮（仅外部文件分组传入）：点击后关闭对应标签，不触发行点击 */
+  onClose,
 }: {
   node: TreeNode;
   depth: number;
   expanded: Set<string>;
   childrenMap: Map<string, TreeNode[]>;
   loadingDirs: Set<string>;
-  /** 当前激活 tab 对应的文件路径：匹配的节点高亮（reveal 定位） */
+  /** 当前激活 tab 对应的文件路径：只高亮已渲染节点，不自动展开或滚动 */
   highlightPath: string | null;
   /** 多选区：路径 → 节点（保留点击顺序，供粘贴目标推断/批量操作） */
   selection: Map<string, TreeNode>;
@@ -159,6 +174,7 @@ const FileNode = memo(function FileNode({
   onContextMenu: (e: React.MouseEvent, node: TreeNode) => void;
   /** 键盘 Delete/Backspace 删除（走 App 的确认框流程） */
   onDelete: (node: TreeNode) => void;
+  onClose?: () => void;
 }) {
   const t = useT();
   const isDir = node.kind === "dir";
@@ -240,6 +256,22 @@ const FileNode = memo(function FileNode({
             {node.status}
           </span>
         )}
+        {onClose && (
+          <button
+            type="button"
+            className="tree-close-btn"
+            title={t("tree.external.close")}
+            aria-label={`${t("tree.external.close")} — ${node.name}`}
+            // 阻断冒泡：行 click 会打开文件/改选区，window 的 mousedown 关闭器与此无关
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <CloseIcon />
+          </button>
+        )}
       </div>
       {isOpen && effLoading && (
         <div className="tree-node tree-info" style={{ paddingLeft: (depth + 1) * 10 + 8 }}>
@@ -271,11 +303,12 @@ const FileNode = memo(function FileNode({
 });
 
 export const FileTree = memo(function FileTree({
-  projectName,
   projectPath,
-  refreshKey,
-  revealPath,
+  refresh,
+  highlightPath,
+  revealRequest,
   externalFiles,
+  onCloseExternal,
   pasteSignal,
   selectAllSignal,
   onOpenFile,
@@ -289,20 +322,28 @@ export const FileTree = memo(function FileTree({
   onError,
   onToast,
 }: {
-  projectName: string;
   projectPath: string;
-  /** 外部触发整树刷新时自增（watcher 事件 / git 操作 / 文件增删改） */
-  refreshKey: number;
+  /**
+   * 外部刷新信号：seq 变化即刷新一次。
+   * paths === null → 整树刷新（切项目 / git 操作 / 手动刷新）；paths 为变更路径
+   * → 增量刷新，只重读这些路径所在且已加载的目录。
+   */
+  refresh: { seq: number; paths: string[] | null };
   /** 菜单栏 ⌘V（菜单拦截后 keydown 收不到）→ 非编辑区时自增，触发文件粘贴 */
   pasteSignal: number;
   /** 菜单栏 ⌘A → 焦点在文件树时自增，全选当前可见节点 */
   selectAllSignal: number;
-  /** 当前激活 tab 的文件路径：切换 tab 时自动展开祖先目录并高亮滚动到该文件 */
-  revealPath: string | null;
+  /** 当前激活 tab 的文件路径：只负责高亮已渲染节点 */
+  highlightPath: string | null;
+  /** 仅编辑器 Tab 点击时产生：展开祖先目录并滚动到目标文件 */
+  revealRequest: { path: string; key: number } | null;
   /** 项目外打开的文件（拖入/外部路径）：在树底部"外部文件"分组展示 */
   externalFiles: { name: string; path: string }[];
+  /** 关闭外部文件（= 关闭对应标签）：传入 tabId 即文件路径 */
+  onCloseExternal: (tabId: string) => void;
   onOpenFile: (node: TreeNode) => void;
-  onRefresh: () => void;
+  /** 刷新树；带 paths（刚创建的文件）时走增量刷新，不带则整树刷新 */
+  onRefresh: (paths?: string[]) => void;
   onNewFile: (dirPath: string) => void;
   onNewDir: (dirPath: string) => void;
   onRename: (node: TreeNode) => void;
@@ -314,12 +355,12 @@ export const FileTree = memo(function FileTree({
   onToast: (msg: string, type?: "success" | "warning") => void;
 }) {
   const t = useT();
-  const [rootNodes, setRootNodes] = useState<TreeNode[] | null>(null);
+  // 目录缓存：路径 → 子项。项目根也在里面（键为 projectPath），这样根目录与普通
+  // 目录共用一套读写/失效逻辑，增量刷新能一次合并提交、不会出现"根已更新但子目录还是旧的"
   const [childrenMap, setChildrenMap] = useState<Map<string, TreeNode[]>>(new Map());
+  const rootNodes = childrenMap.get(projectPath) ?? null;
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [search, setSearch] = useState("");
-  const [results, setResults] = useState<TreeNode[] | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   // 多选区：路径 → 节点。Map 保持点击顺序（⇧ 范围选、⌘ 加减选、普通点击重置）
   const [selection, setSelection] = useState<Map<string, TreeNode>>(() => new Map());
@@ -329,30 +370,42 @@ export const FileTree = memo(function FileTree({
   const anchorRef = useRef<string | null>(null);
   // 整树刷新时自增：丢弃刷新前发出的过期响应
   const seqRef = useRef(0);
-  const searchSeq = useRef(0);
-  const searchTimer = useRef(0);
+  // toggle/刷新回调用 ref 读取最新缓存：身份稳定（FileNode memo 生效），
+  // 且不会因渲染闭包过期读到旧值
+  const childrenMapRef = useRef(childrenMap);
+  childrenMapRef.current = childrenMap;
+  // 外部文件分组：折叠态 / 高度均持久化。分组钉在侧栏底部，独立滚动，
+  // 顶边拖拽手柄可调高度（同底部面板的 resizer 模式）
+  const [externalCollapsed, setExternalCollapsed] = useState(() => localStorage.getItem("ark.treeExternal.collapsed") === "1");
+  const [externalHeight, setExternalHeight] = useState(() => {
+    const n = Number(localStorage.getItem("ark.treeExternal.height"));
+    return Number.isFinite(n) && n >= EXTERNAL_MIN_H ? n : EXTERNAL_DEFAULT_H;
+  });
+  const [externalResizing, setExternalResizing] = useState(false);
 
+  /**
+   * 读取一个目录并合并进缓存。
+   * silent：刷新触发的重读不显示"正在加载"——旧内容会一直留在屏幕上直到新列表
+   * 返回，多挂一行提示只会让树看起来在抖。
+   */
   const loadDir = useCallback(
-    async (path: string, force: boolean) => {
+    async (path: string, force: boolean, silent = false) => {
       const seq = seqRef.current;
-      setLoadingDirs((prev) => new Set(prev).add(path));
+      if (!silent) setLoadingDirs((prev) => new Set(prev).add(path));
       try {
         const nodes = await listDir(path, force);
         if (seq !== seqRef.current) return; // 过期响应丢弃
-        if (path === projectPath) {
-          setRootNodes(nodes);
-        } else {
-          setChildrenMap((prev) => new Map(prev).set(path, nodes));
-        }
+        // 经 mergeDirListing 写入：顺带清掉该目录下已消失的子目录缓存，
+        // 避免目录被删后重建时命中旧缓存显示过期内容
+        setChildrenMap((prev) => mergeDirListing(prev, path, nodes) ?? prev);
       } catch (e) {
         if (seq !== seqRef.current) return;
         if (path === projectPath) {
           onError(String(e));
-          setRootNodes([]);
-        } else {
-          // 加载失败按空目录缓存：避免紧凑折叠的自动加载 effect 无限重试
-          setChildrenMap((prev) => new Map(prev).set(path, []));
         }
+        // 加载失败按空目录缓存：避免紧凑折叠的自动加载 effect 无限重试。
+        // 注意只写这一个键，不清空整棵树——项目根读取失败也不该让树整体消失
+        setChildrenMap((prev) => new Map(prev).set(path, []));
       } finally {
         if (seq === seqRef.current) {
           setLoadingDirs((prev) => {
@@ -372,18 +425,46 @@ export const FileTree = memo(function FileTree({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 外部触发刷新：重载根目录 + 全部已展开目录。
+  // 整树刷新（切项目 / git 操作 / 手动刷新）：重读根目录 + 全部已展开目录。
+  // 不预先清空缓存：旧内容留在屏幕上，新列表到了逐个替换，避免整棵树塌成只剩根再长回来。
   // 注意：expanded 必须经 ref 读取——refreshAll 若直接依赖 expanded，身份会随每次
-  // 展开/折叠变化，导致下方 effect 在每次 toggle 时都误触发整树全量刷新（清空缓存、闪烁）。
+  // 展开/折叠变化，导致下方 effect 在每次 toggle 时都误触发整树全量刷新。
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
   const refreshAll = useCallback(() => {
     seqRef.current += 1;
-    setChildrenMap(new Map());
+    // 丢弃在途加载的「正在加载」标记：它们的响应已被 seq 作废，finally 里不会再清
+    // （seq 守卫），留着会变成永不消失的加载行、还会挡住该目录后续的展开加载
     setLoadingDirs(new Set());
-    void loadDir(projectPath, true);
-    for (const p of expandedRef.current) void loadDir(p, true);
+    void loadDir(projectPath, true, true);
+    for (const p of expandedRef.current) {
+      if (p !== projectPath) void loadDir(p, true, true);
+    }
   }, [loadDir, projectPath]);
+
+  /**
+   * 增量刷新：watcher 报来的一批变更路径 → 只重读「变更所在 + 已加载」的目录，
+   * 一次 IPC 拿回全部结果后合并提交。未展开的目录不读（展开时会读到最新）。
+   */
+  const refreshDirs = useCallback(
+    async (paths: string[]) => {
+      const targets = affectedDirs(
+        projectPath,
+        paths,
+        (dir) => dir === projectPath || childrenMapRef.current.has(dir),
+      );
+      if (targets.length === 0) return; // 变更都在未展开区域，树无需动
+      const seq = seqRef.current;
+      try {
+        const listings = await listDirs(targets);
+        if (seq !== seqRef.current) return; // 期间发生过整树刷新，这批结果作废
+        setChildrenMap((prev) => applyDirListings(projectPath, prev, listings).map);
+      } catch {
+        // 读取失败不打断使用：下一次事件或手动刷新兜底
+      }
+    },
+    [projectPath],
+  );
 
   const mounted = useRef(false);
   useEffect(() => {
@@ -391,13 +472,12 @@ export const FileTree = memo(function FileTree({
       mounted.current = true;
       return;
     }
-    refreshAll();
-  }, [refreshKey, refreshAll]);
+    if (refresh.paths === null) refreshAll();
+    else void refreshDirs(refresh.paths);
+  }, [refresh, refreshAll, refreshDirs]);
 
   // toggle/openMenu 用 useCallback + ref 读取最新状态：身份稳定（FileNode memo 生效），
   // 且不会因渲染闭包过期读到旧 expanded/childrenMap
-  const childrenMapRef = useRef(childrenMap);
-  childrenMapRef.current = childrenMap;
   const loadingDirsRef = useRef(loadingDirs);
   loadingDirsRef.current = loadingDirs;
   const toggle = useCallback(
@@ -418,83 +498,46 @@ export const FileTree = memo(function FileTree({
     [loadDir],
   );
 
-  // 文件名搜索：走后端遍历（懒加载树的查找入口），250ms 防抖
-  useEffect(() => {
-    const q = search.trim();
-    window.clearTimeout(searchTimer.current);
-    if (!q) {
-      searchSeq.current += 1;
-      setResults(null);
-      return;
-    }
-    searchTimer.current = window.setTimeout(() => {
-      const seq = ++searchSeq.current;
-      void (async () => {
-        try {
-          const r = await searchFiles(projectPath, q, 200);
-          if (seq === searchSeq.current) setResults(r);
-        } catch (e) {
-          if (seq === searchSeq.current) {
-            onError(String(e));
-            setResults([]);
-          }
-        }
-      })();
-    }, 250);
-  }, [search, projectPath, onError]);
-
-  // 切换 tab 时自动定位：展开目标文件的全部祖先目录（逐级懒加载，每次目录
-  // 加载完成重渲染后本 effect 重跑推进下一级），高亮并滚动到目标节点。
-  // 项目外的文件（拖入/外部路径）不定位主树，由"外部文件"分组展示。
+  // 文件树根节点用于多选范围计算。当前编辑器文件平时只做视觉高亮；文件、
+  // Tab 或定义跳转产生独立 revealRequest 时，才展开祖先目录并滚动定位。
   const rootRef = useRef<HTMLDivElement | null>(null);
-  // 已定位过的 revealPath：childrenMap 变化（用户手动展开目录等）会重跑本 effect，
-  // 若不记录会导致树频繁"跳回"当前 tab 文件——只在 revealPath 变化（切 tab）时定位一次
-  const revealedRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!revealPath) return;
-    const inProject =
-      revealPath === projectPath || revealPath.startsWith(projectPath + "/");
-    if (!inProject) return;
-    // 搜索态会替换整棵树的渲染，先退出搜索才能看到定位结果
-    if (search.trim()) {
-      setSearch("");
-      return; // setSearch 触发重渲染后本 effect 重跑继续
-    }
-    // 计算祖先目录链（不含文件本身）：projectPath/a、projectPath/a/b …
-    const rel = revealPath.slice(projectPath.length + 1);
-    const parts = rel.split("/");
-    let cur = projectPath;
-    const dirs: string[] = [];
-    for (let i = 0; i < parts.length - 1; i++) {
-      cur = `${cur}/${parts[i]}`;
-      dirs.push(cur);
-    }
-    setExpanded((prev) => {
-      let changed = false;
-      const next = new Set(prev);
-      for (const d of dirs) {
-        if (!next.has(d)) {
-          next.add(d);
-          changed = true;
+    if (!revealRequest) return;
+    const target = revealRequest.path;
+    if (!isPathInProject(projectPath, target)) return;
+    let cancelled = false;
+    let frame = 0;
+
+    const reveal = async () => {
+      const dirs = revealAncestorDirectories(projectPath, target);
+      setExpanded((previous) => {
+        const next = new Set(previous);
+        dirs.forEach((dir) => next.add(dir));
+        return next;
+      });
+      // 根目录也必须等待：应用恢复现场时 Tab 激活可能早于 FileTree 首次根加载完成。
+      await Promise.all([loadDir(projectPath, false), ...dirs.map((dir) => loadDir(dir, false))]);
+      if (cancelled) return;
+      // React 提交、紧凑目录预载和侧栏布局可能跨多帧完成；短暂重试直到节点出现，
+      // 避免恢复现场/深层目录下偶发只高亮却不滚动。
+      const scrollWhenReady = (attempt: number) => {
+        if (cancelled) return;
+        const element = rootRef.current?.querySelector(`[data-path="${CSS.escape(target)}"]`);
+        if (element) {
+          element.scrollIntoView({ block: "nearest" });
+          return;
         }
-      }
-      return changed ? next : prev;
-    });
-    for (const d of dirs) {
-      if (!childrenMapRef.current.has(d) && !loadingDirsRef.current.has(d)) {
-        void loadDir(d, false);
-      }
-    }
-    // 节点已在 DOM（祖先均已加载）时滚动到可见；否则等待下次加载完成重试。
-    // 限定在本组件根元素内查询，避免多窗口/搜索结果误匹配。
-    // revealedRef 命中（本路径已定位过）则跳过滚动：目录展开/加载只会重跑
-    // effect，不应再次拖拽视口；切回其他 tab 再切回来（路径变化）才会重新定位
-    const el = rootRef.current?.querySelector(`[data-path="${CSS.escape(revealPath)}"]`);
-    if (el && revealedRef.current !== revealPath) {
-      el.scrollIntoView({ block: "nearest" });
-      revealedRef.current = revealPath;
-    }
-  }, [revealPath, projectPath, childrenMap, loadingDirs, loadDir, search]);
+        if (attempt < 30) frame = window.requestAnimationFrame(() => scrollWhenReady(attempt + 1));
+      };
+      frame = window.requestAnimationFrame(() => scrollWhenReady(0));
+    };
+    void reveal();
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
+    };
+  }, [revealRequest?.key, projectPath, loadDir]);
 
   // 点击/右键别处时关闭菜单
   useEffect(() => {
@@ -651,7 +694,7 @@ export const FileTree = memo(function FileTree({
               setCutPaths(new Set());
               setSelection(new Map());
             }
-            onRefresh();
+            onRefresh(created);
           }
         } catch (err) {
           void logAdd("error", "ui", `${internal.cut ? "移动" : "粘贴"}失败：${err}`);
@@ -680,7 +723,7 @@ export const FileTree = memo(function FileTree({
         void logAdd("info", "ui", `粘贴：已创建 ${created.join(", ")}`);
         if (created.length > 0) {
           onToast(t("tree.pastedN", { n: created.length }), "success");
-          onRefresh();
+          onRefresh(created);
         }
       } catch (err) {
         void logAdd("error", "ui", `粘贴失败：${err}`);
@@ -785,6 +828,12 @@ export const FileTree = memo(function FileTree({
     e.preventDefault();
     e.stopPropagation();
     if (node?.kind === "dir") pasteTargetRef.current = node.path;
+    // 右键空白处：清选区并把粘贴目标归零到项目根（VS Code 同语义），
+    // 否则 ⌘V 仍会粘进之前展开/右键过的目录
+    if (!node) {
+      setSelection(new Map());
+      pasteTargetRef.current = projectPath;
+    }
     // 右键未选中的节点：把选区收敛为该节点（与 Finder/VS Code 一致）
     if (node && !selectionRef.current.has(node.path)) {
       setSelection(new Map([[node.path, node]]));
@@ -792,7 +841,7 @@ export const FileTree = memo(function FileTree({
     // 先记录真实点击点；菜单挂载后再按实际尺寸精确钳制，避免短菜单也被
     // 以 300px 的假定高度大幅上移，出现菜单与被右键文件相距很远的问题。
     setMenu({ x: e.clientX, y: e.clientY, node });
-  }, []);
+  }, [projectPath]);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
@@ -806,6 +855,54 @@ export const FileTree = memo(function FileTree({
 
   // 紧凑折叠的自动预载入口（loadDir 已 useCallback 稳定，可安全传给 memo 的 FileNode）
   const handleLoad = useCallback((p: string) => void loadDir(p, false), [loadDir]);
+
+  // 外部文件分组：折叠 / 展开并持久化
+  const toggleExternal = useCallback(() => {
+    setExternalCollapsed((c) => {
+      localStorage.setItem("ark.treeExternal.collapsed", c ? "0" : "1");
+      return !c;
+    });
+  }, []);
+
+  // 外部文件分组顶边拖拽调高：向上拖变高（同底部面板 resizer 模式）
+  const externalDrag = useRef<{ startY: number; startH: number } | null>(null);
+  const startExternalResize = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      externalDrag.current = { startY: e.clientY, startH: externalHeight };
+      setExternalResizing(true);
+    },
+    [externalHeight],
+  );
+  const moveExternalResize = useCallback((e: MouseEvent) => {
+    const d = externalDrag.current;
+    if (!d) return;
+    const maxH = Math.max(EXTERNAL_MIN_H + 40, (rootRef.current?.clientHeight ?? 600) - EXTERNAL_RESERVE_H);
+    setExternalHeight(Math.min(maxH, Math.max(EXTERNAL_MIN_H, d.startH + (d.startY - e.clientY))));
+  }, []);
+  const endExternalResize = useCallback(() => {
+    externalDrag.current = null;
+    setExternalResizing(false);
+    // 拖拽结束后持久化最终高度
+    setExternalHeight((h) => {
+      localStorage.setItem("ark.treeExternal.height", String(h));
+      return h;
+    });
+  }, []);
+  useEffect(() => {
+    if (!externalResizing) return;
+    window.addEventListener("mousemove", moveExternalResize);
+    window.addEventListener("mouseup", endExternalResize);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "row-resize";
+    return () => {
+      window.removeEventListener("mousemove", moveExternalResize);
+      window.removeEventListener("mouseup", endExternalResize);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+  }, [externalResizing, moveExternalResize, endExternalResize]);
 
   // 预构建菜单项（避免 JSX 内联闭包的 null 收窄问题）
   // danger：破坏性操作红字；sep：该项前渲染分隔线
@@ -843,38 +940,10 @@ export const FileTree = memo(function FileTree({
     }
   }
 
-  const searching = search.trim().length > 0;
   const rootLoading = loadingDirs.has(projectPath);
 
   let body: React.ReactNode;
-  if (searching) {
-    body =
-      results === null ? (
-        <div className="sidebar-hint">{t("tree.loading")}</div>
-      ) : results.length === 0 ? (
-        <div className="sidebar-hint">{t("tree.noMatch")}</div>
-      ) : (
-        results.map((n) => (
-          <FileNode
-            key={n.path}
-            node={n}
-            depth={0}
-            expanded={expanded}
-            childrenMap={childrenMap}
-            loadingDirs={loadingDirs}
-            highlightPath={null}
-            selection={selection}
-            cutPaths={cutPaths}
-            onToggle={toggle}
-            onLoad={handleLoad}
-            onOpen={onOpenFile}
-            onClick={handleNodeClick}
-            onContextMenu={openMenu}
-            onDelete={deleteNodesForMenu}
-          />
-        ))
-      );
-  } else if (rootLoading && !rootNodes) {
+  if (rootLoading && !rootNodes) {
     body = <div className="sidebar-hint">{t("tree.loading")}</div>;
   } else if (!rootNodes || rootNodes.length === 0) {
     body = <div className="sidebar-hint">{t("tree.empty")}</div>;
@@ -887,7 +956,7 @@ export const FileTree = memo(function FileTree({
         expanded={expanded}
         childrenMap={childrenMap}
         loadingDirs={loadingDirs}
-        highlightPath={revealPath}
+        highlightPath={highlightPath}
         selection={selection}
         cutPaths={cutPaths}
         onToggle={toggle}
@@ -900,31 +969,56 @@ export const FileTree = memo(function FileTree({
     ));
   }
 
-  // 项目外打开的文件（拖入/外部路径）：主树无法定位，单独分组展示，
-  // 当前激活的外部文件同样高亮。可选中/复制（绝对路径操作），不可重命名定位
+  // 项目外打开的文件（拖入/外部路径）：主树无法定位，作为独立面板钉在侧栏底部，
+  // 当前激活的外部文件同样高亮。可选中/复制（绝对路径操作），不可重命名定位。
+  // 标题行点击折叠（收起后只剩标题栏贴底），顶边手柄可拖拽调高
   const externalSection =
-    !searching && externalFiles.length > 0 ? (
-      <div className="tree-external">
-        <div className="tree-external-title">{t("tree.external")}</div>
-        {externalFiles.map((f) => (
-          <FileNode
-            key={f.path}
-            node={{ name: f.name, path: f.path, kind: "file" }}
-            depth={0}
-            expanded={expanded}
-            childrenMap={childrenMap}
-            loadingDirs={loadingDirs}
-            highlightPath={revealPath}
-            selection={selection}
-            cutPaths={cutPaths}
-            onToggle={toggle}
-            onLoad={handleLoad}
-            onOpen={onOpenFile}
-            onClick={handleNodeClick}
-            onContextMenu={openMenu}
-            onDelete={deleteNodesForMenu}
+    externalFiles.length > 0 ? (
+      <div
+        className={`tree-external ${externalCollapsed ? "collapsed" : ""} ${externalResizing ? "dragging" : ""}`}
+        style={externalCollapsed ? undefined : { height: externalHeight }}
+      >
+        {!externalCollapsed && (
+          <span
+            className="external-resizer"
+            title={t("tree.external.resize")}
+            onMouseDown={startExternalResize}
+            data-dragging={externalResizing || undefined}
           />
-        ))}
+        )}
+        <button
+          type="button"
+          className="tree-external-title"
+          title={externalCollapsed ? t("tree.external.expand") : t("tree.external.collapse")}
+          onClick={toggleExternal}
+        >
+          <Chevron open={!externalCollapsed} size={12} />
+          {t("tree.external")}（{externalFiles.length}）
+        </button>
+        {!externalCollapsed && (
+          <div className="tree-external-body">
+            {externalFiles.map((f) => (
+              <FileNode
+                key={f.path}
+                node={{ name: f.name, path: f.path, kind: "file" }}
+                depth={0}
+                expanded={expanded}
+                childrenMap={childrenMap}
+                loadingDirs={loadingDirs}
+                highlightPath={highlightPath}
+                selection={selection}
+                cutPaths={cutPaths}
+                onToggle={toggle}
+                onLoad={handleLoad}
+                onOpen={onOpenFile}
+                onClick={handleNodeClick}
+                onContextMenu={openMenu}
+                onDelete={deleteNodesForMenu}
+                onClose={() => onCloseExternal(f.path)}
+              />
+            ))}
+          </div>
+        )}
       </div>
     ) : null;
 
@@ -948,38 +1042,33 @@ export const FileTree = memo(function FileTree({
             aria-label={t("tree.collapseAll")}
             onClick={() => {
               setExpanded(new Set());
-              setSearch("");
             }}
           >
             <CollapseAllIcon />
           </button>
-          <button className="icon-btn" title={t("tree.refresh")} aria-label={t("tree.refresh")} onClick={onRefresh}>
+          <button className="icon-btn" title={t("tree.refresh")} aria-label={t("tree.refresh")} onClick={() => onRefresh()}>
             <RefreshIcon />
           </button>
         </div>
-      </div>
-      <div className="tree-toolbar">
-        <input
-          className="tree-search"
-          // 未输入时默认显示当前项目名（需求：搜索框空态即项目名）
-          placeholder={projectName}
-          title={`${t("tree.search")} — ${projectPath}`}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
       </div>
       {/* 点空白处（非节点）：清除多选区。mousedown 已被菜单关闭器使用，用 click */}
       <div
         className="sidebar-body"
         onContextMenu={(e) => openMenu(e, null)}
         onClick={(e) => {
-          if (!(e.target as HTMLElement).closest(".tree-node")) clearSelection();
+          if (!(e.target as HTMLElement).closest(".tree-node")) {
+            clearSelection();
+            // 粘贴目标一并归零到项目根：选区没了，之前展开目录留下的
+            // pasteTarget 不能再吞掉下一次 ⌘V（VS Code 同语义）
+            pasteTargetRef.current = projectPath;
+          }
         }}
       >
         {pasting && <div className="tree-pasting">{t("tree.pasting")}</div>}
         {body}
-        {externalSection}
       </div>
+      {/* 外部文件分组：钉在 sidebar-body 之下的底部，不随主树滚动 */}
+      {externalSection}
       {menu && (
         <div
           ref={menuRef}

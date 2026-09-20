@@ -93,7 +93,7 @@ fn catch_open_urls() -> Vec<String> {
 /// trampoline 类只声明一次；实例随进程退出一起回收（进程马上 exit）
 fn trampoline_class() -> &'static AnyClass {
     static CLS: OnceLock<&'static AnyClass> = OnceLock::new();
-    *CLS.get_or_init(|| {
+    CLS.get_or_init(|| {
         let mut b = ClassBuilder::new(c"ArkOdocTrampoline", class!(NSObject))
             .expect("声明 ArkOdocTrampoline 类失败");
         unsafe {

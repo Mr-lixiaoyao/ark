@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   generateCommitMessage,
   gitAddRemote,
@@ -33,7 +33,6 @@ import { useT } from "../i18n";
 import { withCredentialGuide, withIdentityGuide } from "../gitAuth";
 import type { AskFn } from "./QuickInput";
 import { Chevron } from "./Chevron";
-import { Select } from "./Select";
 
 const stroke = {
   fill: "none",
@@ -138,6 +137,29 @@ const BUSY_KEYS: { key: string; label: string }[] = [
   { key: "ai", label: "git.busyAi" },
   { key: "remote", label: "git.busyRemote" },
 ];
+
+/**
+ * 弹层 fixed 定位：右对齐锚点，优先向下；越界时翻转到锚点上方并贴边收进视口。
+ * 菜单必须脱离普通文档流（绝对定位 + z-index 会被侧栏 overflow:hidden 祖先
+ * 与父级 transform 的组合破坏命中测试——曾出现点击菜单项却命中下层文件行的情况），
+ * 因此统一采用 fixed 定位，与 .ctx-menu 浮层同一套机制。
+ * 尺寸用 offsetWidth/offsetHeight（布局值，不受入场动画 transform 缩放影响）。
+ */
+function popoverPos(
+  anchor: DOMRect,
+  popupWidth: number,
+  popupHeight: number,
+  gap = 6,
+): { left: number; top: number } {
+  const margin = 8;
+  let left = anchor.right - popupWidth;
+  left = Math.max(margin, Math.min(left, window.innerWidth - popupWidth - margin));
+  let top = anchor.bottom + gap;
+  if (top + popupHeight > window.innerHeight - margin) {
+    top = Math.max(margin, anchor.top - popupHeight - gap);
+  }
+  return { left, top };
+}
 
 interface FileRowProps {
   f: { path: string; staged: boolean; worktree: boolean; kind: string };
@@ -384,6 +406,11 @@ export const GitPanel = memo(function GitPanel({
   const [remotes, setRemotes] = useState<GitRemote[] | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const commitMenuRef = useRef<HTMLDivElement>(null);
+  // 弹层 fixed 坐标：挂载后测量锚点与弹层尺寸计算，越界自动翻转（见 popoverPos）
+  const moreMenuElRef = useRef<HTMLDivElement>(null);
+  const commitMenuElRef = useRef<HTMLDivElement>(null);
+  const [moreMenuPos, setMoreMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [commitMenuPos, setCommitMenuPos] = useState<{ left: number; top: number } | null>(null);
   const busyRef = useRef<string | null>(null);
   const setBusyBoth = (v: string | null) => {
     busyRef.current = v;
@@ -414,6 +441,26 @@ export const GitPanel = memo(function GitPanel({
     };
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
+  }, [commitMenuOpen]);
+
+  // ⋯ 菜单定位：fixed 弹层需要显式坐标（锚点 = 按钮容器）。测量在绘制前完成，
+  // 首帧直接出现在最终位置，不会闪烁。
+  useLayoutEffect(() => {
+    if (!menuOpen) return;
+    const popupEl = moreMenuElRef.current;
+    if (!menuRef.current || !popupEl) return;
+    const a = menuRef.current.getBoundingClientRect();
+    if (a.width === 0 && a.height === 0) return; // jsdom 等无布局环境：保留隐藏态
+    setMoreMenuPos(popoverPos(a, popupEl.offsetWidth, popupEl.offsetHeight, 4));
+  }, [menuOpen]);
+
+  useLayoutEffect(() => {
+    if (!commitMenuOpen) return;
+    const popupEl = commitMenuElRef.current;
+    if (!commitMenuRef.current || !popupEl) return;
+    const a = commitMenuRef.current.getBoundingClientRect();
+    if (a.width === 0 && a.height === 0) return; // jsdom 等无布局环境：保留隐藏态
+    setCommitMenuPos(popoverPos(a, popupEl.offsetWidth, popupEl.offsetHeight, 6));
   }, [commitMenuOpen]);
 
   // 只用原始值做依赖：project 对象身份会随徽标刷新变化，若依赖整个对象会导致
@@ -922,17 +969,24 @@ export const GitPanel = memo(function GitPanel({
 
   return (
     <div className="git-view">
-      {/* 多仓库工作区：仓库切换（单仓库时隐藏） */}
+      {/* 多仓库工作区：仓库切换（单仓库时隐藏）。列表形式一眼可见全部仓库，
+          单击即切换，不用先点开下拉 */}
       {repos.length > 1 && (
-        <div className="gv-repo-bar" title={t("git.chooseRepo")}>
-          <span className="gv-repo-label">{t("git.repo")}</span>
-          <Select
-            className="gv-repo-select"
-            value={activeRepo}
-            options={repos.map((r) => ({ value: r.root, label: r.name }))}
-            onChange={onSwitchRepo}
-            placement="down"
-          />
+        <div className="gv-repo-list" role="listbox" aria-label={t("git.chooseRepo")}>
+          {repos.map((r) => (
+            <button
+              key={r.root}
+              role="option"
+              aria-selected={r.root === activeRepo}
+              className={`gv-repo-item ${r.root === activeRepo ? "active" : ""}`}
+              title={r.root}
+              onClick={() => onSwitchRepo(r.root)}
+            >
+              <span className="gv-repo-dot" aria-hidden="true" />
+              <span className="gv-repo-name">{r.name}</span>
+              {r.root === activeRepo && <span className="gv-repo-check">✓</span>}
+            </button>
+          ))}
         </div>
       )}
       <div className="gv-header">
@@ -955,7 +1009,15 @@ export const GitPanel = memo(function GitPanel({
               <MoreIcon />
             </button>
             {menuOpen && (
-              <div className="gv-menu">
+              <div
+                className="gv-menu"
+                ref={moreMenuElRef}
+                style={
+                  moreMenuPos
+                    ? { left: moreMenuPos.left, top: moreMenuPos.top }
+                    : { left: 0, top: 0, visibility: "hidden" }
+                }
+              >
                 <button className="gv-menu-item" disabled={busy !== null} onClick={() => void doSync()}>
                   {t("git.sync")}
                 </button>
@@ -1090,7 +1152,15 @@ export const GitPanel = memo(function GitPanel({
                 <ChevronDownIcon />
               </button>
               {commitMenuOpen && (
-                <div className="gv-commit-menu">
+                <div
+                  className="gv-commit-menu"
+                  ref={commitMenuElRef}
+                  style={
+                    commitMenuPos
+                      ? { left: commitMenuPos.left, top: commitMenuPos.top }
+                      : { left: 0, top: 0, visibility: "hidden" }
+                  }
+                >
                   <button className="gv-menu-item" onClick={() => void doCommit("commit")}>
                     {t("git.commit")}
                   </button>

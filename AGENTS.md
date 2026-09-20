@@ -1,0 +1,50 @@
+# AGENTS.md — Ark（方舟）
+
+本地多项目 Git 管理桌面应用（macOS 优先，Tauri 2 + React/TS + Rust）。工程主文档是 [DESIGN.md](DESIGN.md)，改架构/接口前先读它。
+
+## 命令
+
+```bash
+npm run tauri dev     # 开发运行（先退出已安装的 Ark.app，单实例互斥）
+npm run check         # 提交前统一检查：vitest + tsc/vite build + cargo test + clippy(-D warnings) + git diff --check
+npx tsc --noEmit -p . # 快速前端类型检查
+npx vitest run src/components/Xxx.test.tsx  # 只跑单个前端测试
+cargo test --locked --manifest-path src-tauri/Cargo.toml  # 只跑 Rust 测试
+./scripts/install-app.sh  # 构建 release .app 装到 /Applications 并重注册 LaunchServices（不要手拷 .app，会污染 LS 记录）
+```
+
+## 架构边界
+
+- **前端** `src/`：`App.tsx` 布局与状态编排；`api.ts` 是唯一 IPC 通道（所有 Tauri invoke 封装在这里）；组件在 `src/components/`。
+- **Rust 核心** `src-tauri/src/`：按领域分模块（git/files/projects/poller/watcher/lsp/ai/terminal/menu 等），命令统一在 `lib.rs` 注册。
+- **Git 规则（重要）**：读操作走 git2（关闭 ssh/https 特性）；写与网络操作（push/pull/fetch 等）一律走系统 git CLI，复用 keychain/SSH 凭据——不要改成 libgit2 网络请求。
+- 重 IO（git status、目录遍历）必须放 `spawn_blocking`，避免阻塞 UI。
+
+## 约定
+
+- **i18n**：所有用户可见文案走 `src/i18n.tsx` 的 `t()`（zh/en 双语，`{n}` 插值），不要硬编码中英文。
+- **HTML 预览**：任何渲染外部/文档 HTML 必须经 `src/html-safety.ts` 的 `sanitizePreviewHtml`（DOMPurify）。
+- **主题**：全部用 `src/styles.css` 的 CSS 变量（VS Code Light+/Dark+ 风格的中性灰），新 UI 不要写死颜色。
+- **日志**：Rust 侧用 `logger.rs` 的 `logAdd` 写入应用日志，关键用户操作（git 操作、粘贴等）记录 `info` 级。
+- 注释风格：中文注释，且只解释“为什么”（坑、约束、历史 bug），不复述代码。
+- 数据库：SQLite WAL，连接用 `Arc<Mutex<Connection>>` 共享。
+
+## 已知坑
+
+- 文件树构建必须跳过 rel 为空路径的条目（root 自身），否则无限递归栈溢出（有回归测试）。
+- `.app` 的「打开方式」依赖 LaunchServices 对 `com.ark.manager` 的注册：安装一律走 `scripts/install-app.sh`（只打 `--bundles app` + `lsregister -f`），DMG 挂载残留会导致双击文件无响应。
+- **文件夹关联必须声明 `public.folder`，声明 `public.directory` 等于没声明**。磁盘上目录的真实 UTI 是 `public.folder`；LS 给「打开方式」菜单挑文件夹处理器时只认声明了 `public.folder` 的 app（VS Code、Trae、ChatGPT、VLC 全是这么写的），**不走** folder→directory 的 conformance 继承链（`UTType.folder.conforms(to: .directory)` 为 true 但 LS 不买账）。曾用 `public.directory` + Viewer role，导致右键文件夹的「打开方式」里永远没有 Ark。role 用 Editor 才能进 Finder 可见列表（Viewer 声明者如 VLC/ChatGPT 被排到「其他…」后面）。验证手段：`LSCopyApplicationURLsForURL(文件夹, .all)` 看返回里有没有 Ark。
+- 上下文菜单依赖 mousedown 冒泡顺序（window 关闭器在 click 前），菜单容器必须 `onMouseDown stopPropagation`。
+- ⌘V 粘贴目标解析顺序：显式目标 > 选区目录 > `pasteTargetRef`（最近展开/右键目录）> 项目根；点文件树空白处要同时清选区并把 pasteTarget 归零。
+- Monaco worker 本地打包（Vite `?worker`），不走 CDN。
+- ⌘J 在文件树中定位目标走 `src/tree-reveal.ts`：`revealAncestorDirectories` 只返回**祖先目录链（不含文件自身）**，展开后要另行选中/滚动到该文件；`isPathInProject` 是路径围栏**不可省**——它会拦截项目外的目标（跨项目跳转、symlink 指出去），否则文件树会一路展开到项目根之外。有回归测试 `src/tree-reveal.test.ts`。
+- `.gitignore` 对**已跟踪文件无效**：`diagnostics-screenshots/`、`ark_shot*.png`、`.workbuddy/`、`.zcode/` 这些条目对应文件在加规则前就已入库，忽略并未生效。判断某文件是否真被忽略要查 `git ls-files`，不能只看 `.gitignore`；确需移除得 `git rm`。
+- **asset 协议 scope 为空 = 一个路径都不放行**。二进制预览（图片/PDF/音视频）走 `asset:` 协议直读磁盘，但 `tauri.conf.json` 的 `assetProtocol.scope` 是 `[]`；Tauri 的 asset 处理器只校验 `scope.is_allowed()`，未授权的路径返回 **403 空 body**——前端表现为一片空白，且控制台/应用日志全都没有报错，极难排查。所以**任何新的 `convertFileSrc` 入口都必须先 `allow_asset_file` 授权**。项目目录由 `projects.rs` 在 `list_projects`/`add_project` 里整目录放行，但别依赖它（那会让预览依赖「项目列表已加载过」这一前置条件）：文件树打开、拖入、恢复标签页都要自己显式授权。改回 `"**"` 能"修好"，但等于放开整块磁盘，不要这么干。
+- **GUI 应用看不到终端里的 PATH**。macOS 由 launchd 启动 App，PATH 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，任何要解析外部 CLI 的功能都可能因此找不到可执行文件（历史案例：AI 面板的 harness 曾因 opencode 换到 `~/.nvm/versions/node/*/bin` 而整体不可用，该功能已移除，实现参考 git 历史 `harness.rs` 的 `candidate_dirs()`/`login_shell_path_dirs()`）。`npm run check` 与 `install-app.sh` 里的 `cargo` 同样吃这个坑：要 `PATH="$HOME/.cargo/bin:$PATH" npm run check`。
+- **下拉弹层（`.select-popup`）会被 overflow 祖先裁掉，判方向要按「裁剪祖先」而不是视口**。设置弹窗里 Model 是最后一行，旧实现固定向下展开，弹层顶到 `.modal-body` 底边、列表下半截被裁成残缺，表现为「获取模型后列表显示不全」。`Select` 现在用 `clipBounds()` 沿父链找第一个 `overflow != visible` 的祖先算上下可用空间，装不下就自动上翻，并在容器滚动/窗口缩放时重算。注意 `getBoundingClientRect()` 给的是布局框、**不受 overflow 裁剪影响**，要确认视觉上是否被裁得用 `document.elementFromPoint()` 探针。
+- **同权重 CSS 规则靠后者胜出，不要在文件末尾重复定义组件类**。`styles.css` 末尾曾有一份重复的 `.modal-select { width: 150px }`，排在 `.ai-model-select { width: 230px }` 之后，把模型下拉的宽度静默压成 150px，长模型名全被截成同一段前缀。改组件尺寸前先搜一遍类名有没有重复定义。
+- **弹层比触发按钮宽时必须靠右对齐**（`.ai-model-select .select-popup` 用 `left: auto; right: 0`）。默认 `left: 0` 左对齐会让弹层向右顶出容器，右侧被裁掉且**不带 ellipsis**（硬切），看起来像文字被砍断而不是省略。
+- **左栏 `.sidebar-wrap` 必须是「横向两列」：`.sidebar` 与 `.drag-handle` 同级并排**（对应 `Sidebar.tsx` 的 DOM 顺序）。改成 `flex-direction: column`，或给 `.drag-handle` 加 `min-height: 100%`，手柄会占满整列高度、把 `.sidebar`（`flex: 1` + `overflow: hidden`）压成 **0 高**：DOM 在、控制台无报错、tsc/vitest 全绿，只是左栏变成一条只有背景色和右边框的空带。删 AI 面板那次顺手重写侧栏 CSS 就这么踩了，还一并删掉了组件仍在用的 `.sidebar-pane`/`.sidebar-header`/`.sidebar-body`/`.side-section`/`.sidebar-hint` 等结构类。判定手段：浏览器里量 `document.querySelector('.sidebar').getBoundingClientRect().height` 是否为 0；`src/styles.test.ts` 会在「组件用了但样式没定义」时报警。
+- **文件树刷新默认走增量，别退回「整树清缓存重读」**。watcher 事件带路径，App 累积后交 `bumpTreePaths(paths)`；`FileTree` 用 `tree-refresh.ts` 的 `affectedDirs` 只重读「变更所在 + 已加载」的目录，一次 `list_dirs` IPC 合并提交。历史 bug：任何一次保存（编辑器 ⌘S、终端、外部工具）都触发 `bumpTree()` → `setChildrenMap(new Map())` 把所有已展开目录的子节点当场卸载，树塌成只剩根、滚动位置被顶回顶部再长回来，就是用户说的「整块刷新、很难受」。`bumpTree()`（paths=null 的整树刷新）只留给切项目 / git 操作 / 手动刷新按钮。回归测试：`src/tree-refresh.test.ts`（纯逻辑）+ `src/components/FileTree.test.tsx`（刷新后节点 DOM 引用必须不变，改回清缓存会红）。
+- **项目根也在 `childrenMap` 里（键 = projectPath）**，根与子目录共用 `mergeDirListing`/`pruneStaleDirs` 的替换与失效规则；不要再拆出独立的 `rootNodes` state，两份状态会让增量更新出现「根已新、子目录还是旧的」。目录重读后必须剪掉已消失子目录的缓存（含子树），否则同名目录删掉再建、展开时会命中旧缓存显示过期内容。
+- **`list_dirs` 的 git 状态要按仓库根去重失效**。`status_map_cached(root, force)` 的 force 语义是「跳过缓存」，逐个目录传 force=true 会让 N 个已展开目录跑 N 次全仓 git status（大仓库上就是「树卡住不动」）。`list_dirs_inner` 里用 `HashSet` 保证每个仓库只失效一次；目录不存在返回 `nodes=null` 让前端剪缓存，不要整批报错——否则一个消失的目录会让同批其它目录的更新一起丢掉。

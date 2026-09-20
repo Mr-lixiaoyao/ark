@@ -441,7 +441,7 @@ mod tests {
         assert!(out.status.success(), "osascript failed: {out:?}");
         let (_types, paths) = clipboard_paths_inner();
         let expect = tmp.to_string_lossy().into_owned();
-        assert!(paths.iter().any(|p| *p == expect), "expect {expect} in {paths:?}");
+        assert!(paths.contains(&expect), "expect {expect} in {paths:?}");
         let _ = std::fs::remove_file(&tmp);
     }
 

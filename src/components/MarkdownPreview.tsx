@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import { marked } from "marked";
-import DOMPurify from "dompurify";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { sanitizePreviewHtml } from "../html-safety";
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -23,7 +23,7 @@ function assetToPath(url: string): string {
 
 export function renderMarkdown(src: string, fileDir: string): string {
   const html = marked.parse(src, { async: false }) as string;
-  const clean = DOMPurify.sanitize(html);
+  const clean = sanitizePreviewHtml(html);
   return clean.replace(
     /(src|href)="([^"]+)"/g,
     (_m, attr: string, url: string) => `${attr}="${resolveSrc(url, fileDir)}"`,
@@ -59,7 +59,7 @@ export function MarkdownPreview({
     <div
       className="md-preview"
       onClick={onClick}
-      // 预览内容由受信任的本地文件渲染（DOMPurify 消毒），非用户输入
+      // 克隆仓库内容同样不受信任；HTML 已经过统一白名单清理。
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );

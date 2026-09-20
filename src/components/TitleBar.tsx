@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { searchFiles, type TreeNode } from "../api";
+import { grepFiles, searchFiles, type TreeNode } from "../api";
 import { useT } from "../i18n";
+import { mergeQuickSearchResults, type QuickSearchResult } from "../quick-search";
 
 interface Props {
   /** 当前项目路径（搜索范围）；无项目时搜索框禁用 */
@@ -16,6 +17,8 @@ interface Props {
   onFwd: () => void;
   /** 选中搜索结果：在主编辑区打开文件 */
   onOpenFile: (node: TreeNode) => void;
+  /** 内容命中：打开文件并定位到命中行 */
+  onOpenFileAt: (path: string, line: number) => void;
   panelOpen: boolean;
   onTogglePanel: () => void;
 }
@@ -24,8 +27,10 @@ interface Props {
 export const TitleBar = memo(function TitleBar(p: Props) {
   const t = useT();
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<TreeNode[]>([]);
+  const [results, setResults] = useState<QuickSearchResult[]>([]);
   const [open, setOpen] = useState(false);
+  const [selected, setSelected] = useState(0);
+  const [searching, setSearching] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const timerRef = useRef(0);
   const seqRef = useRef(0);
@@ -34,20 +39,42 @@ export const TitleBar = memo(function TitleBar(p: Props) {
   useEffect(() => {
     window.clearTimeout(timerRef.current);
     if (!p.projectPath || !query.trim()) {
+      seqRef.current += 1;
       setResults([]);
+      setSelected(0);
+      setSearching(false);
       return;
     }
+    setSearching(true);
+    const seq = ++seqRef.current;
     timerRef.current = window.setTimeout(() => {
-      const seq = ++seqRef.current;
       void (async () => {
         try {
-          const r = await searchFiles(p.projectPath!, query.trim(), 12);
-          if (seqRef.current === seq) setResults(r.filter((n) => n.kind === "file"));
+          const trimmed = query.trim();
+          const [files, matches] = await Promise.all([
+            searchFiles(p.projectPath!, trimmed, 24),
+            grepFiles(p.projectPath!, trimmed, 80, {
+              scope: "title-bar",
+              generation: seq,
+              // 顶部列表优先覆盖更多文件，避免一个高频文件占满所有结果。
+              maxMatchesPerFile: 1,
+              // 先搜完候选文件再排序/截断，不让并行遍历顺序决定哪些文件“搜不到”。
+              complete: true,
+            }),
+          ]);
+          if (seqRef.current === seq) {
+            setResults(mergeQuickSearchResults(files, matches, 60));
+            setSelected(0);
+            setSearching(false);
+          }
         } catch {
-          /* 搜索失败静默 */
+          if (seqRef.current === seq) {
+            setResults([]);
+            setSearching(false);
+          }
         }
       })();
-    }, 150);
+    }, 250);
     return () => window.clearTimeout(timerRef.current);
   }, [query, p.projectPath]);
 
@@ -64,8 +91,9 @@ export const TitleBar = memo(function TitleBar(p: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const pick = (node: TreeNode) => {
-    p.onOpenFile(node);
+  const pick = (result: QuickSearchResult) => {
+    if (result.kind === "content") p.onOpenFileAt(result.node.path, result.line);
+    else p.onOpenFile(result.node);
     setQuery("");
     setResults([]);
     setOpen(false);
@@ -75,7 +103,9 @@ export const TitleBar = memo(function TitleBar(p: Props) {
   return (
     <div className="title-bar" data-tauri-drag-region>
       <div className="tb-side left" data-tauri-drag-region>
-        <div className="tb-nav" data-tauri-drag-region>
+      </div>
+      <div className="tb-center" data-tauri-drag-region>
+        <div className="tb-nav">
           <button className="tb-btn" disabled={!p.canBack} onClick={p.onBack} title={t("tb.back")}>
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
               <path d="M10 3.5 5.5 8 10 12.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
@@ -87,8 +117,6 @@ export const TitleBar = memo(function TitleBar(p: Props) {
             </svg>
           </button>
         </div>
-      </div>
-      <div className="tb-center" data-tauri-drag-region>
         <div className="tb-search-wrap">
           <input
             ref={inputRef}
@@ -108,26 +136,40 @@ export const TitleBar = memo(function TitleBar(p: Props) {
                 setQuery("");
                 inputRef.current?.blur();
               } else if (e.key === "Enter" && results.length > 0) {
-                pick(results[0]);
+                pick(results[selected] ?? results[0]);
+              } else if (e.key === "ArrowDown" && results.length > 0) {
+                e.preventDefault();
+                setSelected((index) => (index + 1) % results.length);
+              } else if (e.key === "ArrowUp" && results.length > 0) {
+                e.preventDefault();
+                setSelected((index) => (index - 1 + results.length) % results.length);
               }
             }}
           />
           {open && query.trim() && p.projectPath && (
             <div className="tb-search-popup">
-              {results.length === 0 ? (
+              {searching ? (
+                <div className="tb-search-empty">{t("tb.searching")}</div>
+              ) : results.length === 0 ? (
                 <div className="tb-search-empty">{t("tb.noResults")}</div>
               ) : (
-                results.map((n) => (
+                results.map((result, index) => (
                   <button
-                    key={n.path}
-                    className="tb-search-item"
+                    key={result.kind === "content" ? `${result.node.path}:${result.line}` : result.node.path}
+                    className={`tb-search-item ${index === selected ? "selected" : ""}`}
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      pick(n);
+                      pick(result);
                     }}
+                    onMouseEnter={() => setSelected(index)}
                   >
-                    <span className="tb-search-name">{n.name}</span>
-                    <span className="tb-search-dir">{n.path.slice(0, n.path.length - n.name.length - 1)}</span>
+                    <span className="tb-search-name">{result.node.name}</span>
+                    <span className="tb-search-dir">
+                      {result.kind === "content"
+                        ? `${result.relativePath}:${result.line}`
+                        : result.node.path.slice(0, result.node.path.length - result.node.name.length - 1)}
+                    </span>
+                    {result.kind === "content" && <span className="tb-search-preview">{result.text}</span>}
                   </button>
                 ))
               )}

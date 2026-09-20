@@ -143,13 +143,34 @@ export const getGitInfo = (path: string) => invoke<GitInfo>("get_git_info", { pa
 export const discoverRepos = (path: string) => invoke<RepoInfo[]>("discover_repos_cmd", { path });
 /** 判别路径类型：拖放文件/文件夹打开用，返回 "file" | "dir" */
 export const pathType = (path: string) => invoke<"file" | "dir">("path_type", { path });
+/** 用户显式打开项目外文件后，仅授权该文件供 asset 协议预览。 */
+export const allowAssetFile = (path: string) => invoke<void>("allow_asset_file", { path });
 export const listDir = (path: string, force?: boolean) =>
   invoke<TreeNode[]>("list_dir", { path, force: force ?? false });
+/**
+ * 增量刷新入口：一次 IPC 重读多个已展开目录。比逐个 listDir 少一轮往返，
+ * 且 Rust 侧对同一仓库的 git 状态只失效一次（否则每个目录各跑一遍全仓扫描）。
+ * nodes 为 null 表示该目录已不存在。
+ */
+export const listDirs = (paths: string[]) =>
+  invoke<{ path: string; nodes: TreeNode[] | null }[]>("list_dirs", { paths });
 export const searchFiles = (path: string, query: string, limit?: number) =>
   invoke<TreeNode[]>("search_files", { path, query, limit });
-/** 全局内容搜索（⌘⇧F）：返回命中行列表，按路径+行号排序 */
-export const grepFiles = (path: string, query: string, limit?: number) =>
-  invoke<GrepMatch[]>("grep_files", { path, query, limit });
+/** 全局内容搜索：scope + generation 用来取消同一入口的旧扫描。 */
+export const grepFiles = (
+  path: string,
+  query: string,
+  limit?: number,
+  options?: { scope?: string; generation?: number; maxMatchesPerFile?: number; complete?: boolean },
+) => invoke<GrepMatch[]>("grep_files", {
+  path,
+  query,
+  limit,
+  scope: options?.scope,
+  generation: options?.generation,
+  maxMatchesPerFile: options?.maxMatchesPerFile,
+  complete: options?.complete,
+});
 /** 项目源文件索引（TS/JS worker + Java/Kotlin 类与方法导航） */
 export const indexSourceFiles = (path: string, limit?: number) =>
   invoke<IndexedFile[]>("index_source_files", { path, limit });

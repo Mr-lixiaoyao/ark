@@ -11,6 +11,12 @@ npm install
 npm run tauri dev
 ```
 
+提交前可运行统一质量检查（前端测试/构建、Rust 测试/Clippy、diff 格式检查）：
+
+```bash
+npm run check
+```
+
 ## 功能速览
 
 - **项目**：添加/移除 Git 项目文件夹，卡片显示分支、脏文件数、远程更新圆点，最近打开排序

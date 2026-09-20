@@ -9,7 +9,7 @@ import { pathType } from "./api";
 /** EditorArea 注入的回调上下文（避免 provider 依赖 React 生命周期） */
 interface LinkNavCtx {
   /** 解析成功后打开文件（绝对路径 + 1 基行号） */
-  openFileAt?: (absPath: string, line: number) => void;
+  openFileAt?: (absPath: string, line: number, column?: number) => void;
   /** 当前项目根：相对路径解析的兜底基址 */
   projectRoot?: () => string | null;
   /** 目标不存在时的反馈（EditorArea 注入已翻译文案） */
@@ -129,10 +129,12 @@ export function configureEditorLinks(next: LinkNavCtx): void {
     openCodeEditor(_source, resource, selectionOrPosition) {
       if (resource.scheme !== "file" || !ctx.openFileAt) return false;
       let line = 1;
+      let column = 1;
       if (selectionOrPosition) {
         line = "lineNumber" in selectionOrPosition ? selectionOrPosition.lineNumber : selectionOrPosition.startLineNumber;
+        column = "column" in selectionOrPosition ? selectionOrPosition.column : selectionOrPosition.startColumn;
       }
-      ctx.openFileAt(resource.fsPath, Math.max(1, line || 1));
+      ctx.openFileAt(resource.fsPath, Math.max(1, line || 1), Math.max(1, column || 1));
       return true;
     },
   });

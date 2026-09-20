@@ -2,7 +2,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::git;
 use crate::AppState;
@@ -90,7 +90,8 @@ fn build_info(row: ProjectRow) -> ProjectInfo {
 #[tauri::command]
 pub async fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectInfo>, String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let handle = state.handle.clone();
+    let infos = tauri::async_runtime::spawn_blocking(move || {
         // 先取行并释放锁，再做 git 扫描：避免持锁跑完整 status 串行化其它 DB 访问
         let rows = {
             let conn = db.lock().map_err(|e| e.to_string())?;
@@ -105,16 +106,26 @@ pub async fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectInfo
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
-        Ok(infos)
+        Ok::<Vec<ProjectInfo>, String>(infos)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    for project in &infos {
+        if project.exists {
+            handle
+                .asset_protocol_scope()
+                .allow_directory(&project.path, true)
+                .map_err(|e| format!("无法授权项目预览路径：{e}"))?;
+        }
+    }
+    Ok(infos)
 }
 
 #[tauri::command]
 pub async fn add_project(state: State<'_, AppState>, path: String) -> Result<ProjectInfo, String> {
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let handle = state.handle.clone();
+    let info = tauri::async_runtime::spawn_blocking(move || {
         let p = Path::new(&path);
         if !p.is_dir() {
             return Err("所选路径不是有效目录".to_string());
@@ -144,7 +155,12 @@ pub async fn add_project(state: State<'_, AppState>, path: String) -> Result<Pro
         Ok(build_info(row))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    handle
+        .asset_protocol_scope()
+        .allow_directory(&info.path, true)
+        .map_err(|e| format!("无法授权项目预览路径：{e}"))?;
+    Ok(info)
 }
 
 #[tauri::command]
