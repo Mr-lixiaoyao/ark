@@ -23,6 +23,7 @@ import {
   logAdd,
   pathType,
   readFile,
+  fileStamp,
   removeProject,
   renamePath,
   secretDelete,
@@ -38,12 +39,15 @@ import {
   type TreeNode,
   type GitInfo,
 } from "./api";
-import { SIDEBAR_MAX, SIDEBAR_MIN, Sidebar, type View } from "./components/Sidebar";
+import { SIDEBAR_MIN, clampSidebarWidth, Sidebar, type View } from "./components/Sidebar";
 import { ProjectList } from "./components/ProjectList";
 import { ProjectOverview } from "./components/ProjectOverview";
 import { FileTree } from "./components/FileTree";
-import type { Tab } from "./components/EditorArea";
+import type { FileTab, Tab } from "./components/EditorArea";
 import { previewKind } from "./components/BinaryPreview";
+import { createDiskRevalidator, staleCandidatePaths } from "./disk-sync";
+import { parentDirOf } from "./tree-refresh";
+import type { ChangeFileActions } from "./components/GitPanel";
 // 编辑器区（含 Monaco ~4MB）懒加载：项目总览/列表秒开，首次打开文件时才拉取
 const EditorArea = lazy(() =>
   import("./components/EditorArea").then((m) => ({ default: m.EditorArea })),
@@ -134,6 +138,10 @@ export default function App() {
   activeRepoRef.current = activeRepoPath;
   // 文件树刷新信号：paths=null 整树重载（切项目/git 操作/手动刷新）；带路径走增量（tree-refresh）
   const [treeRefresh, setTreeRefresh] = useState<{ seq: number; paths: string[] | null }>({ seq: 0, paths: null });
+  // Git 面板重读信号：文件树/右键菜单改了工作区（新建、重命名、删除、.gitignore）时
+  // 让面板重读状态列表。刻意与 handleGitChanged 分开——后者是面板自己操作完回调过来的，
+  // 复用它会让"刷新 → 回调 → 再刷新"打成死循环
+  const [gitPanelRefresh, setGitPanelRefresh] = useState(0);
   const bumpTree = useCallback(() => setTreeRefresh((r) => ({ seq: r.seq + 1, paths: null })), []);
   const bumpTreePaths = useCallback((paths: string[]) => setTreeRefresh((r) => ({ seq: r.seq + 1, paths })), []);
   const [tabs, setTabs] = useState<Tab[]>([]);
@@ -154,7 +162,6 @@ export default function App() {
   const [listLoading, setListLoading] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
-  const [externalModified, setExternalModified] = useState(false);
   const [updates, setUpdates] = useState<Record<number, number>>({});
   // 主题初值取上次生效值：默认是 "system"，等 SQLite 设置回来才 apply 的话，
   // 系统浅色 + Ark 深色会先渲染一帧浅色再翻成深色——启动白闪的另一半原因
@@ -173,7 +180,7 @@ export default function App() {
   const [dropActive, setDropActive] = useState(false);
   const [terminalSignal, setTerminalSignal] = useState<{ dir: string; n: number } | null>(null);
   const [termTb, setTermTb] = useState<TermToolbar | null>(null);
-  const [termMenu, setTermMenu] = useState<"new" | "more" | null>(null);
+  const [termMenu, setTermMenu] = useState<"new" | "more" | "layout" | null>(null);
   const [navCan, setNavCan] = useState({ back: false, fwd: false });
   // 克隆项目进行中（总览卡片显示进度并禁用重复触发）
   const [cloning, setCloning] = useState(false);
@@ -498,6 +505,12 @@ export default function App() {
     }
   }, [showError]);
 
+  /// 侧栏宽度（拖拽只在松手时调一次，见 Sidebar.tsx）
+  const handleSidebarWidthChange = useCallback(
+    (w: number) => updateSettings({ sidebarWidth: w }),
+    [updateSettings],
+  );
+
   /// 折叠/展开侧栏（状态即设置，随用随存）
   const toggleSidebar = useCallback(() => {
     setSidebarOpen((open) => {
@@ -533,6 +546,16 @@ export default function App() {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const k = e.key.toLowerCase();
+      // ⌘D / ⌘⇧D：向右 / 向下拆分「当前终端」。只在焦点确实落在终端里时生效，
+      // 否则会抢 Monaco 的 ⌘D（选择下一次出现）
+      if (k === "d") {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest?.(".terminal-wrap")) {
+          e.preventDefault();
+          void termTbRef.current?.split(e.shiftKey ? "row" : "col");
+          return;
+        }
+      }
       if (e.shiftKey && k === "p") {
         // ⌘⇧P 命令面板（Monaco standalone 未绑定该组合，冒泡到 window 安全）
         e.preventDefault();
@@ -580,6 +603,7 @@ export default function App() {
     const proj = selectedRef.current;
     if (!proj) return;
     bumpTree();
+    setGitPanelRefresh((n) => n + 1);
     void refreshBadge(proj.path);
   }, [bumpTree, refreshBadge]);
 
@@ -762,7 +786,7 @@ export default function App() {
         if (collapsed !== null) next.sidebarCollapsed = collapsed === "1";
         // 侧栏宽度与面板高度以前只写不读：拖过的宽度重启就回到默认值（默认偏窄、长文件名老被截断）
         const sw = Number(sidebarWidth);
-        if (Number.isFinite(sw) && sw >= SIDEBAR_MIN && sw <= SIDEBAR_MAX) next.sidebarWidth = sw;
+        if (Number.isFinite(sw) && sw >= SIDEBAR_MIN) next.sidebarWidth = clampSidebarWidth(sw);
         const ph = Number(panelHeight);
         if (Number.isFinite(ph) && ph >= PANEL_MIN_H && ph <= PANEL_MAX_H) next.panelHeight = ph;
         if (typeof aiBaseUrl === "string" && aiBaseUrl.trim()) next.aiBaseUrl = aiBaseUrl;
@@ -806,6 +830,7 @@ export default function App() {
             return {
               kind: "file", tabId: path, name: path.split("/").pop() ?? path, path,
               content: "", binary: true, dirty: false, reloadToken: 0, gitVersion: 0,
+              diskStamp: "", externalModified: false,
             };
           }
           try {
@@ -813,6 +838,7 @@ export default function App() {
             return {
               kind: "file", tabId: path, name: path.split("/").pop() ?? path, path,
               content: fc.content, binary: fc.binary, dirty: false, reloadToken: 0, gitVersion: 0,
+              diskStamp: fc.stamp, externalModified: false,
             };
           } catch {
             return null;
@@ -893,10 +919,46 @@ export default function App() {
     return () => clearInterval(t);
   }, [selected, refreshBadge, settings.badgeInterval]);
 
-  // 文件变化事件：刷新文件树（节流）+ 外部修改检测
+  // ===== 磁盘巡检：已打开标签的内容过期时重读 =====
+  // 三条触发路径共用：标签被激活、watcher 报来变更、窗口回到前台。
+  // 历史 bug：只有「watcher 事件 + 该标签正好是活动标签」才重读，后台标签放久了
+  // 就是旧内容，切过去/在文件树点它都只激活不重读——用户感知为"文件内容有缓存"。
+  // 并发细节（重复触发排队、读取期间被编辑/保存）都在 disk-sync.ts 里，有回归测试。
+  const disk = useMemo(
+    () =>
+      createDiskRevalidator<Tab, FileTab>({
+        getTabs: () => tabsRef.current,
+        updateTabs: (updater) => setTabs((prev) => updater(prev)),
+        asFile: (tab) => (tab.kind === "file" ? tab : null),
+        readStamp: fileStamp,
+        readContent: readFile,
+        isPreview: previewKind,
+        log: (message) => void logAdd("info", "editor", message),
+      }),
+    [],
+  );
+
+  // 标签激活即巡检：切到一个放了很久的后台标签时必须看到磁盘上的最新内容
+  useEffect(() => {
+    if (!activeTab || activeTab.kind !== "file") return;
+    void disk.revalidate(activeTab.path);
+  }, [activeTabId, activeTab?.path, disk]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 窗口回到前台兜底：项目外的文件（拖入打开）没有 watcher，只有这条能发现外部改动
+  useEffect(() => {
+    const un = getCurrentWindow().onFocusChanged(({ payload }) => {
+      if (!payload) return;
+      const tab = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
+      if (tab && tab.kind === "file") void disk.revalidate(tab.path);
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [disk]);
+
+  // 文件变化事件：刷新文件树（节流）+ 外部修改巡检
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    let reloadSeq = 0; // 外部修改检测序号：事件连发时只认最后一次 readFile 的结果
     let pendingPaths: string[] = []; // watcher 路径累积：节流窗口内合并，到期一次增量刷新
     void listen<string[]>("fs://changed", (event) => {
       const paths = event.payload;
@@ -912,36 +974,10 @@ export default function App() {
           }, 500);
         }
       }
-      // 当前打开文件被外部修改（diff tab 使用快照，跳过）
-      const activeTabRef = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
-      // 图片/PDF/音视频/Office 文档标签不可编辑，跳过外部重载检测（预览组件自行拉取最新内容）
-      if (activeTabRef?.kind === "file" && !previewKind(activeTabRef.path) && paths.includes(activeTabRef.path)) {
-        const seq = ++reloadSeq;
-        void (async () => {
-          try {
-            const fc = await readFile(activeTabRef.path);
-            if (seq !== reloadSeq) return; // 过期响应：期间又有新事件，交给最新一次处理
-            if (fc.binary) return;
-            // 判断全部放进 updater：readFile 期间用户可能继续编辑，
-            // 用捕获的 tab.dirty 会误覆盖/误弹提示
-            let needConfirm = false;
-            setTabs((prev) =>
-              prev.map((t) => {
-                if (t.tabId !== activeTabRef.tabId || t.kind !== "file") return t;
-                if (fc.content === t.content) return t;
-                if (t.dirty) {
-                  needConfirm = true;
-                  return t;
-                }
-                // 未编辑过：静默重载（bump token 让编辑器 setValue 新内容）
-                return { ...t, content: fc.content, reloadToken: t.reloadToken + 1 };
-              }),
-            );
-            if (needConfirm) setExternalModified(true);
-          } catch {
-            /* 文件可能已被删除 */
-          }
-        })();
+      // 所有已打开的文本标签都巡检（不只活动标签）：后台标签也要跟上磁盘。
+      // force：事件已经证明磁盘变了，不再靠版本戳精度判断
+      for (const path of staleCandidatePaths(tabsRef.current, paths, previewKind)) {
+        void disk.revalidate(path, true);
       }
     }).then((fn) => {
       unlisten = fn;
@@ -1081,6 +1117,9 @@ export default function App() {
         line: location?.line ?? saved.line,
         column: location?.column ?? saved.col,
       }, { record: location?.record, revealPosition: location?.line !== undefined });
+      // 已经在活动标签上再点一次时 activeTabId 不变（激活 effect 不会跑），
+      // 但用户点文件树的语义就是"给我看这个文件"，所以这里主动巡检一次
+      void disk.revalidate(existing.path);
       return;
     }
     const tabId = node.path;
@@ -1104,26 +1143,28 @@ export default function App() {
       }
       setTabs((prev) => [
         ...prev,
-        { kind: "file", tabId, name: node.name, path: node.path, content: "", binary: true, dirty: false, reloadToken: 0, gitVersion: 0 },
+        { kind: "file", tabId, name: node.name, path: node.path, content: "", binary: true, dirty: false, reloadToken: 0, gitVersion: 0, diskStamp: "", externalModified: false },
       ]);
       activateEditorLocation(target, { record: location?.record, revealPosition: location?.line !== undefined });
       return;
     }
     setTabs((prev) => [
       ...prev,
-      { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0, gitVersion: 0 },
+      { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0, gitVersion: 0, diskStamp: "", externalModified: false },
     ]);
     activateEditorLocation(target, { record: location?.record, revealPosition: location?.line !== undefined });
     try {
       const fc = await readFile(node.path);
       setTabs((prev) =>
-        prev.map((t) => (t.tabId === tabId ? { ...t, content: fc.content, binary: fc.binary } : t)),
+        prev.map((t) =>
+          t.tabId === tabId ? { ...t, content: fc.content, binary: fc.binary, diskStamp: fc.stamp } : t,
+        ),
       );
     } catch (e) {
       setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
       showError(String(e));
     }
-  }, [showError, navigateTo, activateEditorLocation]);
+  }, [showError, navigateTo, activateEditorLocation, disk]);
 
   /// 拖放打开：文件直接打开查看（编辑/保存走绝对路径）；文件夹添加为项目并进入
   const handleDrop = useCallback(
@@ -1356,10 +1397,12 @@ export default function App() {
   /// 编辑脏标志同步（内容非受控：编辑只改编辑器内部状态，保存时才取值，
   /// 避免每键 setTabs 触发 App 全树重渲染——大文件下明显卡顿）
   const handleDirty = useCallback((tabId: string, dirty: boolean) => {
+    // 外部修改标记不在这里清：它是"冲突未解决"的状态，继续打字不代表冲突消失
+    // （清了之后重新巡检又会挂上，反而像提示在闪）。消解只有三条路：
+    // 重新加载（取磁盘版）、保留我的修改（显式忽略）、保存（用我的覆盖磁盘）。
     setTabs((prev) =>
       prev.map((t) => (t.tabId === tabId && t.kind === "file" && t.dirty !== dirty ? { ...t, dirty } : t)),
     );
-    setExternalModified(false);
   }, []);
 
   const handleGitChanged = useCallback(() => {
@@ -1478,26 +1521,69 @@ export default function App() {
     }
   }, [showError, showToast, tr, activateEditorLocation]);
 
+  /// 「添加到 .gitignore」：把仓库根相对路径（前导 / 锚定，避免误匹配同名子目录）追加到根 .gitignore。
+  /// 只对未跟踪文件开放（已跟踪文件加规则不生效，是 git 的既定行为）
+  const handleGitIgnore = useCallback(async (file: string) => {
+    const proj = selectedRef.current;
+    const base = activeRepoRef.current ?? (proj?.is_git ? proj.path : null);
+    if (!base) {
+      showToast(tr("git.noRepoForDiff"), "warning");
+      return;
+    }
+    const entry = `/${file}`;
+    const ignorePath = joinPath(base, ".gitignore");
+    try {
+      let existing = "";
+      try {
+        existing = (await readFile(ignorePath)).content;
+      } catch {
+        // 还没有 .gitignore：下面直接创建
+      }
+      const lines = existing.split("\n").map((l) => l.trim());
+      if (lines.includes(entry) || lines.includes(file)) {
+        showToast(tr("git.ignoreExists", { path: file }), "warning");
+        return;
+      }
+      const next = existing.length === 0 || existing.endsWith("\n") ? `${existing}${entry}\n` : `${existing}\n${entry}\n`;
+      const stamp = await writeFile(ignorePath, next);
+      showToast(tr("git.ignored", { path: file }), "success");
+      // .gitignore 本身也是个文件：同步已打开标签，避免它显示成旧内容
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.kind === "file" && t.path === ignorePath ? { ...t, content: next, diskStamp: stamp.stamp } : t,
+        ),
+      );
+      await afterFsChange();
+      handleGitChanged();
+    } catch (e) {
+      showError(String(e));
+    }
+  }, [tr, showToast, showError, handleGitChanged, afterFsChange]);
+
   /// 保存指定标签（content 由编辑器实例提供，非活动标签也能正确保存）
   const handleSave = useCallback(async (tabId: string, content: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
     if (!tab || !tab.dirty || tab.kind !== "file") return;
+    // 保存期间挂上"勿巡检"标记：写盘同样会触发 watcher，否则回读到的可能是写前内容
+    disk.beginSave(tab.path);
     try {
-      await writeFile(tab.path, content);
-      // 同步 tab.content 为已保存内容：作为后续 dirty 比较与外部修改检测的基准
+      const stamp = await writeFile(tab.path, content);
+      // 同步 tab.content 为已保存内容：作为后续 dirty 比较与外部修改检测的基准。
+      // diskStamp 用后端回传的落盘戳，自己的保存才不会被当成"外部修改"
       // （不 bump reloadToken，避免 setValue 重置光标）；gitVersion+1 让 gutter 刷新
       setTabs((prev) =>
         prev.map((t) =>
           t.kind === "file" && t.tabId === tabId
-            ? { ...t, dirty: false, content, gitVersion: t.gitVersion + 1 }
+            ? { ...t, dirty: false, content, gitVersion: t.gitVersion + 1, diskStamp: stamp.stamp, externalModified: false }
             : t,
         ),
       );
-      setExternalModified(false);
       showToast(tr("ed.saved", { name: tab.name }), "success");
       if (selectedRef.current) void refreshBadge(selectedRef.current.path);
     } catch (e) {
       showError(String(e));
+    } finally {
+      disk.endSave(tab.path);
     }
   }, [tr, showError, showToast, refreshBadge]);
 
@@ -1505,8 +1591,11 @@ export default function App() {
   const handleSaveDiff = useCallback(async (tabId: string, content: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId && t.kind === "diff");
     if (!tab || !tab.dirty) return;
+    disk.beginSave(tab.path);
+    let saved = false;
     try {
       await writeFile(tab.path, content);
+      saved = true;
       const remaining = tabsRef.current.filter((t) => t.tabId !== tabId);
       setTabs(remaining);
       if (activeTabIdRef.current === tabId) {
@@ -1519,8 +1608,12 @@ export default function App() {
       }
     } catch (e) {
       showError(String(e));
+    } finally {
+      disk.endSave(tab.path);
     }
-  }, [tr, showError, showToast, refreshBadge, handleGitChanged]);
+    // 同一文件可能另外开着文本标签：diff 保存后按常规巡检刷新它（脏标签只挂冲突标记、不覆盖）
+    if (saved) void disk.revalidate(tab.path);
+  }, [tr, showError, showToast, refreshBadge, handleGitChanged, disk]);
 
   /// diff tab 编辑：同步 dirty 状态（内容非受控，保存时从编辑器读取）
   const handleDiffDirtyChange = useCallback((tabId: string, dirty: boolean) => {
@@ -1529,20 +1622,53 @@ export default function App() {
     );
   }, []);
 
+  /// 外部修改横幅的「重新加载」：放弃标签里的未保存改动，读回磁盘版本
   const handleReloadExternal = useCallback(async () => {
     const tab = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
     if (!tab || tab.kind !== "file") return;
     try {
       const fc = await readFile(tab.path);
+      if (fc.binary) {
+        // 路径被替换成了二进制文件：读回来是空内容，覆盖会把编辑器清空，宁可不动作
+        showToast(tr("ed.binary"), "warning");
+        return;
+      }
       // bump reloadToken 让 FilePane 把新内容 setValue 进编辑器
       setTabs((prev) =>
         prev.map((t) =>
           t.tabId === tab.tabId && t.kind === "file"
-            ? { ...t, content: fc.content, dirty: false, reloadToken: t.reloadToken + 1 }
+            ? {
+                ...t,
+                content: fc.content,
+                dirty: false,
+                diskStamp: fc.stamp,
+                externalModified: false,
+                reloadToken: t.reloadToken + 1,
+              }
             : t,
         ),
       );
-      setExternalModified(false);
+    } catch (e) {
+      showError(String(e));
+    }
+  }, [showError, showToast, tr]);
+
+  /// 冲突横幅的「保留我的修改」：显式忽略这次外部改动。
+  /// 必须把 diskStamp 推进到磁盘当前版本——只清标记的话，下次巡检（切标签/事件）
+  /// 会因为戳仍然对不上而再次重读并重新挂上标记，看起来像提示清不掉。
+  const handleKeepExternal = useCallback(async () => {
+    const tab = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
+    if (!tab || tab.kind !== "file") return;
+    try {
+      const st = await fileStamp(tab.path);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.tabId === tab.tabId && t.kind === "file" && t.externalModified
+            ? { ...t, externalModified: false, diskStamp: st.exists ? st.stamp : t.diskStamp }
+            : t,
+        ),
+      );
+      void logAdd("info", "editor", `保留本地修改、忽略外部改动：${tab.path}`);
     } catch (e) {
       showError(String(e));
     }
@@ -1645,36 +1771,96 @@ export default function App() {
   }, []);
 
   const handleReveal = useCallback((n: TreeNode) => void revealItemInDir(n.path), []);
+
+  /// 变更行右键菜单动作：入参统一是"仓库根相对路径"，绝对路径在这里拼
+  const gitFileActions = useMemo<ChangeFileActions>(() => {
+    const baseOf = () => {
+      const proj = selectedRef.current;
+      return activeRepoRef.current ?? (proj?.is_git ? proj.path : null);
+    };
+    const absOf = (file: string) => {
+      const base = baseOf();
+      return base ? joinPath(base, file) : file;
+    };
+    const nodeOf = (file: string): TreeNode => {
+      const abs = absOf(file);
+      return { name: abs.split("/").pop() ?? file, path: abs, kind: "file" };
+    };
+    return {
+      openFile: (file) => void handleOpenFile(nodeOf(file)),
+      copyPath: (file, relative) => {
+        void (async () => {
+          try {
+            await navigator.clipboard.writeText(relative ? file : absOf(file));
+            showToast(tr("git.pathCopied"), "success", 2000);
+          } catch {
+            showToast(tr("git.copyFailed"), "error");
+          }
+        })();
+      },
+      reveal: (file) => void revealItemInDir(absOf(file)),
+      openTerminal: (file) => handleOpenTerminal(parentDirOf(absOf(file))),
+      revealInTree: (file) => {
+        // 切到文件树并让它展开到该文件（tree-reveal 有项目内路径围栏，
+        // 项目外/仓库外的文件会静默不动，不会把树展开到项目根之外）
+        navigateTo("explorer");
+        setTreeRevealRequest({ path: absOf(file), key: ++treeRevealSeq.current });
+      },
+      ignore: (file) => void handleGitIgnore(file),
+      rename: (file) => void handleRename(nodeOf(file)),
+      remove: (file) => void handleDelete([nodeOf(file)]),
+    };
+  }, [handleOpenFile, showToast, tr, handleOpenTerminal, handleGitIgnore, handleRename, handleDelete, navigateTo]);
+
   const togglePanel = useCallback(() => setPanelCollapsed((c) => !c), []);
   const openSettings = useCallback(() => setSettingsOpen(true), []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const handleLastSessionClosed = useCallback(() => setPanelCollapsed(true), []);
 
   // ===== 底部面板高度拖拽（顶部手柄）=====
+  // 与侧栏同理：拖拽过程只写 DOM，松手才 updateSettings —— 每帧走 state 会重渲染整棵树 + 写库
+  const panelWrapRef = useRef<HTMLDivElement>(null);
   const panelDrag = useRef<{ startY: number; startH: number } | null>(null);
+  const livePanelH = useRef(settings.panelHeight);
+  const panelFrameRef = useRef<number | null>(null);
   const startPanelResize = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
       panelDrag.current = { startY: e.clientY, startH: settings.panelHeight };
+      livePanelH.current = settings.panelHeight;
       setPanelResizing(true);
       setPanelMaximized(false); // 拖拽即退出最大化
     },
     [settings.panelHeight],
   );
-  const movePanelResize = useCallback(
-    (e: MouseEvent) => {
-      const d = panelDrag.current;
-      if (!d) return;
-      // 向上拖（clientY 减小）→ 面板变高
-      const h = Math.min(PANEL_MAX_H, Math.max(PANEL_MIN_H, d.startH + (d.startY - e.clientY)));
-      updateSettings({ panelHeight: h });
-    },
-    [updateSettings],
-  );
+  const movePanelResize = useCallback((e: MouseEvent) => {
+    const d = panelDrag.current;
+    if (!d) return;
+    // 向上拖（clientY 减小）→ 面板变高
+    livePanelH.current = Math.min(PANEL_MAX_H, Math.max(PANEL_MIN_H, d.startH + (d.startY - e.clientY)));
+    if (panelFrameRef.current !== null) return;
+    panelFrameRef.current = requestAnimationFrame(() => {
+      panelFrameRef.current = null;
+      const el = panelWrapRef.current;
+      if (el) el.style.height = `${livePanelH.current}px`;
+    });
+  }, []);
   const endPanelResize = useCallback(() => {
+    if (panelFrameRef.current !== null) {
+      cancelAnimationFrame(panelFrameRef.current);
+      panelFrameRef.current = null;
+    }
+    const moved = panelDrag.current !== null;
     panelDrag.current = null;
     setPanelResizing(false);
-  }, []);
+    if (moved) updateSettings({ panelHeight: livePanelH.current });
+  }, [updateSettings]);
+  useEffect(
+    () => () => {
+      if (panelFrameRef.current !== null) cancelAnimationFrame(panelFrameRef.current);
+    },
+    [],
+  );
   useEffect(() => {
     if (!panelResizing) return;
     window.addEventListener("mousemove", movePanelResize);
@@ -1730,7 +1916,7 @@ export default function App() {
           hasProject={selected !== null}
           collapsed={!sidebarOpen}
           sidebarWidth={settings.sidebarWidth}
-          onSidebarWidthChange={(w) => updateSettings({ sidebarWidth: w })}
+          onSidebarWidthChange={handleSidebarWidthChange}
           onViewChange={handleViewChange}
           onToggleCollapse={toggleSidebar}
           onOpenSettings={openSettings}
@@ -1758,6 +1944,8 @@ export default function App() {
               onGitChanged={handleGitChanged}
               onOpenDiff={handleOpenDiff}
               onOpenCommitFile={handleOpenCommitDiff}
+              fileActions={gitFileActions}
+              refreshSignal={gitPanelRefresh}
               ask={ask}
             />
           ) : (
@@ -1803,7 +1991,8 @@ export default function App() {
                 <EditorArea
                   tabs={tabs}
                   activeTabId={activeTabId}
-                  externalModified={externalModified}
+                  externalModified={activeTab?.kind === "file" && activeTab.externalModified}
+                  onKeepExternal={() => void handleKeepExternal()}
                   theme={effectiveTheme}
                   fontSize={settings.fontSize}
                   tabSize={settings.tabSize}
@@ -1830,7 +2019,11 @@ export default function App() {
               </Suspense>
             )}
           </div>
-          <div className={`bottom-panel ${panelCollapsed ? "collapsed" : ""} ${panelResizing ? "dragging" : ""}`} style={{ height: settings.panelHeight }}>
+          <div
+            ref={panelWrapRef}
+            className={`bottom-panel ${panelCollapsed ? "collapsed" : ""} ${panelResizing ? "dragging" : ""}`}
+            style={{ height: settings.panelHeight }}
+          >
             {/* 顶部拖拽手柄：向上拉高/向下收矮底部面板 */}
             <span className="panel-resizer" onMouseDown={startPanelResize} data-dragging={panelResizing || undefined} />
             <div className="panel-bar">
@@ -1896,6 +2089,14 @@ export default function App() {
                             tabIndex={0}
                             aria-pressed={s.id === termTb.activeId}
                             title={s.dir}
+                            /* 拖到某个格子上：中间=移入该格，边缘=在那侧拆出新格 */
+                            draggable
+                            onDragStart={(e) => {
+                              e.dataTransfer.effectAllowed = "move";
+                              e.dataTransfer.setData("text/plain", String(s.id));
+                              termTb.onChipDrag(s.id);
+                            }}
+                            onDragEnd={() => termTb.onChipDrag(null)}
                             onClick={() => termTb.select(s.id)}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
@@ -1930,13 +2131,12 @@ export default function App() {
                     )}
                     <button
                       className="panel-icon-btn"
-                      title={tr("term.split")}
-                      disabled={termTb.activeId == null}
-                      onClick={() => void termTb.split()}
+                      title={tr("term.layout")}
+                      onClick={() => setTermMenu((m) => (m === "layout" ? null : "layout"))}
                     >
                       <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
                         <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" stroke="currentColor" strokeWidth="1.1" />
-                        <path d="M8 2.75v10.5" stroke="currentColor" strokeWidth="1.1" />
+                        <path d="M8 2.75v10.5M1.75 8h12.5" stroke="currentColor" strokeWidth="1.1" />
                       </svg>
                     </button>
                     <button
@@ -2026,6 +2226,67 @@ export default function App() {
                           {baseName(s.dir)}
                         </button>
                       ))}
+                    </div>
+                  ) : termMenu === "layout" ? (
+                    <div className="gv-menu panel-menu">
+                      <button
+                        className="gv-menu-item"
+                        disabled={termTb.activeId == null}
+                        onClick={() => {
+                          setTermMenu(null);
+                          void termTb.split("col");
+                        }}
+                      >
+                        {tr("term.splitRight")}
+                      </button>
+                      <button
+                        className="gv-menu-item"
+                        disabled={termTb.activeId == null}
+                        onClick={() => {
+                          setTermMenu(null);
+                          void termTb.split("row");
+                        }}
+                      >
+                        {tr("term.splitDown")}
+                      </button>
+                      <div className="gv-menu-sep" />
+                      <button
+                        className="gv-menu-item"
+                        disabled={termTb.paneCount <= 1}
+                        onClick={() => {
+                          setTermMenu(null);
+                          termTb.applyPreset("single");
+                        }}
+                      >
+                        {tr("term.layoutSingle")}
+                      </button>
+                      <button
+                        className="gv-menu-item"
+                        onClick={() => {
+                          setTermMenu(null);
+                          termTb.applyPreset("twoCol");
+                        }}
+                      >
+                        {tr("term.layoutTwoCol")}
+                      </button>
+                      <button
+                        className="gv-menu-item"
+                        onClick={() => {
+                          setTermMenu(null);
+                          termTb.applyPreset("twoRow");
+                        }}
+                      >
+                        {tr("term.layoutTwoRow")}
+                      </button>
+                      <button
+                        className="gv-menu-item"
+                        onClick={() => {
+                          setTermMenu(null);
+                          termTb.applyPreset("grid");
+                        }}
+                      >
+                        {tr("term.layoutGrid")}
+                      </button>
                     </div>
                   ) : (
                     <div className="gv-menu panel-menu">

@@ -65,6 +65,14 @@ export interface LspStartResult {
 export interface FileContent {
   binary: boolean;
   content: string;
+  /** 本次读到内容的磁盘版本戳（不透明字符串，只做相等比较，见 disk-sync.ts） */
+  stamp: string;
+}
+
+/** 磁盘版本查询结果：文件已删除/移走时 exists=false（不是错误） */
+export interface FileStamp {
+  exists: boolean;
+  stamp: string;
 }
 
 export interface GitFileStatus {
@@ -188,11 +196,14 @@ export const lspStop = (root: string) => invoke<void>("lsp_stop", { root });
 export const lspCleanupIdle = (maxIdleSecs?: number) =>
   invoke<number>("lsp_cleanup_idle", { maxIdleSecs: maxIdleSecs ?? null });
 export const readFile = (path: string) => invoke<FileContent>("read_file", { path });
+/** 只 stat 不读内容：判断已打开标签的内容是否还是磁盘上的版本（廉价巡检） */
+export const fileStamp = (path: string) => invoke<FileStamp>("file_stamp", { path });
 /** 读取文件原始字节（docx/xlsx/pptx 预览用）：命令返回 tauri::ipc::Response，resolve 为 ArrayBuffer */
 export const readFileBinary = (path: string) => invoke<ArrayBuffer>("read_file_binary", { path });
 /** 旧版 Office 文档（doc/rtf/odt）转 HTML：macOS textutil 系统工具转换 */
 export const docToHtml = (path: string) => invoke<string>("doc_to_html", { path });
-export const writeFile = (path: string, content: string) => invoke<void>("write_file", { path, content });
+/** 保存文件：返回落盘后的磁盘版本戳，供标签更新比较基准 */
+export const writeFile = (path: string, content: string) => invoke<FileStamp>("write_file", { path, content });
 export const createFile = (parent: string, name: string) => invoke<void>("create_file", { parent, name });
 export const createDir = (parent: string, name: string) => invoke<void>("create_dir", { parent, name });
 export const renamePath = (path: string, newName: string) => invoke<void>("rename_path", { path, newName });
@@ -225,9 +236,8 @@ export const watchProject = (path: string) => invoke<void>("watch_project", { pa
 export const gitStatus = (path: string) => invoke<GitStatus>("git_status_cmd", { path });
 export const gitFileAtHead = (path: string, file: string) =>
   invoke<string | null>("git_file_at_head_cmd", { path, file });
-/** 文件相对 HEAD 的改动行区间（编辑器行内 git 标记） */
-export const gitDiffFile = (path: string, file: string) =>
-  invoke<GitGutterLine[]>("git_diff_file_cmd", { path, file });
+/** 文件相对 HEAD 的改动行区间（编辑器行内 git 标记）。传文件绝对路径：所属仓库由文件自己 discover */
+export const gitDiffFile = (file: string) => invoke<GitGutterLine[]>("git_diff_file_cmd", { file });
 export const gitLog = (path: string, limit?: number) =>
   invoke<GitLogEntry[]>("git_log_cmd", { path, limit });
 

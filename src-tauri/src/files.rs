@@ -30,6 +30,29 @@ pub struct TreeNode {
 pub struct FileContent {
     pub binary: bool,
     pub content: String,
+    /// 本次读到内容的磁盘版本戳（见 disk_stamp 注释）
+    pub stamp: String,
+}
+
+/// 磁盘版本戳 = mtime(ns) + 长度，只做相等比较（不解析、不排序）。
+/// 用字符串而不是 u64：纳秒时间戳约 1.7e18，超过 JS 的 2^53 安全整数，转 number 会丢精度。
+/// 长度一并入戳是因为部分文件系统（HFS+、网络盘）mtime 只有秒级，
+/// 同一秒内的改写靠长度区分。
+fn disk_stamp(meta: &std::fs::Metadata) -> String {
+    let ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{ns}-{}", meta.len())
+}
+
+/// 磁盘版本查询结果：文件已被删除/移走时 exists=false（不是错误，前端保留现状即可）
+#[derive(Serialize)]
+pub struct FileStamp {
+    pub exists: bool,
+    pub stamp: String,
 }
 
 #[derive(Serialize)]
@@ -708,27 +731,65 @@ pub async fn read_file(path: String) -> Result<FileContent, String> {    tauri::
                 meta.len() / 1024 / 1024
             ));
         }
+        // 戳取「读之前」的 metadata：万一读的瞬间文件又被外部改写，戳会偏旧，
+        // 前端下次巡检再重读一遍（内容相同则无操作），比取读之后的戳"漏掉改动"安全
+        let stamp = disk_stamp(&meta);
         let bytes = std::fs::read(&path).map_err(|e| format!("无法读取文件：{e}"))?;
         // 前 8 KB 含 NUL 字节视为二进制
         if bytes.iter().take(8192).any(|&b| b == 0) {
             return Ok(FileContent {
                 binary: true,
                 content: String::new(),
+                stamp,
             });
         }
         Ok(FileContent {
             binary: false,
             content: String::from_utf8_lossy(&bytes).into_owned(),
+            stamp,
         })
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
+/// 轻量磁盘版本查询：只 stat 不读内容。切标签、窗口回到前台、文件变化事件
+/// 都靠它先做一次廉价判断，避免每次切换都把整文件读一遍
+fn file_stamp_inner(path: &str) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => FileStamp {
+            exists: true,
+            stamp: disk_stamp(&meta),
+        },
+        // 目录/不存在/无权限一律按"不存在的文件"处理：前端保留已打开的内容，不报错
+        Ok(_) => FileStamp {
+            exists: false,
+            stamp: String::new(),
+        },
+        Err(_) => FileStamp {
+            exists: false,
+            stamp: String::new(),
+        },
+    }
+}
+
 #[tauri::command]
-pub async fn write_file(path: String, content: String) -> Result<(), String> {
+pub async fn file_stamp(path: String) -> Result<FileStamp, String> {
+    tauri::async_runtime::spawn_blocking(move || file_stamp_inner(&path))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn write_file(path: String, content: String) -> Result<FileStamp, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        std::fs::write(&path, content).map_err(|e| format!("保存失败：{e}"))
+        std::fs::write(&path, content).map_err(|e| format!("保存失败：{e}"))?;
+        // 回传落盘后的版本戳：前端更新标签基准，自己的保存才不会被当成"外部修改"
+        let meta = std::fs::metadata(&path).map_err(|e| format!("保存失败：{e}"))?;
+        Ok(FileStamp {
+            exists: true,
+            stamp: disk_stamp(&meta),
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -981,6 +1042,55 @@ mod tests {
         assert!(restore_from_trash(&trash.join("none.txt"), &work.join("none.txt")).is_err());
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 磁盘版本戳是「标签内容是否过期」的唯一判据，必须满足两条：
+    /// 文件没动时戳稳定（否则每次巡检都白读一遍整文件）、文件改了戳必须变。
+    /// 戳里带长度是因为部分文件系统的 mtime 只有秒级精度。
+    #[test]
+    fn disk_stamp_stable_until_file_changes() {
+        let path = std::env::temp_dir().join(format!("ark-stamp-{}.txt", std::process::id()));
+        std::fs::write(&path, "one").unwrap();
+        let a = file_stamp_inner(path.to_str().unwrap());
+        assert!(a.exists);
+        assert_eq!(a.stamp, file_stamp_inner(path.to_str().unwrap()).stamp);
+        assert_eq!(a.stamp, disk_stamp(&std::fs::metadata(&path).unwrap()));
+
+        // 改写（含同长度改写）后必须换戳
+        std::fs::write(&path, "two").unwrap();
+        let same_len = file_stamp_inner(path.to_str().unwrap());
+        assert_ne!(a.stamp, same_len.stamp, "同长度改写只能靠 mtime 分辨，戳必须变");
+        std::fs::write(&path, "two plus more").unwrap();
+        assert_ne!(a.stamp, file_stamp_inner(path.to_str().unwrap()).stamp);
+
+        // 文件消失：exists=false（不是错误，前端保留已打开的内容）
+        std::fs::remove_file(&path).unwrap();
+        let gone = file_stamp_inner(path.to_str().unwrap());
+        assert!(!gone.exists && gone.stamp.is_empty());
+        // 目录同理，避免把"路径变成了目录"当成可读文件
+        assert!(!file_stamp_inner(std::env::temp_dir().to_str().unwrap()).exists);
+    }
+
+    /// IPC 字段名就是前端读的名字（read_file.stamp / file_stamp.exists）：
+    /// 一旦 serde 重命名或 skip 掉，前端会拿到 undefined 戳——症状是"外部改动永远发现不了"，
+    /// 而这种静默失效不会有任何报错，所以在这里钉死。
+    #[test]
+    fn disk_stamp_json_shape_matches_frontend() {
+        let fc = FileContent {
+            binary: false,
+            content: "x".to_string(),
+            stamp: "1-2".to_string(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&fc).unwrap()).unwrap();
+        assert_eq!(v["stamp"], "1-2");
+        assert_eq!(v["binary"], false);
+        let st = FileStamp {
+            exists: true,
+            stamp: "1-2".to_string(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(v["exists"], true);
+        assert_eq!(v["stamp"], "1-2");
     }
 
     #[test]

@@ -119,6 +119,10 @@ interface Props {
   onOpenDiff: (file: string, kind?: string) => void;
   /** 点击提交历史里的文件：打开该提交与父提交的只读 diff */
   onOpenCommitFile: (file: string, id: string) => void;
+  /** 变更行右键菜单的动作（VS Code 同款常用项） */
+  fileActions: ChangeFileActions;
+  /** 自增即重读状态列表：文件树/右键菜单改了工作区（新建/重命名/删除/.gitignore） */
+  refreshSignal?: number;
   /** 顶部询问弹层（window.prompt/confirm 不可用，输入与确认都走这里） */
   ask: AskFn;
 }
@@ -163,16 +167,31 @@ function popoverPos(
   return { left, top };
 }
 
+/** 变更行右键菜单的动作集合。全部收**仓库根相对路径**，绝对路径由 App 侧拼。
+ *  收成一个对象传：菜单项属性太多，逐个透传会让 FileRow 的 memo 依赖爆炸 */
+export interface ChangeFileActions {
+  openFile: (file: string) => void;
+  copyPath: (file: string, relative: boolean) => void;
+  reveal: (file: string) => void;
+  openTerminal: (file: string) => void;
+  revealInTree: (file: string) => void;
+  ignore: (file: string) => void;
+  rename: (file: string) => void;
+  remove: (file: string) => void;
+}
+
 interface FileRowProps {
   f: { path: string; staged: boolean; worktree: boolean; kind: string };
   busy: boolean;
   onOpenDiff: (file: string, kind?: string) => void;
   onStage: (file: string, stage: boolean) => void;
   onDiscard: (file: string) => void;
+  /** 右键：交给面板统一渲染 fixed 定位菜单（见 .ctx-menu 的浮层约定） */
+  onContext: (e: React.MouseEvent, f: { path: string; staged: boolean; worktree: boolean; kind: string }) => void;
 }
 
 /** 变更行：memo 化——提交信息输入/菜单开关等面板级 UI 状态变化不重渲染文件列表 */
-const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard }: FileRowProps) {
+const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard, onContext }: FileRowProps) {
   const t = useT();
   const KIND_LABEL: Record<string, string> = {
     added: t("git.kindAdded"),
@@ -190,7 +209,11 @@ const FileRow = memo(function FileRow({ f, busy, onOpenDiff, onStage, onDiscard 
   const tone = changeTone(f);
   const letter = changeLetter(f);
   return (
-    <div className="gv-file" title={`${f.path}（${KIND_LABEL[f.kind] ?? f.kind}）\n${t("git.diffTitle")}`}>
+    <div
+      className="gv-file"
+      title={`${f.path}（${KIND_LABEL[f.kind] ?? f.kind}）\n${t("git.diffTitle")}`}
+      onContextMenu={(e) => onContext(e, f)}
+    >
       <span
         className={`git-dot git-dot-${tone}`}
         aria-label={f.staged ? t("ov.staged") : t("ov.unstaged")}
@@ -367,6 +390,8 @@ export const GitPanel = memo(function GitPanel({
   onGitChanged,
   onOpenDiff,
   onOpenCommitFile,
+  fileActions,
+  refreshSignal = 0,
   ask,
 }: Props) {
   const t = useT();
@@ -575,6 +600,14 @@ export const GitPanel = memo(function GitPanel({
     await Promise.all([loadStatus(), loadLogs()]);
     onGitChanged();
   }, [loadStatus, loadLogs, onGitChanged]);
+  // 外部（文件树 / 变更行右键菜单）改了工作区：重读状态与历史。
+  // 跳过首次渲染——挂载时 projectPath 的 effect 已经读过一遍
+  const refreshSignalRef = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignalRef.current === refreshSignal) return;
+    refreshSignalRef.current = refreshSignal;
+    if (isGit) void refreshAll();
+  }, [refreshSignal, isGit, refreshAll]);
 
   /// 认证 / 提交身份引导上下文（网络操作失败时弹引导框录入并自动重试）
   const authCtx = useMemo(
@@ -654,6 +687,71 @@ export const GitPanel = memo(function GitPanel({
 
   /** FileRow 单文件放弃包装：稳定身份（直接内联会让 FileRow memo 失效） */
   const discardOne = useCallback((p: string) => void doDiscard([p], `「${p}」`), [doDiscard]);
+
+  // ===== 变更行右键菜单（VS Code 工作区文件同款常用项）=====
+  // 定位与关闭约定同 .ctx-menu：fixed 浮层 + 阻断 mousedown 冒泡
+  // （window 上的关闭器会在 click 之前卸载菜单，不阻断就点不中菜单项）
+  const [fileMenu, setFileMenu] = useState<{ x: number; y: number; f: GitStatus["files"][number] } | null>(null);
+  const fileMenuRef = useRef<HTMLDivElement | null>(null);
+  const openFileMenu = useCallback(
+    (e: React.MouseEvent, f: GitStatus["files"][number]) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setFileMenu({ x: e.clientX, y: e.clientY, f });
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    if (!fileMenu || !fileMenuRef.current) return;
+    const margin = 8;
+    const rect = fileMenuRef.current.getBoundingClientRect();
+    const x = Math.max(margin, Math.min(fileMenu.x, window.innerWidth - rect.width - margin));
+    const y = Math.max(margin, Math.min(fileMenu.y, window.innerHeight - rect.height - margin));
+    if (x !== fileMenu.x || y !== fileMenu.y) setFileMenu((prev) => (prev ? { ...prev, x, y } : prev));
+  }, [fileMenu]);
+  useEffect(() => {
+    const close = () => setFileMenu(null);
+    window.addEventListener("mousedown", close);
+    window.addEventListener("resize", close);
+    // 菜单里的 git 操作会刷新状态列表，滚动也跟着来；但滚动列表不该关掉菜单本身
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("resize", close);
+    };
+  }, []);
+  const closeFileMenu = () => setFileMenu(null);
+  const fileMenuItems: { label: string; onClick: () => void; danger?: boolean; sep?: boolean }[] = [];
+  if (fileMenu) {
+    const { f } = fileMenu;
+    const act = fileActions;
+    // 注意别叫 run：外层已有 busy 包装的 run()
+    const fire = (fn: () => void) => () => {
+      closeFileMenu();
+      fn();
+    };
+    fileMenuItems.push({ label: t("git.ctxOpenChanges"), onClick: fire(() => onOpenDiff(f.path, f.kind)) });
+    fileMenuItems.push({ label: t("git.ctxOpenFile"), onClick: fire(() => act.openFile(f.path)) });
+    fileMenuItems.push({ label: t("git.ctxCopyPath"), onClick: fire(() => act.copyPath(f.path, false)), sep: true });
+    fileMenuItems.push({ label: t("git.ctxCopyRelPath"), onClick: fire(() => act.copyPath(f.path, true)) });
+    fileMenuItems.push({ label: t("tree.reveal"), onClick: fire(() => act.reveal(f.path)), sep: true });
+    fileMenuItems.push({ label: t("tree.openTerminal"), onClick: fire(() => act.openTerminal(f.path)) });
+    fileMenuItems.push({ label: t("git.ctxRevealInTree"), onClick: fire(() => act.revealInTree(f.path)) });
+    fileMenuItems.push({
+      label: f.staged ? t("git.unstage") : t("git.stage"),
+      onClick: fire(() => void doStage(f.path, !f.staged)),
+      sep: true,
+    });
+    if (!f.staged && f.worktree) {
+      fileMenuItems.push({ label: t("git.discard"), onClick: fire(() => discardOne(f.path)), danger: true });
+    }
+    // 只有未跟踪的新文件才给 .gitignore：已跟踪文件加规则不生效（git 的既定行为），
+    // 给了会误导用户以为"忽略成功了"
+    if (!f.staged && f.kind === "added") {
+      fileMenuItems.push({ label: t("git.ctxIgnore"), onClick: fire(() => act.ignore(f.path)) });
+    }
+    fileMenuItems.push({ label: t("tree.rename"), onClick: fire(() => act.rename(f.path)), sep: true });
+    fileMenuItems.push({ label: t("tree.delete"), onClick: fire(() => act.remove(f.path)), danger: true });
+  }
 
   /** 提交：mode = commit（仅提交）/ push（提交并推送）/ sync（提交并同步 = 拉取 + 推送） */
   const doCommit = async (mode: "commit" | "push" | "sync" = "commit") => {
@@ -1253,6 +1351,7 @@ export const GitPanel = memo(function GitPanel({
                     onOpenDiff={onOpenDiff}
                     onStage={doStage}
                     onDiscard={discardOne}
+                    onContext={openFileMenu}
                   />
                 ))}
                 </Collapse>
@@ -1296,6 +1395,7 @@ export const GitPanel = memo(function GitPanel({
                     onOpenDiff={onOpenDiff}
                     onStage={doStage}
                     onDiscard={discardOne}
+                    onContext={openFileMenu}
                   />
                 ))}
                 </Collapse>
@@ -1485,6 +1585,35 @@ export const GitPanel = memo(function GitPanel({
           )}
           </div>
           </Collapse>
+        </div>
+      )}
+      {fileMenu && (
+        <div
+          ref={fileMenuRef}
+          className="ctx-menu"
+          role="menu"
+          style={{ left: fileMenu.x, top: fileMenu.y }}
+          // 阻断 mousedown 冒泡：window 关闭器会在 click 之前卸载菜单，不阻断则点击落空
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {fileMenuItems.map((item) => (
+            <div key={item.label} role="presentation" style={{ display: "contents" }}>
+              {item.sep && <div className="ctx-sep" />}
+              <button
+                type="button"
+                role="menuitem"
+                className={`ctx-item ${item.danger ? "danger" : ""}`}
+                disabled={busy !== null}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  item.onClick();
+                }}
+              >
+                {item.label}
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>

@@ -27,6 +27,10 @@ export type Tab =
       reloadToken: number;
       /** git gutter 刷新信号：每次保存成功自增，FilePane 重新拉 diff 刷新行内改动标记 */
       gitVersion: number;
+      /** 当前 content 对应的磁盘版本戳（后端 disk_stamp）；外部改动巡检的廉价判据 */
+      diskStamp: string;
+      /** 磁盘内容已变、但本标签有未保存改动（只标记不覆盖，等用户选重新加载） */
+      externalModified: boolean;
     }
   | {
       kind: "diff";
@@ -40,6 +44,9 @@ export type Tab =
       /** 非 undefined 时为提交历史 diff（只读）：head=父版本 worktree=提交版本 */
       rev?: string;
     };
+
+/** 普通文件标签（磁盘巡检按这个视图读写，见 disk-sync.ts） */
+export type FileTab = Extract<Tab, { kind: "file" }>;
 
 interface Props {
   tabs: Tab[];
@@ -61,6 +68,8 @@ interface Props {
   onSaveDiff: (tabId: string, content: string) => void;
   onDiffDirtyChange: (tabId: string, dirty: boolean) => void;
   onReloadExternal: () => void;
+  /** 冲突时选择「保留我的修改」：清掉外部修改标记并记住已看过磁盘当前版本，不再反复提示 */
+  onKeepExternal: () => void;
   /** 活动编辑器光标位置上报（行/列，1 基），供状态栏显示 */
   onCursor: (pos: { line: number; col: number } | null) => void;
   /** 当前项目根路径：用于面包屑显示相对路径；null 时隐藏面包屑 */
@@ -107,11 +116,11 @@ const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
 
 type EditorInstance = monaco.editor.IStandaloneCodeEditor | monaco.editor.IStandaloneDiffEditor;
 
-/** git gutter 概览标尺颜色：与 styles.css 的 .git-gutter-* 同色（新增绿 / 修改橙 / 删除红） */
-const GUTTER_COLORS: Record<string, string> = {
-  added: "#98c379",
-  modified: "#d19a66",
-  deleted: "#e06c75",
+/** git gutter 概览标尺颜色：与 styles.css 的 --green/--orange/--red（.git-gutter-*）同色，
+ *  分主题取——浅色主题下沿用深色那套绿会糊在白底 minimap 上 */
+const GUTTER_COLORS: Record<"light" | "dark", Record<string, string>> = {
+  dark: { added: "#98c379", modified: "#d19a66", deleted: "#e06c75" },
+  light: { added: "#4c9a5b", modified: "#c97a1a", deleted: "#d64545" },
 };
 
 const CloseIcon = () => (
@@ -203,6 +212,8 @@ const FilePane = memo(function FilePane({
   onSave: (tabId: string, content: string) => void;
 }) {
   const [initial] = useState(content);
+  // 编辑器实例就绪信号：就绪前 editors map 里还没有实例，拉回 diff 也没处画
+  const [ready, setReady] = useState(false);
   // git gutter 装饰集合（createDecorationsCollection 可整体 set 替换）
   const gutterRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   // dirty 比较基准 = 最近一次落盘/重载的内容（保存成功后 App 会更新 content，
@@ -225,15 +236,16 @@ const FilePane = memo(function FilePane({
     }
   }, [gitVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 行内 git 改动标记：mount 与保存（gitVersion 自增）后重新拉 diff 刷新左侧 gutter
+  // 行内 git 改动标记（左侧改动条 + 概览标尺）：编辑器就绪后立即画，保存与外部重载后重画。
+  // 注意这里**不能**用 `gitVersion === 0 → return` 当守卫：新标签的 gitVersion 正是 0，
+  // 历史 bug 就是普通文件打开时一条改动标记都没有，保存过一次才冒出来（用户："普通的 git
+  // 文件也应该显示有改动的地方"）。因此改为等 onMount 里的 ready 信号。
   useEffect(() => {
-    if (!projectRoot || gitVersion === 0) return;
-    const rel = tabId.startsWith(projectRoot + "/") ? tabId.slice(projectRoot.length + 1) : tabId;
-    if (!rel) return;
+    if (!ready) return;
     let cancelled = false;
     (async () => {
       try {
-        const lines = await gitDiffFile(projectRoot, rel);
+        const lines = await gitDiffFile(path);
         if (cancelled) return;
         const ed = editors.get(tabId);
         if (!ed || isDiff(ed)) return;
@@ -249,7 +261,7 @@ const FilePane = memo(function FilePane({
                 isWholeLine: true,
                 linesDecorationsClassName: `git-gutter-${l.kind}`,
                 overviewRuler: {
-                  color: GUTTER_COLORS[l.kind],
+                  color: GUTTER_COLORS[theme][l.kind],
                   position: monaco.editor.OverviewRulerLane.Left,
                 },
               },
@@ -262,7 +274,7 @@ const FilePane = memo(function FilePane({
     return () => {
       cancelled = true;
     };
-  }, [tabId, projectRoot, gitVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ready, tabId, path, gitVersion, reloadToken, theme]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <Editor
@@ -274,6 +286,7 @@ const FilePane = memo(function FilePane({
       onChange={(v) => onDirty(tabId, (v ?? "") !== savedRef.current)}
       onMount={(editor) => {
         editors.set(tabId, editor);
+        setReady(true); // 触发首次 git 改动标记（见上面 gutter effect 的注释）
         // 路径跳转：model → 文件路径（相对路径以当前文件目录为首选解析基址）
         setModelPath(editor.getModel(), path);
         const lsp = editor.getModel()
@@ -384,6 +397,7 @@ export function EditorArea({
   tabs,
   activeTabId,
   externalModified,
+  onKeepExternal,
   theme,
   fontSize,
   tabSize,
@@ -698,6 +712,10 @@ export function EditorArea({
               {tab.kind === "diff" && <DiffIcon />}
               {tab.name}
             </span>
+            {tab.kind === "file" && tab.externalModified && (
+              // 后台标签也会有这个标记：磁盘上那份已经更新，切过去才看得到提示
+              <span className="tab-stale" aria-label={t("ed.externalBar")} title={t("ed.externalBar")}>●</span>
+            )}
             {tab.dirty && <span className="tab-dirty" aria-label={t("ed.dirty")} title={t("ed.dirty")}>●</span>}
             <span
               className="tab-close"
@@ -800,6 +818,9 @@ export function EditorArea({
           {t("ed.externalBar")}
           <button className="btn small" onClick={onReloadExternal}>
             {t("ed.reload")}
+          </button>
+          <button className="btn small" onClick={onKeepExternal}>
+            {t("ed.keepMine")}
           </button>
         </div>
       )}

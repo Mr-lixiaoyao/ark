@@ -364,12 +364,42 @@ pub struct GitGutterLine {
 }
 
 /// 文件相对 HEAD 的改动行区间（编辑器左侧 gutter 标记）。新文件（不在 HEAD）整文件为 added。
-pub fn diff_file_gutter(path: &str, file: &str) -> Result<Vec<GitGutterLine>, String> {
-    let repo = Repository::discover(path).map_err(|e| e.to_string())?;
+///
+/// 只收文件绝对路径、仓库由它自己 discover：多仓库项目里"项目根"未必是该文件所属仓库的根
+/// （嵌套仓库/子模块），按项目根 discover 会拿到外层仓库，diff 结果整个错位。
+pub fn diff_file_gutter(file: &str) -> Result<Vec<GitGutterLine>, String> {
+    let target = Path::new(file);
+    // 路径先规范化再比：git2 的 workdir 是 realpath，调用方传来的却可能带符号链接
+    // （macOS 的 /tmp → /private/tmp、/var → /private/var），不规范化 strip_prefix 就会失败。
+    // 已删除的文件自身不存在，退化成"父目录 realpath + 文件名"。
+    let target_abs = match std::fs::canonicalize(target) {
+        Ok(p) => p,
+        Err(_) => match target.parent().and_then(|p| std::fs::canonicalize(p).ok()) {
+            Some(parent) => parent.join(target.file_name().unwrap_or_default()),
+            None => target.to_path_buf(),
+        },
+    };
+    // 已删除的文件用父目录去 discover（discover 需要一条可达的路径）
+    let probe = if target_abs.exists() {
+        target_abs.as_path()
+    } else {
+        target_abs.parent().ok_or("路径无效")?
+    };
+    let repo = Repository::discover(probe).map_err(|e| e.to_string())?;
+    let workdir = repo.workdir().ok_or("该仓库没有工作区")?;
+    let workdir_abs = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let rel = target_abs
+        .strip_prefix(&workdir_abs)
+        .map_err(|_| "文件不在仓库工作区内".to_string())?
+        .to_string_lossy()
+        .replace('\\', "/");
     let head = repo.head().map_err(|e| e.to_string())?;
     let tree = head.peel_to_tree().map_err(|e| e.to_string())?;
     let mut opts = git2::DiffOptions::new();
-    opts.pathspec(file);
+    opts.pathspec(&rel);
+    // 0 行上下文：默认 3 行上下文会把改动行上下各 3 行也吞进 hunk，
+    // gutter 就会多标一大片（VS Code 只标真正改动的那几行）
+    opts.context_lines(0);
     let diff = repo
         .diff_tree_to_workdir(Some(&tree), Some(&mut opts))
         .map_err(|e| e.to_string())?;
@@ -410,8 +440,8 @@ pub fn diff_file_gutter(path: &str, file: &str) -> Result<Vec<GitGutterLine>, St
 }
 
 #[tauri::command]
-pub async fn git_diff_file_cmd(path: String, file: String) -> Result<Vec<GitGutterLine>, String> {
-    tauri::async_runtime::spawn_blocking(move || diff_file_gutter(&path, &file))
+pub async fn git_diff_file_cmd(file: String) -> Result<Vec<GitGutterLine>, String> {
+    tauri::async_runtime::spawn_blocking(move || diff_file_gutter(&file))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1564,9 +1594,52 @@ mod tests {
         repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &refs).unwrap();
     }
 
+    /// gutter 标记（普通编辑器左侧改动条）的回归测试：
+    /// 传入的是**文件绝对路径**，仓库要由文件自己 discover——多仓库项目里
+    /// 按项目根 discover 会拿到外层仓库，标记会整片错位。
     #[test]
-    fn git_merge_and_rebase_branches() {
+    fn gutter_marks_use_files_own_repo() {
         let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "one\ntwo\nthree\n", "init");
+        let root = Path::new(&dir);
+        // 嵌套仓库：外层仓库不跟踪它的内容
+        let inner = root.join("nested");
+        Repository::init(&inner).unwrap();
+        commit_file(&Repository::open(&inner).unwrap(), "b.txt", "x\ny\n", "inner init");
+
+        // 1) 改一行 → modified（第 2 行）
+        std::fs::write(root.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+        let marks = diff_file_gutter(root.join("a.txt").to_str().unwrap()).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!((marks[0].start, marks[0].end, marks[0].kind.as_str()), (2, 2, "modified"));
+
+        // 2) 追加两行 → added（第 4-5 行）
+        std::fs::write(root.join("a.txt"), "one\nTWO\nthree\nfour\nfive\n").unwrap();
+        let marks = diff_file_gutter(root.join("a.txt").to_str().unwrap()).unwrap();
+        assert!(marks.iter().any(|m| m.kind == "added" && m.start == 4 && m.end == 5));
+
+        // 3) 删除整文件 → deleted 锚定在删除点，不 panic
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        let marks = diff_file_gutter(root.join("a.txt").to_str().unwrap()).unwrap();
+        assert!(marks.iter().all(|m| m.kind == "deleted" && m.start >= 1));
+
+        // 4) 嵌套仓库里的文件：必须按内层仓库算（外层根本没跟踪它 → 整个文件 added）
+        std::fs::write(inner.join("b.txt"), "x\ny\nz\n").unwrap();
+        let marks = diff_file_gutter(inner.join("b.txt").to_str().unwrap()).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!((marks[0].start, marks[0].end), (3, 3));
+
+        // 5) 不在任何仓库里的文件：报错而不是静默返回空（前端 catch 后不画标记）
+        let outside = std::env::temp_dir().join(format!("ark-gutter-outside-{}.txt", std::process::id()));
+        std::fs::write(&outside, "x").unwrap();
+        assert!(diff_file_gutter(outside.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_file(&outside);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_merge_and_rebase_branches() {        let (dir, repo) = temp_repo();
         commit_file(&repo, "base.txt", "base", "base");
         let main = repo.head().unwrap().shorthand().unwrap().to_string();
         repo.branch("merge-me", &repo.head().unwrap().peel_to_commit().unwrap(), false).unwrap();

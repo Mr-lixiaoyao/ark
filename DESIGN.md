@@ -176,11 +176,13 @@ CREATE TABLE settings (
 | `get_git_info` | `path: string` | `GitInfo` | 单项目徽标刷新（前端 30s 轮询） |
 | `list_dir` | `path: string, force?: bool` | `TreeNode[]` | 目录直接子项（.gitignore 过滤、git 状态着色；懒加载按展开加载，force 强制刷新状态缓存） |
 | `search_files` | `path, query, limit?` | `TreeNode[]` | 按文件名递归搜索（懒加载树的查找入口，默认上限 200 条） |
-| `read_file` | `path: string` | `FileContent` | 读取文件（>2MB 拒绝；二进制检测） |
-| `write_file` | `path, content` | `()` | 保存文件（编辑器 Cmd+S） |
+| `read_file` | `path: string` | `FileContent` | 读取文件（>2MB 拒绝；二进制检测；附磁盘版本戳 `stamp`） |
+| `file_stamp` | `path: string` | `FileStamp` | 只 stat 不读内容：判断已打开标签是否还是磁盘上的版本 |
+| `write_file` | `path, content` | `FileStamp` | 保存文件（编辑器 Cmd+S），回传落盘后的版本戳 |
 | `watch_project` | `path: string` | `()` | 切换 notify 监听的项目目录 |
 | `git_status_cmd` | `path` | `GitStatus` | 分支/上游/领先落后/变更文件列表（staged/worktree） |
 | `git_file_at_head_cmd` | `path, file` | `string?` | HEAD 中的文件内容（diff 原始侧；新文件 null） |
+| `git_diff_file_cmd` | `file`（文件绝对路径） | `GitGutterLine[]` | 编辑器左侧 git 改动标记的行区间；仓库由文件自己 discover，`context_lines(0)` |
 | `git_log_cmd` | `path, limit?` | `GitLogEntry[]` | 提交历史（短 oid/消息/作者/时间） |
 | `git_branches_cmd` | `path` | `BranchInfo[]` | 本地分支列表（标记当前分支） |
 | `git_stage_cmd` / `git_unstage_cmd` | `path, files` | `string` | 暂存/取消暂存（git add / reset HEAD --） |
@@ -196,14 +198,15 @@ interface GitInfo    { is_git: boolean; branch: string | null; dirty_count: numb
 interface ProjectInfo extends GitInfo { id: number; path: string; name: string;
                          added_at: string; last_opened: string | null; exists: boolean }
 interface TreeNode   { name: string; path: string; kind: "dir" | "file" | "info"; children?: TreeNode[] }
-interface FileContent{ binary: boolean; content: string }
+interface FileContent{ binary: boolean; content: string; stamp: string }  // stamp = mtime(ns)+长度
+interface FileStamp  { exists: boolean; stamp: string }
 ```
 
 事件（Rust → 前端推送）：
 
 | 事件 | 触发时机 | 用途 |
 |---|---|---|
-| `fs://changed` | notify 检测到文件变化（300ms 批量） | 刷新文件树 / 外部修改检测 |
+| `fs://changed` | notify 检测到文件变化（300ms 批量） | 刷新文件树 / 外部修改巡检（`src/disk-sync.ts`，所有已打开标签） |
 | `remote://updates` | poller 对比完成后 | 项目卡片橙色圆点（behind 数） |
 
 系统通知由 poller 在 Rust 侧直接发出（tauri-plugin-notification），不经前端。

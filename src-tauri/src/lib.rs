@@ -290,6 +290,7 @@ pub fn run() {
             files::path_type,
             files::allow_asset_file,
             files::read_file,
+            files::file_stamp,
             files::read_file_binary,
             files::doc_to_html,
             files::write_file,

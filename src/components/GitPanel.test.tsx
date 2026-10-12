@@ -54,7 +54,10 @@ const status = {
   ahead: 1,
   behind: 0,
   conflicts: 0,
-  files: [{ path: "src/a.py", staged: true, worktree: true, kind: "modified" }],
+  files: [
+    { path: "src/a.py", staged: true, worktree: true, kind: "modified" },
+    { path: "src/new.ts", staged: false, worktree: true, kind: "added" },
+  ],
 };
 
 let container: HTMLDivElement;
@@ -77,6 +80,17 @@ async function renderPanel() {
   const root = createRoot(container);
   const toasts: string[] = [];
   const opened: { file: string; kind?: string }[] = [];
+  const actions: string[] = []; // 记录右键菜单动作，断言用
+  const fileActions = {
+    openFile: (f: string) => actions.push(`open:${f}`),
+    copyPath: (f: string, rel: boolean) => actions.push(`copy:${rel ? "rel" : "abs"}:${f}`),
+    reveal: (f: string) => actions.push(`reveal:${f}`),
+    openTerminal: (f: string) => actions.push(`term:${f}`),
+    revealInTree: (f: string) => actions.push(`tree:${f}`),
+    ignore: (f: string) => actions.push(`ignore:${f}`),
+    rename: (f: string) => actions.push(`rename:${f}`),
+    remove: (f: string) => actions.push(`remove:${f}`),
+  };
   await act(async () => {
     root.render(
       <LangProvider lang="zh">
@@ -89,13 +103,26 @@ async function renderPanel() {
           onGitChanged={() => {}}
           onOpenDiff={(file, kind) => opened.push({ file, kind })}
           onOpenCommitFile={() => {}}
+          fileActions={fileActions}
           ask={async () => null}
         />
       </LangProvider>,
     );
     await Promise.resolve();
   });
-  return { toasts, opened };
+  return { toasts, opened, actions, root };
+}
+
+/** 右键指定变更行 → 返回菜单项文本列表 */
+async function openFileMenu(pathFragment = "a.py") {
+  const row = [...container.querySelectorAll(".gv-file")].find((el) =>
+    el.textContent?.includes(pathFragment),
+  )!;
+  await act(async () => {
+    row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 40, clientY: 60 }));
+  });
+  const menu = container.querySelector(".ctx-menu")!;
+  return [...menu.querySelectorAll(".ctx-item")].map((b) => b.textContent ?? "");
 }
 
 describe("GitPanel commit menu", () => {
@@ -144,6 +171,100 @@ describe("GitPanel commit menu", () => {
       document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     });
     expect(container.querySelector(".gv-commit-menu")).toBeNull();
+  });
+
+  it("右键未暂存行：菜单项齐备（VS Code 常用项）", async () => {
+    const { actions } = await renderPanel();
+    const labels = await openFileMenu("new.ts");
+    for (const label of ["打开更改", "打开文件", "复制路径", "复制相对路径", "在访达中显示", "在终端中打开", "在文件树中显示", "暂存", "放弃修改", "添加到 .gitignore", "重命名", "删除"]) {
+      expect(labels, `缺少菜单项：${label}`).toContain(label);
+    }
+
+    // 点一次菜单就收起，所以每次点击前重新右键（也就是真实操作路径）
+    const click = async (label: string) => {
+      await openFileMenu("new.ts");
+      const item = [...container.querySelectorAll(".ctx-menu .ctx-item")].find((b) =>
+        b.textContent?.includes(label),
+      )! as HTMLButtonElement;
+      await act(async () => {
+        item.click();
+        await Promise.resolve();
+      });
+    };
+    await click("复制相对路径");
+    await click("在终端中打开");
+    await click("在文件树中显示");
+    expect(actions).toEqual(["copy:rel:src/new.ts", "term:src/new.ts", "tree:src/new.ts"]);
+    // 点过一次就收起（与 .ctx-menu 的浮层约定一致）
+    expect(container.querySelector(".ctx-menu")).toBeNull();
+  });
+
+  it("右键已暂存行：只给取消暂存，不给放弃修改与 .gitignore", async () => {
+    await renderPanel();
+    const labels = await openFileMenu("a.py");
+    expect(labels).toContain("取消暂存");
+    expect(labels).not.toContain("放弃修改");
+    // 已跟踪文件加 .gitignore 不生效（git 既定行为），给了会误导
+    expect(labels).not.toContain("添加到 .gitignore");
+  });
+
+  it("右键菜单的「打开文件」走 App 回调，不触发 diff", async () => {
+    const { actions, opened } = await renderPanel();
+    await openFileMenu("new.ts");
+    const item = [...container.querySelectorAll(".ctx-menu .ctx-item")].find((b) =>
+      b.textContent?.includes("打开文件"),
+    )! as HTMLButtonElement;
+    await act(async () => {
+      item.click();
+      await Promise.resolve();
+    });
+    expect(actions).toEqual(["open:src/new.ts"]);
+    expect(opened).toEqual([]);
+  });
+
+  it("点击菜单外部 / 按窗口尺寸变化会收起右键菜单", async () => {
+    await renderPanel();
+    await openFileMenu();
+    expect(container.querySelector(".ctx-menu")).not.toBeNull();
+    await act(async () => {
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(container.querySelector(".ctx-menu")).toBeNull();
+  });
+
+  it("refreshSignal 变化时重读状态（右键菜单改动工作区后的列表刷新）", async () => {
+    const { root } = await renderPanel();
+    const before = vi.mocked(gitStatus).mock.calls.length;
+    await act(async () => {
+      root.render(
+        <LangProvider lang="zh">
+          <GitPanel
+            project={project}
+            repos={[{ root: "/tmp/repo", name: "repo" }]}
+            activeRepo="/tmp/repo"
+            onSwitchRepo={() => {}}
+            onToast={() => {}}
+            onGitChanged={() => {}}
+            onOpenDiff={() => {}}
+            onOpenCommitFile={() => {}}
+            refreshSignal={1}
+            fileActions={{
+              openFile: () => {},
+              copyPath: () => {},
+              reveal: () => {},
+              openTerminal: () => {},
+              revealInTree: () => {},
+              ignore: () => {},
+              rename: () => {},
+              remove: () => {},
+            }}
+            ask={async () => null}
+          />
+        </LangProvider>,
+      );
+      await Promise.resolve();
+    });
+    expect(vi.mocked(gitStatus).mock.calls.length).toBeGreaterThan(before);
   });
 
   it("⋯ 菜单照常工作：点击「同步」执行拉取+推送", async () => {

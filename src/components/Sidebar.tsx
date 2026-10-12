@@ -95,9 +95,18 @@ interface Props {
   children: ReactNode;
 }
 
-/** 侧栏最小/最大宽度（App 读取持久化宽度时按同一对边界夹） */
+/** 侧栏最小宽度 px（App 读取持久化宽度时按同一边界夹） */
 export const SIDEBAR_MIN = 180;
-export const SIDEBAR_MAX = 480;
+
+/**
+ * 宽度上限只保证右侧主区还留得住，不再设固定天花板（原 480 上限让宽屏拉不开）。
+ * 指针本身出不了窗口，所以真正的硬上限就是窗口宽。
+ */
+export const sidebarMaxWidth = () => Math.max(SIDEBAR_MIN, window.innerWidth - 160);
+
+/** 拖拽与读取持久化值共用同一套夹取，避免两处判据不一致 */
+export const clampSidebarWidth = (w: number) =>
+  Math.min(sidebarMaxWidth(), Math.max(SIDEBAR_MIN, w));
 
 export function Sidebar({
   view,
@@ -112,30 +121,57 @@ export function Sidebar({
   children,
 }: Props) {
   const t = useT();
-  // 拖拽手柄：按下记录起点，mousemove 实时更新宽度（受控 → 持久化由 App 负责）
+  // 拖拽手柄：按下记录起点，移动过程只写 DOM 宽度（不进 React state），松手才提交一次宽度。
+  // 逐帧 onWidthChange 会让 App 整棵树重渲染（文件树/Monaco/终端）+ 每帧写一遍 SQLite，
+  // 拖动立刻掉帧；VS Code 的 sash 同样是只动 DOM、松手才落库。
+  const wrapRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
+  const liveWidth = useRef(sidebarWidth);
+  const frameRef = useRef<number | null>(null);
   const [dragging, setDragging] = useState(false);
   const onResizeStart = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
       dragRef.current = { startX: e.clientX, startW: sidebarWidth };
+      liveWidth.current = sidebarWidth;
       setDragging(true);
     },
     [sidebarWidth],
   );
+  // rAF 合帧：一个刷新周期最多排一次布局，鼠标事件再密也不做无用功
+  const applyWidth = useCallback((w: number) => {
+    liveWidth.current = w;
+    if (frameRef.current !== null) return;
+    frameRef.current = requestAnimationFrame(() => {
+      frameRef.current = null;
+      const el = wrapRef.current;
+      if (el) el.style.width = `${liveWidth.current}px`;
+    });
+  }, []);
   const onResizeMove = useCallback(
     (e: MouseEvent) => {
       const d = dragRef.current;
       if (!d) return;
-      const w = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, d.startW + (e.clientX - d.startX)));
-      onSidebarWidthChange(w);
+      applyWidth(clampSidebarWidth(d.startW + (e.clientX - d.startX)));
     },
-    [onSidebarWidthChange],
+    [applyWidth],
   );
   const onResizeEnd = useCallback(() => {
+    if (frameRef.current !== null) {
+      cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    }
+    const moved = dragRef.current !== null;
     dragRef.current = null;
     setDragging(false);
-  }, []);
+    if (moved) onSidebarWidthChange(liveWidth.current);
+  }, [onSidebarWidthChange]);
+  useEffect(
+    () => () => {
+      if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+    },
+    [],
+  );
 
   // 拖动期间全局监听（handle 只在 mousedown 后启用，松开即停）
   useEffect(() => {
@@ -201,7 +237,11 @@ export function Sidebar({
   }
 
   return (
-    <div className={`sidebar-wrap ${dragging ? "dragging" : ""}`} style={{ width: sidebarWidth }}>
+    <div
+      ref={wrapRef}
+      className={`sidebar-wrap ${dragging ? "dragging" : ""}`}
+      style={{ width: sidebarWidth }}
+    >
       <aside className="sidebar">
         {/* 折叠侧栏用 ⌘B 或标题栏布局开关，顶部不再占独立品牌/按钮行 */}
         <nav className="side-nav">

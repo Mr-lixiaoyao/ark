@@ -100,4 +100,14 @@ describe("styles.css", () => {
     }
     expect(bad, `这些规则的选择器列表里有空项，浏览器会整条忽略：\n${bad.join("\n")}`).toEqual([]);
   });
+
+  // 面板栏的弹层历史上踩过一次：.panel-menu 复用 .gv-menu 的 position: fixed，
+  // 又写了 top: 100% —— fixed 的百分比基准是视口，菜单被推到窗口下沿外面，
+  // 同时 .status-mask 全屏遮罩吞掉面板栏所有点击，表现为"菜单点不出来、
+  // 其它按钮也全都没反应"（tsc/vitest 全绿，只有肉眼看得出）
+  it("面板栏弹层是 absolute 定位", () => {
+    const rule = css.match(/\.panel-menu\s*\{[^}]*\}/);
+    expect(rule, "styles.css 缺少 .panel-menu 规则").not.toBeNull();
+    expect(rule![0]).toMatch(/position:\s*absolute/);
+  });
 });

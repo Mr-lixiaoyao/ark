@@ -9,6 +9,7 @@ import {
   type LspMode,
 } from "./lsp-status";
 import { ensureDefinitionModels } from "./definition-model";
+import { toFoldingRanges } from "./folding-ranges";
 
 type DocumentState = {
   model: monaco.editor.ITextModel;
@@ -376,6 +377,35 @@ function registerProviders(): void {
         },
         dispose() {},
       };
+    },
+  });
+
+  monaco.languages.registerFoldingRangeProvider(SUPPORTED, {
+    async provideFoldingRanges(model) {
+      const doc = docFor(model);
+      if (!doc) return null;
+      let capabilities: Record<string, unknown>;
+      try {
+        capabilities = (await ensureStarted(doc)).capabilities;
+      } catch {
+        return null; // LSP 关闭/启动失败：返回 null 让 Monaco 回退缩进策略，不打断折叠
+      }
+      if (!capabilities.foldingRangeProvider) return null;
+      let raw: unknown;
+      try {
+        raw = await lspRequest(doc.root, doc.language, "textDocument/foldingRange", {
+          textDocument: textDocument(model),
+        });
+      } catch {
+        return null;
+      }
+      const ranges = toFoldingRanges(raw, model.getLineCount());
+      if (!ranges) return null;
+      return ranges.map((item) => ({
+        start: item.start,
+        end: item.end,
+        kind: item.kind ? monaco.languages.FoldingRangeKind.fromValue(item.kind) : undefined,
+      }));
     },
   });
 
