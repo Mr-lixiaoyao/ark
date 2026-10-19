@@ -6,6 +6,7 @@ import {
   type ProjectInfo,
 } from "../api";
 import { useT } from "../i18n";
+import { useCursor } from "../cursor-store";
 import { getLspUiStatus, subscribeLspStatus } from "../lsp-status";
 import { CheckIcon } from "./Chevron";
 
@@ -22,8 +23,6 @@ const BranchIcon = () => (
 
 interface Props {
   project: ProjectInfo | null;
-  /** 活动编辑器光标行列（1 基）；无活动标签时为 null */
-  cursor: { line: number; col: number } | null;
   /** 活动文件语言 id（Monaco 语言名，如 typescript/rust）；非文件标签为 null */
   language: string | null;
   /** 正式打开的项目根；LSP 生命周期不跟随总览预览或子 Git 仓库切换 */
@@ -34,8 +33,10 @@ interface Props {
   onGitChanged: () => void;
 }
 
-export const StatusBar = memo(function StatusBar({ project, cursor, language, lspRoot, indent, onToast, onGitChanged }: Props) {
+export const StatusBar = memo(function StatusBar({ project, language, lspRoot, indent, onToast, onGitChanged }: Props) {
   const t = useT();
+  // 光标每动一格都会更新：只让这一行重渲染，不要冒泡成整个 App 的 setState
+  const cursor = useCursor();
   const [branchPicker, setBranchPicker] = useState(false);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
   const [busy, setBusy] = useState(false);

@@ -4,6 +4,7 @@ import {
   gitAddRemote,
   gitCommit,
   gitCommitFiles,
+  gitCommitStats,
   gitCreateBranch,
   gitDeleteBranch,
   gitDiscard,
@@ -24,6 +25,7 @@ import {
   gitUndoCommit,
   gitUnstage,
   type GitCommitFile,
+  type GitCommitStat,
   type GitLogEntry,
   type GitRemote,
   type GitStatus,
@@ -448,7 +450,13 @@ export const GitPanel = memo(function GitPanel({
   });
   const [logResizing, setLogResizing] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const logBodyRef = useRef<HTMLDivElement>(null);
   const logDrag = useRef<{ startY: number; startH: number; cap: number } | null>(null);
+  // 拖拽期间只写 DOM，松手才提交一次 state（同 App.tsx 底部面板的纪律）：
+  // 这段拖拽以前每帧 setLogHeight + localStorage.setItem，等于每帧一次整面板
+  // 重渲染加一次同步写盘，长历史下拖起来发黏
+  const logFrame = useRef<number | null>(null);
+  const liveLogH = useRef(0);
   const startLogResize = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
@@ -457,24 +465,42 @@ export const GitPanel = memo(function GitPanel({
       // 起点高度用"当前渲染值"，窗口变小或持久化值偏大时不会先空走一段
       const avail = (listRef.current?.clientHeight ?? GIT_LOG_MAX_H) + logHeight;
       const cap = Math.max(GIT_LOG_MIN_H, Math.min(GIT_LOG_MAX_H, avail - GIT_FILE_MIN_H));
-      logDrag.current = { startY: e.clientY, startH: Math.min(logHeight, cap), cap };
+      const startH = Math.min(logHeight, cap);
+      liveLogH.current = startH;
+      logDrag.current = { startY: e.clientY, startH, cap };
       setLogResizing(true);
     },
     [logHeight],
   );
-  // 拖拽期间全局监听（与底部面板同款）：向上拖变高
+  // 拖拽期间全局监听（与底部面板同款）：向上拖变高。
+  // 逐帧只写 DOM（rAF 合帧），松手才 setLogHeight + 落 localStorage 一次
   useEffect(() => {
     if (!logResizing) return;
     const move = (e: MouseEvent) => {
       const d = logDrag.current;
       if (!d) return;
-      const h = Math.min(d.cap, Math.max(GIT_LOG_MIN_H, d.startH + (d.startY - e.clientY)));
-      setLogHeight(h);
-      localStorage.setItem("ark.gitLog.height", String(h));
+      liveLogH.current = Math.min(d.cap, Math.max(GIT_LOG_MIN_H, d.startH + (d.startY - e.clientY)));
+      if (logFrame.current !== null) return;
+      logFrame.current = requestAnimationFrame(() => {
+        logFrame.current = null;
+        const el = logBodyRef.current;
+        if (el) el.style.height = `${liveLogH.current}px`;
+      });
     };
     const end = () => {
+      if (logFrame.current !== null) {
+        cancelAnimationFrame(logFrame.current);
+        logFrame.current = null;
+      }
+      const moved = logDrag.current !== null;
       logDrag.current = null;
       setLogResizing(false);
+      if (!moved) return;
+      // 收尾一次提交：state 与持久化都只写这一次（内容高度以最终指针位置为准）
+      const h = Math.round(liveLogH.current);
+      if (logBodyRef.current) logBodyRef.current.style.height = `${h}px`;
+      setLogHeight(h);
+      localStorage.setItem("ark.gitLog.height", String(h));
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", end);
@@ -567,19 +593,29 @@ export const GitPanel = memo(function GitPanel({
   // 展开的提交（完整 id）；文件列表按提交缓存（"loading"/"error"/数据）
   const [openCommit, setOpenCommit] = useState<string | null>(null);
   const [commitFiles, setCommitFiles] = useState<Record<string, GitCommitFile[] | "loading" | "error">>({});
+  // 提交的 +N/−N 统计也是懒加载：列表接口只给元信息（给每条现算 tree-diff
+  // 在 1734 文件的仓库上实测 1.11s，面板一打开就卡）
+  const [commitStats, setCommitStats] = useState<Record<string, GitCommitStat | "loading" | "error">>({});
   const toggleCommit = useCallback((id: string) => {
     setOpenCommit((cur) => (cur === id ? null : id));
   }, []);
   // 展开时按需加载（同仓库内缓存复用；短哈希在 30 条内冲突概率可忽略）
   useEffect(() => {
     if (!openCommit) return;
-    if (commitFiles[openCommit] !== undefined) return;
     if (!projectPath || !isGit) return;
-    setCommitFiles((prev) => ({ ...prev, [openCommit]: "loading" }));
-    gitCommitFiles(projectPath, openCommit)
-      .then((files) => setCommitFiles((prev) => ({ ...prev, [openCommit]: files })))
-      .catch(() => setCommitFiles((prev) => ({ ...prev, [openCommit]: "error" })));
-  }, [openCommit, commitFiles, projectPath, isGit]);
+    if (commitFiles[openCommit] === undefined) {
+      setCommitFiles((prev) => ({ ...prev, [openCommit]: "loading" }));
+      gitCommitFiles(projectPath, openCommit)
+        .then((files) => setCommitFiles((prev) => ({ ...prev, [openCommit]: files })))
+        .catch(() => setCommitFiles((prev) => ({ ...prev, [openCommit]: "error" })));
+    }
+    if (commitStats[openCommit] === undefined) {
+      setCommitStats((prev) => ({ ...prev, [openCommit]: "loading" }));
+      gitCommitStats(projectPath, openCommit)
+        .then((stat) => setCommitStats((prev) => ({ ...prev, [openCommit]: stat })))
+        .catch(() => setCommitStats((prev) => ({ ...prev, [openCommit]: "error" })));
+    }
+  }, [openCommit, commitFiles, commitStats, projectPath, isGit]);
 
   // 切换项目时重置面板状态
   useEffect(() => {
@@ -590,6 +626,7 @@ export const GitPanel = memo(function GitPanel({
     setRemotes(null);
     setOpenCommit(null);
     setCommitFiles({});
+    setCommitStats({});
     if (isGit) {
       void loadStatus();
       void loadLogs();
@@ -1250,8 +1287,9 @@ export const GitPanel = memo(function GitPanel({
               placeholder={t("git.commitPlaceholder", { branch: status?.branch ?? "main" })}
               value={commitMsg}
               onChange={(e) => {
+                // 增高交给下面依赖 commitMsg 的 useEffect：这里再量一次 scrollHeight
+                // 等于每键多做一次强制同步布局，纯属白花时间
                 setCommitMsg(e.target.value);
-                autoGrowMessage();
               }}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") void doCommit();
@@ -1479,7 +1517,7 @@ export const GitPanel = memo(function GitPanel({
             <span className="gv-group">{t("git.recent")}</span>
           </div>
           <Collapse open={groupOpen("log")}>
-          <div className="gv-log-body" style={{ height: logHeight }}>
+          <div className="gv-log-body" ref={logBodyRef} style={{ height: logHeight }}>
           {logs.length === 0 ? (
             <div className="sidebar-hint">{t("git.noCommits")}</div>
           ) : (
@@ -1529,9 +1567,18 @@ export const GitPanel = memo(function GitPanel({
                       </div>
                       {body && <div className="git-commit-body">{body}</div>}
                       <div className="git-commit-summary">
-                        <span>{t("git.commitChanged", { n: l.changed_files })}</span>
-                        <span className="git-stat-add">+{l.additions}</span>
-                        <span className="git-stat-del">−{l.deletions}</span>
+                        {(() => {
+                          const stat = commitStats[l.id];
+                          if (!stat || stat === "loading") return <span className="git-commit-stat-loading">…</span>;
+                          if (stat === "error") return <span>{t("git.commitStatFailed")}</span>;
+                          return (
+                            <>
+                              <span>{t("git.commitChanged", { n: stat.changed_files })}</span>
+                              <span className="git-stat-add">+{stat.additions}</span>
+                              <span className="git-stat-del">−{stat.deletions}</span>
+                            </>
+                          );
+                        })()}
                         <button
                           className="git-hash-copy"
                           title={t("git.copyHash")}

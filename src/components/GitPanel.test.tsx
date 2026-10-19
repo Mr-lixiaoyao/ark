@@ -19,6 +19,7 @@ vi.mock("../api", () => ({
   gitUnstage: vi.fn(),
   gitDiscard: vi.fn(),
   gitCommitFiles: vi.fn(),
+  gitCommitStats: vi.fn(),
   gitRemotes: vi.fn(),
   gitAddRemote: vi.fn(),
   gitRemoveRemote: vi.fn(),

@@ -53,8 +53,10 @@ export function CommandPalette({ open, commands, onClose }: Props) {
 
   if (!open) return null;
 
-  const runSelected = () => {
-    const cmd = filtered[selected];
+  // 键盘回车执行高亮项，鼠标点击必须执行被点的那一项——以前两者共用
+  // runSelected（读 filtered[selected]），点击时虽然 onMouseEnter 已经把高亮挪过去，
+  // 但只要指针从未进入该行（键盘滚动后直接点、或触摸板点击），执行的就是别的命令
+  const run = (cmd: CommandItem | undefined) => {
     if (!cmd) return;
     onClose();
     cmd.run();
@@ -78,7 +80,7 @@ export function CommandPalette({ open, commands, onClose }: Props) {
           setSelected((s) => Math.max(s - 1, 0));
         } else if (e.key === "Enter") {
           e.preventDefault();
-          runSelected();
+          run(filtered[selected]);
         }
       }}
     >
@@ -107,7 +109,7 @@ export function CommandPalette({ open, commands, onClose }: Props) {
                 type="button"
                 className={`cp-item ${i === selected ? "selected" : ""}`}
                 onMouseEnter={() => setSelected(i)}
-                onClick={runSelected}
+                onClick={() => run(cmd)}
               >
                 <span className="cp-item-icon">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

@@ -14,10 +14,12 @@ vi.mock("../api", () => ({
   logAdd: vi.fn(),
 }));
 
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-
-/** xterm 假件：只保留 TerminalPane 用到的那几个方法（vi.hoisted：mock 工厂会提升） */
-const { FakeTerminal } = vi.hoisted(() => {
+/**
+ * 抓取 `terminal://output` 的监听回调，好模拟「PTY 输出比 xterm 实例先到」。
+ * listen 的回调是组件自己注册的，所以这里必须留出口袋（vi.hoisted：mock 工厂会提升）。
+ */
+const { FakeTerminal, outputHandlers } = vi.hoisted(() => {
+  /** xterm 假件：只保留 TerminalPane 用到的那几个方法 */
   class FakeTerminal {
     static instances: FakeTerminal[] = [];
     element: HTMLElement;
@@ -25,6 +27,8 @@ const { FakeTerminal } = vi.hoisted(() => {
     cols = 80;
     focused = false;
     disposed = false;
+    /** 收到过哪些字符串（用来断言挂载前的输出被回放） */
+    writes: string[] = [];
     constructor(public options: unknown) {
       this.element = document.createElement("div");
       FakeTerminal.instances.push(this);
@@ -39,6 +43,9 @@ const { FakeTerminal } = vi.hoisted(() => {
     focus() {
       this.focused = true;
     }
+    write(data: string) {
+      this.writes.push(data);
+    }
     dispose() {
       this.disposed = true;
     }
@@ -46,8 +53,20 @@ const { FakeTerminal } = vi.hoisted(() => {
       return null;
     }
   }
-  return { FakeTerminal };
+  return { FakeTerminal, outputHandlers: new Map<string, (e: unknown) => void>() };
 });
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (event: string, cb: (e: unknown) => void) => {
+    outputHandlers.set(event, cb);
+    return () => outputHandlers.delete(event);
+  }),
+}));
+
+/** 往组件注册的真实监听回调里塞一条 PTY 输出 */
+function emitOutput(id: number, data: string) {
+  outputHandlers.get("terminal://output")?.({ payload: { id, data } });
+}
 vi.mock("@xterm/xterm", () => ({ Terminal: FakeTerminal }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
 
@@ -378,5 +397,57 @@ describe("TerminalPane 多格布局", () => {
     });
     await flush();
     expect(tb.current!.activeId).toBe(first);
+  });
+
+  it("PTY 输出比 xterm 实例先到：先缓存，挂载后回放（新终端首屏不能空白）", async () => {
+    // 第一个会话先正常建好
+    const tb = await mount();
+    expect(FakeTerminal.instances).toHaveLength(1);
+    // 第二个会话的 terminalOpen 先挂起，好在「已返回 id 但还没 commit」的窗口里塞输出
+    let resolveOpen: ((id: number) => void) | null = null;
+    vi.mocked(terminalOpen).mockImplementationOnce(
+      () => new Promise<number>((res) => { resolveOpen = res; }),
+    );
+    await act(async () => {
+      tb.current!.newTerminal();
+    });
+    await flush();
+    expect(FakeTerminal.instances).toHaveLength(1); // 还没挂上
+
+    // shell 已经把这句推过来了：此时 handlesRef 里没有该 id
+    await act(async () => {
+      emitOutput(2, "last login: today\r\n");
+      emitOutput(2, "$ ");
+    });
+    await act(async () => {
+      resolveOpen!(2);
+    });
+    await flush();
+
+    expect(FakeTerminal.instances).toHaveLength(2);
+    // 挂载前的输出按序回放（拼成一次写入：内容与分块无关，顺序必须保住）
+    expect(FakeTerminal.instances[1].writes.join("")).toBe("last login: today\r\n$ ");
+    // 已挂上的会话照旧直写
+    await act(async () => {
+      emitOutput(2, "ls\r\n");
+    });
+    expect(FakeTerminal.instances[1].writes[FakeTerminal.instances[1].writes.length - 1]).toBe("ls\r\n");
+  });
+
+  it("关掉会话后缓存一并清掉（别把死会话的输出回放到复用的 id 上）", async () => {
+    const tb = await mount();
+    const id = tb.current!.sessions[0].id;
+    await act(async () => {
+      tb.current!.kill(id);
+    });
+    await flush();
+    // 关闭后到达的残包只进缓存、不炸；再开新会话（id 递增）不会吃到旧数据
+    await act(async () => {
+      emitOutput(id, "stale");
+      tb.current!.newTerminal();
+    });
+    await flush();
+    const inst = FakeTerminal.instances[FakeTerminal.instances.length - 1];
+    expect(inst.writes).toEqual([]);
   });
 });

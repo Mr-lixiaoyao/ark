@@ -34,10 +34,18 @@ import {
   type SplitDir,
 } from "../terminal-layout";
 
-export interface SessionInfo {
-  id: number;
-  dir: string;
-}
+import { baseName, type SessionInfo, type TermToolbar } from "../terminal-pane-types";
+
+export type { SessionInfo, TermToolbar } from "../terminal-pane-types";
+export { baseName };
+
+/**
+ * 「会话已建、xterm 还没挂上」这段窗口里最多缓存多少输出。
+ * 正常情况只需几十毫秒的量（一个提示符 + 可能一条 banner）；上限只是防止
+ * 异常场景（前端卡住 / 挂载一直失败）下无限吃内存。
+ */
+const PENDING_CHUNKS_MAX = 512;
+const PENDING_CHARS_MAX = 256 * 1024;
 
 /** 一个「格」：持有一个或多个终端会话，同一时刻只显示活动那个 */
 interface PaneInfo {
@@ -46,26 +54,6 @@ interface PaneInfo {
   activeId: number | null;
   /** 一键布局补出来的空白格：即使没有会话也占位 */
   placeholder: boolean;
-}
-
-/** 暴露给面板栏的终端操作（VS Code 式工具条） */
-export interface TermToolbar {
-  sessions: SessionInfo[];
-  activeId: number | null;
-  paneCount: number;
-  newTerminal: () => void;
-  newTerminalInDir: (dir: string) => void;
-  select: (id: number) => void;
-  kill: (id: number) => void;
-  killActive: () => void;
-  killAll: () => void;
-  /** 拆分「聚焦格」（不是全局随便挑两个会话） */
-  split: (dir: SplitDir) => void;
-  applyPreset: (preset: LayoutPreset) => void;
-  /** 在面板栏 chip 上按下就开始拖（拖到格子中间=移入，边缘=在那一侧拆出新格） */
-  startChipDrag: (e: ReactMouseEvent, sessionId: number) => void;
-  /** 判断这次 click 是不是刚拖完的尾巴（是就别再当"点一下切终端"） */
-  dragJustEnded: () => boolean;
 }
 
 interface Props {
@@ -85,6 +73,9 @@ interface TermHandle {
   term: Terminal;
   fit: FitAddon;
   ro: ResizeObserver;
+  /** 上次同步给 PTY 的行列数：容器抖动时不重复 invoke */
+  lastRows: number;
+  lastCols: number;
   /** 解绑输入法的 composition 监听（textarea 随 term.dispose 一起销毁，这里只是显式收尾） */
   detachIme: () => void;
 }
@@ -99,12 +90,6 @@ interface SashDrag {
   containerPx: number;
   slotA: HTMLElement;
   slotB: HTMLElement;
-}
-
-export function baseName(dir: string): string {
-  const trimmed = dir.replace(/\/+$/, "");
-  const parts = trimmed.split("/");
-  return parts[parts.length - 1] || trimmed || "/";
 }
 
 export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLastSessionClosed }: Props) {
@@ -157,6 +142,15 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
   const nextPaneId = useCallback(() => `p${paneSeq.current++}`, []);
   const handlesRef = useRef<Map<number, TermHandle>>(new Map());
   const hostRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  /**
+   * 「会话已建、xterm 还没挂上」这段窗口里到达的输出。
+   *
+   * `terminalOpen` 返回时 shell 已经在跑了，banner 和提示符往往在 React commit
+   * 之前就推过来；旧实现直接 `handlesRef.get(id)?.term.write(...)`，handle 为
+   * undefined 就整块丢掉——新终端首屏空白，用户以为终端没起来。这里按会话缓存，
+   * 由 attachHost 建好实例后按序回放。上限防止异常情况下无限增长。
+   */
+  const pendingOutputRef = useRef<Map<number, { chunks: string[]; chars: number }>>(new Map());
   /**
    * 正在建的会话（按目标格去重）。只挡同一格的重复请求——例如面板展开的自动建
    * 与同帧的 openSignal 撞车；不能做全局互斥，否则一键四格连开 3 个终端会被自己挡住。
@@ -218,6 +212,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       }
       handlesRef.current.delete(id);
       hostRefs.current.delete(id);
+      pendingOutputRef.current.delete(id);
       applySessions((prev) => prev.filter((s) => s.id !== id));
 
       const pane = panesRef.current.find((p) => p.sessionIds.includes(id));
@@ -535,6 +530,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         h.term.dispose();
       }
       handlesRef.current.delete(s.id);
+      pendingOutputRef.current.delete(s.id);
     }
     applySessions(() => []);
     const fresh = nextPaneId();
@@ -620,8 +616,25 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
   /// 全局输出监听（按 id 分发）+ 卸载清理
   useEffect(() => {
     const unlisten = listen<{ id: number; data: string }>("terminal://output", (e) => {
-      handlesRef.current.get(e.payload.id)?.term.write(e.payload.data);
+      const { id, data } = e.payload;
+      const h = handlesRef.current.get(id);
+      if (h) {
+        h.term.write(data);
+        return;
+      }
+      // 还没挂上（terminalOpen 刚返回、React 尚未 commit）：先攒着，
+      // 由 attachHost 建好实例后回放——否则新终端首屏是空的
+      const queue = pendingOutputRef.current.get(id) ?? { chunks: [], chars: 0 };
+      queue.chunks.push(data);
+      queue.chars += data.length;
+      // 超限时从最旧的开始丢：丢弃窗口只可能发生在异常场景里，此时保留最近的
+      // 提示符比保留古老的 banner 更有用
+      while (queue.chunks.length > 1 && (queue.chunks.length > PENDING_CHUNKS_MAX || queue.chars > PENDING_CHARS_MAX)) {
+        queue.chars -= queue.chunks.shift()!.length;
+      }
+      pendingOutputRef.current.set(id, queue);
     });
+
     return () => {
       void unlisten.then((fn) => fn());
       // 卸载时可能正拖着一个会话：不摘监听，松手会落在已经拆掉的组件上
@@ -636,6 +649,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       }
       handlesRef.current.clear();
       hostRefs.current.clear();
+      pendingOutputRef.current.clear();
     };
   }, []);
 
@@ -654,10 +668,15 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         requestAnimationFrame(() => {
           try {
             fitTerminal(existing.term, existing.fit, node);
-            void terminalResize(id, existing.term.rows, existing.term.cols);
           } catch {
             /* 容器还没布局完 */
+            return;
           }
+          // 换格/重排后行列可能没变：不必为此再发一次 IPC
+          if (existing.term.rows === existing.lastRows && existing.term.cols === existing.lastCols) return;
+          existing.lastRows = existing.term.rows;
+          existing.lastCols = existing.term.cols;
+          void terminalResize(id, existing.term.rows, existing.term.cols);
         });
         return;
       }
@@ -711,20 +730,37 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       textarea?.addEventListener("compositionend", ime.onCompositionEnd);
       term.attachCustomKeyEventHandler((e) => ime.shouldHandle(e));
 
-      const ro = new ResizeObserver(() => {
+      // 一个格一次容器变化 = 一次 fit + 一次 IPC。拖分隔条时 ResizeObserver 会按
+      // 帧连发（4 格就是每秒上百次 invoke，Rust 那边还要抢全局 sessions 锁做 ioctl），
+      // 所以这里合帧到 rAF，并且行列没变就什么都不发。
+      let pendingFrame = 0;
+      const sync = () => {
+        pendingFrame = 0;
+        const h = handlesRef.current.get(id);
+        if (!h) return;
         try {
           fitTerminal(term, fit, node);
-          void terminalResize(id, term.rows, term.cols);
         } catch {
-          /* 忽略隐藏时的 fit 失败 */
+          return; // 容器暂不可见（折叠/切走），下次容器变化再算
         }
+        if (term.rows === h.lastRows && term.cols === h.lastCols) return;
+        h.lastRows = term.rows;
+        h.lastCols = term.cols;
+        void terminalResize(id, term.rows, term.cols);
+      };
+      const ro = new ResizeObserver(() => {
+        if (pendingFrame !== 0) return;
+        pendingFrame = requestAnimationFrame(sync);
       });
       ro.observe(node);
       handlesRef.current.set(id, {
         term,
         fit,
         ro,
+        lastRows: term.rows,
+        lastCols: term.cols,
         detachIme: () => {
+          if (pendingFrame !== 0) cancelAnimationFrame(pendingFrame);
           textarea?.removeEventListener("compositionstart", ime.onCompositionStart);
           textarea?.removeEventListener("compositionend", ime.onCompositionEnd);
         },
@@ -732,6 +768,12 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       // 新会话挂载即聚焦（只有落在聚焦格里才抢焦点，别把用户正在输入的终端抢走）
       const pane = panesRef.current.find((p) => p.sessionIds.includes(id));
       if (!pane || pane.id === focusedPaneIdRef.current) term.focus();
+      // 回放挂载前攒下的输出（terminalOpen 返回与本次 commit 之间 shell 已经打印的）
+      const buffered = pendingOutputRef.current.get(id);
+      if (buffered) {
+        pendingOutputRef.current.delete(id);
+        if (buffered.chunks.length > 0) term.write(buffered.chunks.join(""));
+      }
     },
     [],
   );

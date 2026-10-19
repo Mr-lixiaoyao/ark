@@ -447,26 +447,50 @@ fn start_session(state: &LspState, root: &str, language: &str) -> Result<Arc<Lsp
 
 #[tauri::command]
 pub async fn lsp_detect(state: State<'_, LspState>) -> Result<Vec<LspServerInfo>, String> {
-    let running = state.sessions.lock().map_err(|_| "LSP 状态锁异常")?;
-    Ok(SPECS
-        .iter()
-        .map(|spec| {
-            let installed = resolve_command(spec);
-            let active = running.values().find(|s| s.server_id == spec.id);
-            LspServerInfo {
-                id: spec.id.to_string(),
-                name: spec.name.to_string(),
-                languages: spec.languages.iter().map(|x| (*x).to_string()).collect(),
-                installed: installed.is_some(),
-                path: installed.map(|x| x.0.to_string_lossy().into_owned()),
-                running: active.is_some(),
-                root: active.map(|s| s.root.clone()),
-                status: active
-                    .and_then(|s| s.status.lock().ok().map(|x| x.clone()))
-                    .unwrap_or_else(|| "stopped".to_string()),
-            }
-        })
-        .collect())
+    // 先把会话快照搬出锁，再去碰磁盘。`resolve_command` 会沿 PATH 逐个 `is_file()`
+    // （6 个 spec × 十来条候选路径），网络盘/冷缓存上这轮 stat 能到几十毫秒；
+    // 持着 sessions 锁做它会把其它 LSP 命令（通知、诊断拉取）一起堵住。
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        type SessionSnapshot = (String, String, String);
+        let running: Vec<SessionSnapshot> = match state.sessions.lock() {
+            Ok(guard) => guard
+                .values()
+                .map(|s| {
+                    (
+                        s.server_id.clone(),
+                        s.root.clone(),
+                        s.status
+                            .lock()
+                            .map(|x| x.clone())
+                            .unwrap_or_else(|_| "stopped".to_string()),
+                    )
+                })
+                .collect(),
+            Err(_) => return Err("LSP 状态锁异常".to_string()),
+        };
+        Ok(SPECS
+            .iter()
+            .map(|spec| {
+                let installed = resolve_command(spec);
+                let active = running.iter().find(|(id, _, _)| id == spec.id);
+                LspServerInfo {
+                    id: spec.id.to_string(),
+                    name: spec.name.to_string(),
+                    languages: spec.languages.iter().map(|x| (*x).to_string()).collect(),
+                    installed: installed.is_some(),
+                    path: installed.map(|x| x.0.to_string_lossy().into_owned()),
+                    running: active.is_some(),
+                    root: active.map(|(_, root, _)| root.clone()),
+                    status: active
+                        .map(|(_, _, status)| status.clone())
+                        .unwrap_or_else(|| "stopped".to_string()),
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

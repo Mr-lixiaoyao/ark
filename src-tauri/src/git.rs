@@ -11,6 +11,35 @@ use serde::Serialize;
 // M1：徽标读取
 // =====================================================================
 
+/// 统一的 status 选项。
+/// 关键点是 `update_index(true)`：libgit2 默认不回写 stat 缓存，于是「内容没变
+/// 但 mtime 变了」的文件每次都要重新做一次内容哈希——track 了大体积资源的仓库
+/// （实测一个 148MB 字体的项目）单次 status 要 0.33s，而 CLI 写过 index 后只要
+/// 0.01s。用户在终端跑 git 没事、在 Ark 里什么都慢，差的就是这一行。
+/// 注意：与 `no_refresh(true)` 互斥（同开会 GIT_ERROR_INVALID），别一起加。
+fn status_options(update_index: bool) -> git2::StatusOptions {
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true);
+    // 递归展开未跟踪目录：否则整个目录（如 node_modules/）会作为单一条目
+    // 出现在变更列表里，变成一坨"文件夹"且无法逐文件查看/提交
+    opts.recurse_untracked_dirs(true);
+    opts.update_index(update_index);
+    opts
+}
+
+/// 跑一次 status。回写 stat 缓存是优化，但 `update_index` 写索引失败会让整个
+/// 调用报错——只读工作区、网络盘、索引被别的进程锁住时不该连带看不到变更，
+/// 所以写索引失败后退回不回写的模式再试一次。
+fn repo_statuses(repo: &Repository) -> Result<git2::Statuses<'_>, git2::Error> {
+    match repo.statuses(Some(&mut status_options(true))) {
+        Ok(statuses) => Ok(statuses),
+        Err(err) => match repo.statuses(Some(&mut status_options(false))) {
+            Ok(statuses) => Ok(statuses),
+            Err(_) => Err(err),
+        },
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct GitInfo {
     pub is_git: bool,
@@ -36,10 +65,7 @@ pub fn git_info(path: &str) -> GitInfo {
         .ok()
         .and_then(|head| head.shorthand().map(|s| s.to_string()));
 
-    let mut opts = git2::StatusOptions::new();
-    opts.include_untracked(true);
-    opts.recurse_untracked_dirs(true);
-    let dirty_count = match repo.statuses(Some(&mut opts)) {
+    let dirty_count = match repo_statuses(&repo) {
         Ok(statuses) => statuses.len(),
         Err(_) => 0,
     };
@@ -238,12 +264,7 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
             .is_some()
     });
 
-    let mut opts = git2::StatusOptions::new();
-    opts.include_untracked(true);
-    // 递归展开未跟踪目录：否则整个目录（如 node_modules/）会作为单一条目
-    // 出现在变更列表里，变成一坨"文件夹"且无法逐文件查看/提交
-    opts.recurse_untracked_dirs(true);
-    let statuses = repo.statuses(Some(&mut opts)).map_err(|e| e.to_string())?;
+    let statuses = repo_statuses(&repo).map_err(|e| e.to_string())?;
 
     let mut files = Vec::new();
     let mut conflicts = 0;
@@ -317,10 +338,7 @@ pub fn status_map(root: &str) -> HashMap<String, String> {
     if workdir.to_string_lossy() != Path::new(root).to_string_lossy() {
         return map;
     }
-    let mut opts = git2::StatusOptions::new();
-    opts.include_untracked(true);
-    opts.recurse_untracked_dirs(true);
-    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
+    let Ok(statuses) = repo_statuses(&repo) else {
         return map;
     };
     for s in statuses.iter() {
@@ -341,13 +359,18 @@ pub fn status_map(root: &str) -> HashMap<String, String> {
 }
 
 /// 文件在 HEAD 中的内容（diff 的 original 侧；新文件返回 None）
+/// blob 过大就不取内容：这个函数的返回值会整份经 IPC 传回前端做并排 diff
+/// （`read_file` 有 2MB 上限，这里不设限的话大文件会让半边有内容半边报错，
+/// 还会把几百 MB 的字符串塞进 IPC）。与 read_file 的上限保持一致
+const MAX_HEAD_BLOB_BYTES: usize = 2 * 1024 * 1024;
+
 pub fn file_at_head(path: &str, file: &str) -> Option<String> {
     let repo = Repository::discover(path).ok()?;
     let head = repo.head().ok()?;
     let tree = head.peel_to_tree().ok()?;
     let entry = tree.get_path(Path::new(file)).ok()?;
     let blob = repo.find_blob(entry.id()).ok()?;
-    if blob.is_binary() {
+    if blob.is_binary() || blob.content().len() > MAX_HEAD_BLOB_BYTES {
         return None;
     }
     Some(String::from_utf8_lossy(blob.content()).into_owned())
@@ -462,6 +485,13 @@ pub struct GitLogEntry {
     pub time: i64,
     pub parents: Vec<String>,
     pub refs: Vec<GitRefLabel>,
+}
+
+/// 单个提交的改动统计：列表页不算，展开时才查。
+/// 在 revwalk 里给每个提交现算 tree-diff 是 O(limit × 改动量)——1734 文件的仓库
+/// 取 60 条实测 1.11s（`git log -60 --oneline` 只要 0.01s），面板一打开就整块卡住。
+#[derive(Serialize, Clone, Debug)]
+pub struct GitCommitStat {
     pub changed_files: usize,
     pub additions: usize,
     pub deletions: usize,
@@ -522,12 +552,6 @@ pub fn git_log(path: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
         let Ok(oid) = oid else { continue };
         let Ok(commit) = repo.find_commit(oid) else { continue };
         let author = commit.author();
-        let parent_tree = commit.parent(0).and_then(|parent| parent.tree()).ok();
-        let stats = commit
-            .tree()
-            .ok()
-            .and_then(|tree| repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None).ok())
-            .and_then(|diff| diff.stats().ok());
         out.push(GitLogEntry {
             id: oid.to_string(),
             short_id: oid.to_string().chars().take(7).collect(),
@@ -536,12 +560,28 @@ pub fn git_log(path: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
             time: author.when().seconds(),
             parents: commit.parent_ids().map(|parent| parent.to_string()).collect(),
             refs: refs_by_commit.remove(&oid).unwrap_or_default(),
-            changed_files: stats.as_ref().map(|value| value.files_changed()).unwrap_or(0),
-            additions: stats.as_ref().map(|value| value.insertions()).unwrap_or(0),
-            deletions: stats.as_ref().map(|value| value.deletions()).unwrap_or(0),
         });
     }
     Ok(out)
+}
+
+/// 单个提交的改动统计（面板里展开某条提交时才调用，与 commit_files 同源）
+pub fn commit_stats(path: &str, id: &str) -> Result<GitCommitStat, String> {
+    let repo = open(path)?;
+    let obj = repo.revparse_single(id).map_err(|e| e.to_string())?;
+    let commit = obj.peel_to_commit().map_err(|e| e.to_string())?;
+    let tree = commit.tree().map_err(|e| e.to_string())?;
+    let parent_tree = commit.parent(0).and_then(|p| p.tree()).ok();
+    let stats = repo
+        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+        .map_err(|e| e.to_string())?
+        .stats()
+        .map_err(|e| e.to_string())?;
+    Ok(GitCommitStat {
+        changed_files: stats.files_changed(),
+        additions: stats.insertions(),
+        deletions: stats.deletions(),
+    })
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -782,25 +822,16 @@ fn read_pipe<R: Read>(mut r: R) -> Vec<u8> {
 }
 
 /// 普通 git CLI（本地读/写，无超时）
+/// 本地 git 命令的超时上限。不设超时的 `output()` 会一直等下去：`git commit` 要跑
+/// hooks，`git merge`/`cherry-pick` 可能拉起外部合并工具，一旦卡住就是「点完按钮
+/// 永远转圈、其余操作全被这一条 IPC 拖住」。正常本地操作是几十毫秒，60s 足够宽裕
+const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn git_cli(path: &str, args: &[&str]) -> Result<String, String> {
-    let out = git_cmd(path, args)
-        .output()
-        .map_err(|e| format!("无法执行 git：{e}"))?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-    .trim()
-    .to_string();
-    if out.status.success() {
-        Ok(text)
-    } else {
-        Err(text)
-    }
+    git_cli_timeout(path, args, LOCAL_GIT_TIMEOUT)
 }
 
-/// 带超时的 git CLI：网络操作（push/pull/fetch）用，SSH 挂起时到点 kill 并报错
+/// 带超时的 git CLI：SSH 挂起时到点 kill 整组子进程并报错
 fn git_cli_timeout(path: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = git_cmd(path, args);
     // 网络操作注入系统代理（GUI 应用不继承 shell 代理变量）
@@ -821,6 +852,7 @@ fn git_cli_timeout(path: &str, args: &[&str], timeout: Duration) -> Result<Strin
     let err_t = std::thread::spawn(move || read_pipe(stderr));
 
     let deadline = Instant::now() + timeout;
+    let mut poll_ms: u64 = 1;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -836,7 +868,12 @@ fn git_cli_timeout(path: &str, args: &[&str], timeout: Duration) -> Result<Strin
                 let _ = err_t.join();
                 return Err(format!("git 操作超时（超过 {} 秒已中止）", timeout.as_secs()));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            // 退避轮询：本地命令几十毫秒就结束，固定 100ms 会让每次提交/暂存都白等
+            // 半拍；网络操作则很快退到 20ms 一探，对 CPU 无感
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(20);
+            }
             Err(e) => return Err(format!("git 进程异常：{e}")),
         }
     };
@@ -1263,6 +1300,7 @@ fn ensure_integrate_ready(path: &str, branch: &str) -> Result<(), String> {
     if repo.find_branch(branch, BranchType::Local).is_err() {
         return Err(format!("本地分支不存在：{branch}"));
     }
+    // 只需要「有没有脏文件」，不递归未跟踪目录也不用回写 stat 缓存
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true);
     let dirty = repo.statuses(Some(&mut opts)).map_err(|e| e.to_string())?.iter().count();
@@ -1367,6 +1405,13 @@ pub async fn git_file_at_head_cmd(path: String, file: String) -> Result<Option<S
 #[tauri::command]
 pub async fn git_log_cmd(path: String, limit: Option<usize>) -> Result<Vec<GitLogEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || git_log(&path, limit.unwrap_or(30)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_commit_stats_cmd(path: String, id: String) -> Result<GitCommitStat, String> {
+    tauri::async_runtime::spawn_blocking(move || commit_stats(&path, &id))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1683,7 +1728,10 @@ mod tests {
         assert_eq!(log[0].message, "init");
         assert_eq!(log[0].id.len(), 40);
         assert!(log[0].parents.is_empty());
-        assert_eq!(log[0].changed_files, 1);
+        // 统计不再随列表返回（列表页不算 diff），单独查
+        let stats = commit_stats(&dir, &log[0].id).unwrap();
+        assert_eq!(stats.changed_files, 1);
+        assert_eq!(stats.additions, 1);
         assert!(log[0].refs.iter().any(|label| label.kind == "head"));
         let branches = git_branches(&dir).unwrap();
         assert_eq!(branches.len(), 1);

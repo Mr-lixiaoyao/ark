@@ -6,6 +6,17 @@ const listeners = new Set<() => void>();
 let mode: LspMode = "balanced";
 const SUPPORTED = new Set(["java", "kotlin", "python", "go", "rust", "c", "cpp"]);
 
+// lsp-client 静态依赖 monaco（构建产物里 definition-model 一个 chunk 就有 3.9MB raw）。
+// 启动时无条件 import 它等于每次开应用都把整块编辑器内核拖下来，所以 App 里的
+// 维护性副作用（空闲清理、切项目停会话）要先问一句"到底加载过没有"。
+let clientLoaded = false;
+export function markLspClientLoaded(): void {
+  clientLoaded = true;
+}
+export function isLspClientLoaded(): boolean {
+  return clientLoaded;
+}
+
 function key(root: string, language: string): string {
   return `${root}\0${language}`;
 }

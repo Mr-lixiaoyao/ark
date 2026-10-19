@@ -12,6 +12,8 @@ const DICT: Record<string, Entry> = {
   "nav.settings": { zh: "设置", en: "Settings" },
   "nav.collapse": { zh: "折叠侧栏（⌘B）", en: "Collapse sidebar (⌘B)" },
   "nav.expand": { zh: "展开侧栏（⌘B）", en: "Expand sidebar (⌘B)" },
+  "cmd.collapseSidebar": { zh: "折叠侧栏（⌘B）", en: "Collapse Sidebar (⌘B)" },
+  "cmd.expandSidebar": { zh: "展开侧栏（⌘B）", en: "Expand Sidebar (⌘B)" },
   "nav.checkRemotes": { zh: "检查所有项目的远程更新", en: "Check all projects for remote updates" },
   "nav.explorerHint": { zh: "浏览与编辑文件", en: "Browse and edit files" },
   "nav.gitHint": { zh: "查看与提交变更", en: "View and commit changes" },
@@ -89,6 +91,7 @@ const DICT: Record<string, Entry> = {
   "tb.noResults": { zh: "无匹配文件或内容", en: "No matching files or contents" },
   "tb.searching": { zh: "正在搜索文件名和内容…", en: "Searching filenames and contents…" },
   "tb.togglePanel": { zh: "切换面板（⌘J）", en: "Toggle Panel (⌘J)" },
+  "tb.toggleSidebar": { zh: "切换侧栏（⌘B）", en: "Toggle Sidebar (⌘B)" },
 
   // ===== 终端 =====
   "term.tabTitle": { zh: "点击切换 · × 关闭", en: "Click to switch · × to close" },
@@ -307,6 +310,7 @@ const DICT: Record<string, Entry> = {
   "git.commitLoadFail": { zh: "文件列表加载失败", en: "Failed to load changed files" },
   "git.commitNoFiles": { zh: "该提交没有修改文件", en: "No files changed in this commit" },
   "git.commitChanged": { zh: "已更改 {n} 个文件", en: "{n} files changed" },
+  "git.commitStatFailed": { zh: "改动统计不可用", en: "Stats unavailable" },
   "git.copyHash": { zh: "复制完整提交哈希", en: "Copy full commit hash" },
   "git.hashCopied": { zh: "已复制提交哈希", en: "Commit hash copied" },
   "git.mergeCommit": { zh: "合并", en: "merge" },

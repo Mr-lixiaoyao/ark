@@ -95,18 +95,77 @@ struct StatusEntry {
 /// 按仓库根缓存的 git 状态着色图（支持一个项目内含多个 git 仓库，各自一份缓存）
 static STATUS_CACHE: OnceLock<Mutex<HashMap<PathBuf, StatusEntry>>> = OnceLock::new();
 
-/// 带 TTL 的 git 状态着色缓存（按仓库根分桶）；force 时跳过缓存重新全仓扫描
-fn status_map_cached(root: &Path, force: bool) -> std::sync::Arc<HashMap<String, String>> {
-    let mut map_guard = STATUS_CACHE.get_or_init(Default::default).lock().unwrap();
-    if !force {
-        if let Some(e) = map_guard.get(root) {
-            if e.at.elapsed() < STATUS_CACHE_TTL {
-                return e.map.clone();
-            }
+/// 扫描完成的通知闸门：bool 表示该仓库是否正在扫描
+type ScanGate = std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>;
+static SCAN_GATES: OnceLock<Mutex<HashMap<PathBuf, ScanGate>>> = OnceLock::new();
+
+/// 扫描结束时复位闸门。用 Drop 而不是顺序代码，是为了扫描中途 panic 时不把
+/// 同仓库的其他等待者永久挂住。
+///
+/// 注意**不能**在这里把闸门从 `SCAN_GATES` 里删掉：等待者手里握着的是同一个
+/// `Arc`，删掉之后新来的线程会建一把新闸门、和刚被唤醒的那个等待者同时开跑，
+/// 单飞就失效了。仓库根数量有限，条目留着不占什么。
+struct ScanGuard {
+    gate: ScanGate,
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.gate.0.lock() {
+            *running = false;
         }
+        self.gate.1.notify_all();
     }
+}
+
+/// 带 TTL 的 git 状态着色缓存（按仓库根分桶）；force 时跳过缓存重新全仓扫描。
+///
+/// 两条纪律：
+/// 1. **扫描必须在锁外做**。一次全仓 git status 在大仓库上要几百毫秒到数秒，
+///    以前整段都在 `STATUS_CACHE` 的全局 Mutex 里，于是「文件树刷新 / 目录展开 /
+///    多窗口」这些调用全排成一队串行——一个项目的卡顿会传染给所有窗口。
+/// 2. **同一仓库同时只允许一个扫描（单飞）**。只把扫描挪出锁还不够：同一仓库的
+///    几个目录并发刷新会各自 miss 缓存、同时开跑同一次全仓 status，既白烧 CPU
+///    又会在 `.git/index` 上互相打架（update_index 写锁冲突）。
+fn status_map_cached(root: &Path, force: bool) -> std::sync::Arc<HashMap<String, String>> {
+    // 记下「什么时候开始要这份数据」：等锁期间若有别人刚扫完，凡是在这之后
+    // 完成的快照都不比我们自己扫出来的旧，可以直接用
+    let asked_at = Instant::now();
+    if let Some(hit) = cached_status(root, force, None) {
+        return hit;
+    }
+
+    // 单飞等待：同一仓库已有扫描在跑就等它结束（不同仓库互不阻塞）
+    let gate: ScanGate = {
+        let mut gates = SCAN_GATES.get_or_init(Default::default).lock().unwrap();
+        gates
+            .entry(root.to_path_buf())
+            .or_insert_with(|| std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new())))
+            .clone()
+    };
+    {
+        let mut running = gate.0.lock().unwrap();
+        while *running {
+            running = gate.1.wait(running).unwrap();
+        }
+        *running = true;
+    }
+    let _guard = ScanGuard {
+        gate: gate.clone(),
+    };
+    // 等锁期间别人可能刚扫完：非 force 的直接吃这份结果（TTL 内），force 的只认
+    // 「快照时间不早于本次请求时刻」——否则 git 操作后的强刷会拿到操作前的旧快照，
+    // 表现得像「提交完了树还是脏的」，而且这份旧快照还会一直留在缓存里等 TTL 过期
+    if !force {
+        if let Some(hit) = cached_status(root, false, None) {
+            return hit;
+        }
+    } else if let Some(hit) = cached_status(root, true, Some(asked_at)) {
+        return hit;
+    }
+
     let map = std::sync::Arc::new(crate::git::status_map(root.to_string_lossy().as_ref()));
-    map_guard.insert(
+    STATUS_CACHE.get_or_init(Default::default).lock().unwrap().insert(
         root.to_path_buf(),
         StatusEntry {
             at: Instant::now(),
@@ -114,6 +173,24 @@ fn status_map_cached(root: &Path, force: bool) -> std::sync::Arc<HashMap<String,
         },
     );
     map
+}
+
+/// 缓存命中。`force` 时不看 TTL；`not_before` 要求快照不早于该时刻（force 专用）
+fn cached_status(
+    root: &Path,
+    force: bool,
+    not_before: Option<Instant>,
+) -> Option<std::sync::Arc<HashMap<String, String>>> {
+    if force && not_before.is_none() {
+        return None;
+    }
+    let guard = STATUS_CACHE.get_or_init(Default::default).lock().unwrap();
+    let entry = guard.get(root)?;
+    let fresh = match not_before {
+        Some(at) => entry.at >= at,
+        None => entry.at.elapsed() < STATUS_CACHE_TTL,
+    };
+    fresh.then(|| entry.map.clone())
 }
 
 /// 目录 → 仓库根（git 状态着色路径基准）；非 git 目录返回 None
@@ -302,7 +379,7 @@ pub struct DirListing {
 ///   「跳过缓存」），所以这里按仓库根去重，每个仓库最多失效一次；
 /// · 目录在两次事件之间被删掉是常态（重命名/删除），返回 None 让前端剪掉缓存，
 ///   不要整批报错——否则一个消失的目录会让同批其它目录的更新一起丢掉。
-fn list_dirs_inner(paths: Vec<String>) -> Vec<DirListing> {
+fn list_dirs_inner(paths: Vec<String>, force: bool) -> Vec<DirListing> {
     let mut forced: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
@@ -313,8 +390,9 @@ fn list_dirs_inner(paths: Vec<String>) -> Vec<DirListing> {
         }
         let repo_root = repo_workdir(&dir);
         let status_map = match repo_root.as_deref() {
-            // 首次遇到该仓库：跳过缓存拿最新状态；同批后续目录复用这次结果
-            Some(r) => status_map_cached(r, forced.insert(r.to_path_buf())),
+            // 首次遇到该仓库：跳过缓存拿最新状态；同批后续目录复用这次结果。
+            // force=false 时仍按 TTL 吃缓存（增量刷新走这条路，没必要每次全仓重扫）
+            Some(r) => status_map_cached(r, force && forced.insert(r.to_path_buf())),
             None => std::sync::Arc::new(HashMap::new()),
         };
         match list_dir_with_status(&dir, repo_root.as_deref(), &status_map) {
@@ -329,8 +407,9 @@ fn list_dirs_inner(paths: Vec<String>) -> Vec<DirListing> {
 /// 增量刷新入口：一次 IPC 重读若干个已展开的目录（文件树只重读变更所在的目录，
 /// 而不是整棵树）。
 #[tauri::command]
-pub async fn list_dirs(paths: Vec<String>) -> Result<Vec<DirListing>, String> {
-    tauri::async_runtime::spawn_blocking(move || list_dirs_inner(paths))
+pub async fn list_dirs(paths: Vec<String>, force: Option<bool>) -> Result<Vec<DirListing>, String> {
+    let force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || list_dirs_inner(paths, force))
         .await
         .map_err(|e| e.to_string())
 }
@@ -356,8 +435,19 @@ const MAX_GREP_LINE_CHARS: usize = 240;
 /// 同一搜索入口的新请求会使旧扫描尽快退出，避免连续输入时多个全仓扫描叠加。
 static GREP_GENERATIONS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
 
+/// 每个搜索入口最多保留这么多代令牌。令牌以「路径 + scope」为键，用户随手点几个
+/// 不同目录、不同输入框就会各占一条，而旧条目永远不会被回收——一次会话下来
+/// HashMap 只增不减（虽然量级不大，但这是个只写不读的泄漏）
+const MAX_GREP_GENERATIONS: usize = 64;
+
 fn grep_generation(scope: &str, generation: u64) -> Arc<AtomicU64> {
     let mut all = GREP_GENERATIONS.get_or_init(Default::default).lock().unwrap();
+    if !all.contains_key(scope) && all.len() >= MAX_GREP_GENERATIONS {
+        // 正在进行中的扫描各自持有 Arc 克隆，把映射条目删掉不会打断它（只是那条
+        // 扫描失去取消通道，跑完自然结束）；之后同名 scope 再来会重新建令牌。
+        // 与其为了保住取消能力让 HashMap 无限增长，不如在这个上限上直接清空
+        all.clear();
+    }
     let token = all
         .entry(scope.to_string())
         .or_insert_with(|| Arc::new(AtomicU64::new(generation)))
@@ -1131,10 +1221,13 @@ mod tests {
         // 目录项不参与 git 着色
         assert!(nodes.iter().find(|n| n.name == "sub").unwrap().status.is_none());
 
-        let out = list_dirs_inner(vec![
-            src.to_string_lossy().into_owned(),
-            missing.to_string_lossy().into_owned(),
-        ]);
+        let out = list_dirs_inner(
+            vec![
+                src.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+            ],
+            false,
+        );
         assert_eq!(out.len(), 2);
         assert!(out[0].nodes.is_some()); // 结果顺序与请求顺序一致
         assert!(out[1].nodes.is_none());

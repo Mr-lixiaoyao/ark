@@ -46,6 +46,9 @@ import { FileTree } from "./components/FileTree";
 import type { FileTab, Tab } from "./components/EditorArea";
 import { previewKind } from "./components/BinaryPreview";
 import { createDiskRevalidator, staleCandidatePaths } from "./disk-sync";
+import { setCursorStore } from "./cursor-store";
+import { subscribeEvent } from "./event-subscribe";
+import { isLspClientLoaded, setLspMode } from "./lsp-status";
 import { parentDirOf } from "./tree-refresh";
 import { needsRevealFallback } from "./tree-reveal";
 import type { ChangeFileActions } from "./components/GitPanel";
@@ -53,12 +56,18 @@ import type { ChangeFileActions } from "./components/GitPanel";
 const EditorArea = lazy(() =>
   import("./components/EditorArea").then((m) => ({ default: m.EditorArea })),
 );
+// 终端面板同理：xterm + 4 个 addon 打进首屏 chunk 会白白多背 ~200KB（gzip 68KB），
+// 而「用户一开应用就切到终端」是少数路径。面板本身是常驻挂载的，Suspense 只在
+// 首次真正需要渲染时跑一次
+const TerminalPane = lazy(() =>
+  import("./components/TerminalPane").then((m) => ({ default: m.TerminalPane })),
+);
 import { GitPanel } from "./components/GitPanel";
 import { LogView } from "./components/LogView";
 import { SettingsModal, DEFAULT_SETTINGS, type AppSettings } from "./components/SettingsModal";
 import { StatusBar } from "./components/StatusBar";
 import { CheckIcon } from "./components/Chevron";
-import { TerminalPane, baseName, type TermToolbar } from "./components/TerminalPane";
+import { baseName, type TermToolbar } from "./terminal-pane-types";
 import { TitleBar } from "./components/TitleBar";
 import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput";
 import { SearchPane } from "./components/SearchPane";
@@ -126,6 +135,9 @@ type WorkspaceSession = {
 export default function App() {
   const [view, setView] = useState<View>("projects");
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  // sidebarOpen 的同步镜像：toggleSidebar 在事件回调里读它算下一态，
+  // 不能靠先 setSidebarOpen 再读 state（同一轮里还是旧值）
+  const sidebarOpenRef = useRef(true);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   // 项目总览当前查看的项目。单击项目只改变它，不切换实际工作区。
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -148,7 +160,9 @@ export default function App() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   // 活动编辑器光标位置（行/列，1 基），状态栏右下角显示
-  const [cursor, setCursor] = useState<{ line: number; col: number } | null>(null);
+  // 光标位置不走 useState：它每移动一格就变一次，唯一消费者是状态栏。
+  // 存在外部 store 里，由状态栏自己订阅（见 src/cursor-store.ts）
+
   const cursorByTab = useRef(new Map<string, { line: number; col: number }>());
   // 命令面板（⌘⇧P）
   const [commandOpen, setCommandOpen] = useState(false);
@@ -180,6 +194,10 @@ export default function App() {
   // 拖放打开：Finder 拖文件/文件夹进窗口时的全屏提示
   const [dropActive, setDropActive] = useState(false);
   const [terminalSignal, setTerminalSignal] = useState<{ dir: string; n: number } | null>(null);
+  // 终端面板什么时候真正挂载：xterm 是懒加载 chunk（~90KB gzip），首屏挂着它
+  // 等于白拉。一旦用户展开过终端就常驻（切 tab/收起面板都不卸载），
+  // 否则收起面板会把 PTY 会话连同屏幕内容一起丢掉
+  const [terminalMounted, setTerminalMounted] = useState(false);
   const [termTb, setTermTb] = useState<TermToolbar | null>(null);
   const [termMenu, setTermMenu] = useState<"new" | "more" | "layout" | null>(null);
   const [navCan, setNavCan] = useState({ back: false, fwd: false });
@@ -214,13 +232,23 @@ export default function App() {
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
   const lspProjectRef = useRef<string | null>(null);
 
+  // 开关立即生效：模式本身存在 lsp-status（轻量模块）里，lsp-client 只在真有文件
+  // 打开时才会被 EditorArea 拉起来，加载后自己读这个模式。
+  // 已经加载过（用户开过文件）时还要走 configureLspMode：切到 full 要把已打开的
+  // 文档全部起会话、切到 off 要把在跑的会话停掉，光改标志位不够。
   useEffect(() => {
-    void import("./lsp-client").then((lsp) => lsp.configureLspMode(settings.lspMode));
+    setLspMode(settings.lspMode);
+    if (isLspClientLoaded()) {
+      void import("./lsp-client").then((lsp) => lsp.configureLspMode(settings.lspMode));
+    }
   }, [settings.lspMode]);
 
+  // 下面两个是"维护性"副作用，只在 lsp-client 已经加载过时才需要：
+  // 之前无条件 import，等于每次启动都白拉 monaco + definition-model（3.9MB raw）
   useEffect(() => {
     if (settings.lspMode !== "balanced") return;
     const id = setInterval(() => {
+      if (!isLspClientLoaded()) return;
       void import("./lsp-client").then((lsp) => lsp.cleanupIdleLsp());
     }, 60_000);
     return () => clearInterval(id);
@@ -230,7 +258,7 @@ export default function App() {
     const next = selected?.path ?? null;
     const previous = lspProjectRef.current;
     lspProjectRef.current = next;
-    if (previous && previous !== next) {
+    if (previous && previous !== next && isLspClientLoaded()) {
       void import("./lsp-client").then((lsp) => lsp.stopProjectLsp(previous));
     }
   }, [selected?.path]);
@@ -271,6 +299,7 @@ export default function App() {
   // 事件回调里取最新值
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  sidebarOpenRef.current = sidebarOpen;
   const inspectedProjectRef = useRef(inspectedProject);
   inspectedProjectRef.current = inspectedProject;
   const viewRef = useRef(view);
@@ -281,9 +310,11 @@ export default function App() {
   activeTabIdRef.current = activeTabId;
   const termTbRef = useRef<TermToolbar | null>(null);
   const handleCursor = useCallback((pos: { line: number; col: number } | null) => {
-    setCursor(pos);
     const tabId = activeTabIdRef.current;
     if (tabId && pos) cursorByTab.current.set(tabId, pos);
+    // 只推给外部 store（去重也在 store 里做）。以前这里是 setState，等于光标
+    // 每挪一格就重渲染整个 App——文件树、所有编辑格、终端面板都跟着重跑一遍
+    setCursorStore(pos);
   }, []);
 
   const toastSeq = useRef(0);
@@ -313,25 +344,39 @@ export default function App() {
     }
   }, [showError]);
 
+  /// 把一个项目的 git 信息合并进项目列表：字段无变化时保留原对象身份，
+  /// GitPanel/StatusBar 等 memo 子组件才能跳过重渲染。refreshBadge 与
+  /// handleGitChanged 共用（单仓库项目里两边要的是同一份数据，别再扫两遍）。
+  const applyGitInfo = useCallback((path: string, info: GitInfo) => {
+    setProjects((prev) => {
+      // 先找目标再决定要不要造新数组：徽标轮询每 N 秒跑一次，字段没变时
+      // 也返回新数组会让整个 App（含文件树/编辑器槽）白白重渲染一遍。
+      const index = prev.findIndex((p) => p.path === path);
+      if (index < 0) return prev;
+      const target = prev[index];
+      if (
+        target.is_git === info.is_git &&
+        target.branch === info.branch &&
+        target.dirty_count === info.dirty_count
+      ) {
+        return prev;
+      }
+      const next = prev.slice();
+      next[index] = { ...target, ...info };
+      return next;
+    });
+  }, []);
+
   const refreshBadge = useCallback(
     async (path: string) => {
       try {
         const info = await getGitInfo(path);
-        setProjects((prev) =>
-          prev.map((p) => {
-            if (p.path !== path) return p;
-            // 字段无变化时保留原对象身份：GitPanel/StatusBar 等 memo 子组件才能跳过重渲染
-            if (p.is_git === info.is_git && p.branch === info.branch && p.dirty_count === info.dirty_count) {
-              return p;
-            }
-            return { ...p, ...info };
-          }),
-        );
+        applyGitInfo(path, info);
       } catch {
         // 徽标刷新失败静默
       }
     },
-    [],
+    [applyGitInfo],
   );
 
   // ===== 多仓库工作区支持 =====
@@ -516,12 +561,14 @@ export default function App() {
     [updateSettings],
   );
 
-  /// 折叠/展开侧栏（状态即设置，随用随存）
+  /// 折叠/展开侧栏（状态即设置，随用随存）。
+  /// 落库不能写在 setState 的 updater 里：StrictMode 下 updater 会跑两遍，
+  /// 等于一次点击写两次 SQLite（WAL fsync）。
   const toggleSidebar = useCallback(() => {
-    setSidebarOpen((open) => {
-      void setSetting("sidebar_collapsed", open ? "1" : "0");
-      return !open;
-    });
+    const next = !sidebarOpenRef.current;
+    sidebarOpenRef.current = next;
+    setSidebarOpen(next);
+    void setSetting("sidebar_collapsed", next ? "0" : "1");
   }, []);
 
   // WebView 兜底快捷键。macOS 原生菜单已注册的组合会先通过 menu://action；
@@ -660,19 +707,23 @@ export default function App() {
   // 删除撤销栈（⌘Z）：删除成功后压入 {原路径, 废纸篓路径}，上限 20 条
   const undoStackRef = useRef<{ original: string; trash: string; name: string }[]>([]);
   const handleDelete = useCallback(async (nodes: TreeNode[]) => {
-    // 不弹确认框：删除只是移入废纸篓，可 ⌘Z 撤销。多选区逐个删除，
+    // 不弹确认框：删除只是移入废纸篓，可 ⌘Z 撤销。多选区并行删除，
     // 单项失败不中断其余（最后统一报错）；撤销栈逐项压入，⌘Z 一次撤一个
     if (nodes.length === 0) return;
     const errors: string[] = [];
-    for (const node of nodes) {
-      try {
-        const trashPath = await deletePath(node.path);
-        undoStackRef.current.push({ original: node.path, trash: trashPath, name: node.name });
+    // 并行删除：串行时 N 个文件就是 N 趟 IPC 往返（每个还要等主线程处理），
+    // 框选一批文件后按 Delete 会有明显的「一个个消失」停顿。结果按原顺序回收，
+    // 撤销栈的顺序仍与框选顺序一致（⌘Z 逐个撤时才符合直觉）。
+    const results = await Promise.allSettled(nodes.map((node) => deletePath(node.path)));
+    results.forEach((result, index) => {
+      const node = nodes[index];
+      if (result.status === "fulfilled") {
+        undoStackRef.current.push({ original: node.path, trash: result.value, name: node.name });
         if (undoStackRef.current.length > 20) undoStackRef.current.shift();
-      } catch (e) {
-        errors.push(`${node.name}: ${e}`);
+      } else {
+        errors.push(`${node.name}: ${result.reason}`);
       }
-    }
+    });
     if (errors.length > 0) {
       showError(errors.join("、"));
       if (errors.length === nodes.length) return; // 全部失败：无需刷新/关标签
@@ -732,7 +783,7 @@ export default function App() {
       try {
         const [
           list, theme, lang, poll, badge, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed,
-          sidebarWidth, panelHeight, aiBaseUrl, aiModel,
+          sidebarWidth, panelHeight, aiBaseUrl, aiModel, keyFromFile, keyFromDb,
         ] = await Promise.all([
             listProjects(),
             getSetting("theme"),
@@ -749,21 +800,15 @@ export default function App() {
             getSetting("panel_height"),
             getSetting("ai_base_url"),
             getSetting("ai_model"),
+            // 这两个原先跟在 Promise.all 之后串行 await：启动凭空多两趟 IPC 往返，
+            // 而且它们与上面那批毫无依赖关系。键可能不存在/读取失败，各自吞掉错误。
+            secretGet("ai_api_key").catch(() => null),
+            getSetting("ai_api_key").catch(() => null),
           ]);
         // AI Key：优先 ~/.ark/config.json（后端首次运行会自动从旧版钥匙串迁移）；
         // 旧版本明文存在 DB 时迁移到文件
-        let aiApiKey: string | null = null;
-        let dbKey: string | null = null;
-        try {
-          aiApiKey = await secretGet("ai_api_key");
-        } catch {
-          aiApiKey = null;
-        }
-        try {
-          dbKey = await getSetting("ai_api_key");
-        } catch {
-          dbKey = null;
-        }
+        let aiApiKey: string | null = keyFromFile;
+        const dbKey: string | null = keyFromDb;
         if (!aiApiKey && dbKey) {
           const migrated = await secretSet("ai_api_key", dbKey).then(() => true).catch(() => false);
           if (migrated) {
@@ -915,14 +960,17 @@ export default function App() {
     }
   }, [settings.theme]);
 
-  // 徽标自动刷新：按设置间隔重查选中项目的 git 状态（0 = 关闭）
+  // 徽标自动刷新：按设置间隔重查选中项目的 git 状态（0 = 关闭）。
+  // 依赖只取路径字符串：applyGitInfo 会更新 projects 里的 branch/dirty_count，
+  // 若依赖整个 selected 对象，每次轮询回来都把定时器清掉重建——间隔永远从头计时。
+  const selectedPath = selected?.path ?? null;
   useEffect(() => {
-    if (!selected) return;
+    if (!selectedPath) return;
     const secs = settings.badgeInterval;
     if (secs <= 0) return;
-    const t = setInterval(() => void refreshBadge(selected.path), secs * 1000);
+    const t = setInterval(() => void refreshBadge(selectedPath), secs * 1000);
     return () => clearInterval(t);
-  }, [selected, refreshBadge, settings.badgeInterval]);
+  }, [selectedPath, refreshBadge, settings.badgeInterval]);
 
   // ===== 磁盘巡检：已打开标签的内容过期时重读 =====
   // 三条触发路径共用：标签被激活、watcher 报来变更、窗口回到前台。
@@ -963,9 +1011,8 @@ export default function App() {
 
   // 文件变化事件：刷新文件树（节流）+ 外部修改巡检
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
     let pendingPaths: string[] = []; // watcher 路径累积：节流窗口内合并，到期一次增量刷新
-    void listen<string[]>("fs://changed", (event) => {
+    const off = subscribeEvent(() => listen<string[]>("fs://changed", (event) => {
       const paths = event.payload;
       // 文件树增量刷新（500ms 节流）
       if (selectedRef.current) {
@@ -984,27 +1031,36 @@ export default function App() {
       for (const path of staleCandidatePaths(tabsRef.current, paths, previewKind)) {
         void disk.revalidate(path, true);
       }
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    }));
     return () => {
-      unlisten?.();
+      off();
       if (treeTimer.current) window.clearTimeout(treeTimer.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // watcher 通道溢出：后端丢过事件（构建/安装时高频写盘），此时增量刷新已经
+  // 不可信——整树重读 + 巡检全部已开标签，别让文件树停在旧状态
+  useEffect(() => {
+    const off = subscribeEvent(() =>
+      listen("fs://overflow", () => {
+        bumpTree();
+        for (const tab of tabsRef.current) {
+          if (tab.kind === "file") void disk.revalidate(tab.path, true);
+        }
+      }),
+    );
+    return off;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // 远程更新事件：更新项目卡片橙色圆点
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void listen<{ project_id: number; behind: number }>("remote://updates", (event) => {
-      setUpdates((prev) => ({ ...prev, [event.payload.project_id]: event.payload.behind }));
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
+    return subscribeEvent(() =>
+      listen<{ project_id: number; behind: number }>("remote://updates", (event) => {
+        setUpdates((prev) => ({ ...prev, [event.payload.project_id]: event.payload.behind }));
+      }),
+    );
   }, []);
 
   // 关窗保护：前端挂载后收到 close://requested（后端已 prevent_close），
@@ -1012,27 +1068,24 @@ export default function App() {
   // 必须用窗口级监听：全局 listen 会收到其他窗口的关闭事件（多窗口下会全关）
   useEffect(() => {
     void uiReady();
-    let unlisten: (() => void) | undefined;
-    void getCurrentWindow().listen("close://requested", () => {
-      void (async () => {
-        const dirty = tabsRef.current.filter((t) => t.dirty);
-        if (dirty.length === 0) {
-          void appClose();
-          return;
-        }
-        const names = dirty
-          .slice(0, 4)
-          .map((t) => t.name)
-          .join("、");
-        const ok = await ask({ title: tr("app.closeConfirm", { n: dirty.length, names }) });
-        if (ok !== null) void appClose();
-      })();
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
+    const off = subscribeEvent(() =>
+      getCurrentWindow().listen("close://requested", () => {
+        void (async () => {
+          const dirty = tabsRef.current.filter((t) => t.dirty);
+          if (dirty.length === 0) {
+            void appClose();
+            return;
+          }
+          const names = dirty
+            .slice(0, 4)
+            .map((t) => t.name)
+            .join("、");
+          const ok = await ask({ title: tr("app.closeConfirm", { n: dirty.length, names }) });
+          if (ok !== null) void appClose();
+        })();
+      }),
+    );
+    return off;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1176,9 +1229,23 @@ export default function App() {
     async (paths: string[]) => {
       setDropActive(false);
       if (paths.length === 0) return;
-      for (const p of paths) {
+      // 先并行探明类型：拖一堆文件进来时逐个 await 是 N 趟串行 IPC，
+      // 表现为第 2 个起明显延迟。addProject/openProject 有先后依赖（要先加进
+      // 列表才能拿到 ProjectInfo），所以只把「判断类型」这一步并行化。
+      const kinds = await Promise.all(
+        paths.map(async (p) => {
+          try {
+            return { path: p, kind: await pathType(p) };
+          } catch (e) {
+            showError(String(e));
+            return null;
+          }
+        }),
+      );
+      for (const item of kinds) {
+        if (!item) continue;
+        const { path: p, kind } = item;
         try {
-          const kind = await pathType(p);
           if (kind === "dir") {
             await addProject(p);
             const list = await refreshProjects();
@@ -1197,12 +1264,20 @@ export default function App() {
     [pathType, addProject, refreshProjects, openProject, handleOpenFile, showError],
   );
 
+  // 编辑器里点路径（import/相对链接）时打开它。包成 useCallback 而不是内联箭头：
+  // EditorArea 收的是 props 引用，每次 App 重渲染都换新函数会让它的 memo 失效
+  const handleOpenPathInline = useCallback(
+    (p: string) => {
+      const name = p.split("/").pop() ?? p;
+      void handleOpenFile({ name, path: p, kind: "file" });
+    },
+    [handleOpenFile],
+  );
+
   // 监听从 Finder 拖入文件/文件夹：enter 显示提示层，drop 触发打开
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let cancelled = false;
-    void getCurrentWebview()
-      .onDragDropEvent((event) => {
+    return subscribeEvent(() =>
+      getCurrentWebview().onDragDropEvent((event) => {
         const p = event.payload;
         if (p.type === "enter") {
           setDropActive(true);
@@ -1212,15 +1287,8 @@ export default function App() {
         } else if (p.type === "leave") {
           setDropActive(false);
         }
-      })
-      .then((u) => {
-        if (cancelled) u();
-        else unlisten = u;
-      });
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
+      }),
+    );
   }, [handleDrop]);
 
   // Finder「打开方式」/ Dock 图标打开：后端 RunEvent::Opened 转发（冷启动排队补发），
@@ -1359,8 +1427,7 @@ export default function App() {
   // 菜单栏动作（后端菜单项 → menu://action）→ 工作区命令。
   // 窗口级监听：全局 listen 会收到其他窗口的菜单动作，两个窗口同时响应
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void getCurrentWindow().listen("menu://action", (event) => {
+    return subscribeEvent(() => getCurrentWindow().listen("menu://action", (event) => {
       const action = event.payload;
       if (action === "settings") {
         setSettingsOpen(true);
@@ -1391,12 +1458,7 @@ export default function App() {
       } else if (action === "select-all") {
         handleSelectAllCommand();
       }
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
+    }));
   }, [toggleSidebar, handleCloseTab, handlePasteCommand, handleSelectAllCommand, navigateTo]);
 
   /// 编辑脏标志同步（内容非受控：编辑只改编辑器内部状态，保存时才取值，
@@ -1405,24 +1467,37 @@ export default function App() {
     // 外部修改标记不在这里清：它是"冲突未解决"的状态，继续打字不代表冲突消失
     // （清了之后重新巡检又会挂上，反而像提示在闪）。消解只有三条路：
     // 重新加载（取磁盘版）、保留我的修改（显式忽略）、保存（用我的覆盖磁盘）。
-    setTabs((prev) =>
-      prev.map((t) => (t.tabId === tabId && t.kind === "file" && t.dirty !== dirty ? { ...t, dirty } : t)),
-    );
+    setTabs((prev) => {
+      // 状态没变必须返回 prev 本身：这是每键都会调的（onChange 里算 dirty），
+      // 返回新数组会让 tabs 引用每键变化 → externalFiles useMemo 重建 →
+      // memo(FileTree) 每键重渲染一遍（打一个字符就整棵树 reconcile 一次）
+      const target = prev.find((t) => t.tabId === tabId);
+      if (!target || target.kind !== "file" || target.dirty === dirty) return prev;
+      return prev.map((t) => (t.tabId === tabId && t.kind === "file" ? { ...t, dirty } : t));
+    });
   }, []);
 
   const handleGitChanged = useCallback(() => {
     const proj = selectedRef.current;
     if (!proj) return;
-    void refreshBadge(proj.path);
     bumpTree();
-    // 当前仓库的 git 信息同步刷新（分支/脏文件数随操作变化）
+    // 当前仓库的 git 信息同步刷新（分支/脏文件数随操作变化）。单仓库项目里
+    // 项目根就是仓库根：原来这里 refreshBadge + getGitInfo 各扫一遍 status，
+    // 现在只留一趟，把结果同时喂给项目徽标与仓库头。
     const repoRoot = activeRepoRef.current;
-    if (repoRoot) {
-      void getGitInfo(repoRoot)
-        .then(setActiveRepoGit)
-        .catch(() => {});
+    if (!repoRoot) {
+      void refreshBadge(proj.path);
+      return;
     }
-  }, [refreshBadge, bumpTree]);
+    void getGitInfo(repoRoot)
+      .then((info) => {
+        setActiveRepoGit(info);
+        if (repoRoot === proj.path) {
+          applyGitInfo(proj.path, info);
+        }
+      })
+      .catch(() => {});
+  }, [refreshBadge, bumpTree, applyGitInfo]);
 
   /// 点击 Git 面板变更文件：新增文件直接打开工作区（无 HEAD 对照，不进 diff）；
   /// 其余打开 diff tab（左侧 HEAD 只读，右侧工作区可编辑）
@@ -1679,6 +1754,9 @@ export default function App() {
     }
   }, [showError]);
 
+  // 同 handleOpenPathInline：避免 EditorArea 每次渲染都收到新的内联箭头
+  const keepExternalNoop = useCallback(() => void handleKeepExternal(), [handleKeepExternal]);
+
   const handleCheckRemotes = useCallback(async () => {
     try {
       const result = await checkRemotesNow();
@@ -1767,6 +1845,11 @@ export default function App() {
     showError,
     showToast,
   ]);
+
+  /// 终端面板首次可见时再挂载（懒加载 chunk + xterm 实例都省到真正要用时）
+  useEffect(() => {
+    if (panelTab === "terminal" && !panelCollapsed) setTerminalMounted(true);
+  }, [panelTab, panelCollapsed]);
 
   /// 右键"在终端中打开"：发信号让底部终端新开一个会话
   const handleOpenTerminal = useCallback((dirPath: string) => {
@@ -1997,7 +2080,7 @@ export default function App() {
                   tabs={tabs}
                   activeTabId={activeTabId}
                   externalModified={activeTab?.kind === "file" && activeTab.externalModified}
-                  onKeepExternal={() => void handleKeepExternal()}
+                  onKeepExternal={keepExternalNoop}
                   theme={effectiveTheme}
                   fontSize={settings.fontSize}
                   tabSize={settings.tabSize}
@@ -2016,10 +2099,7 @@ export default function App() {
                   revealRequest={revealRequest}
                   onOpenFileAt={handleOpenFileAtLine}
                   onToast={showToast}
-                  onOpenPath={(p) => {
-                    const name = p.split("/").pop() ?? p;
-                    void handleOpenFile({ name, path: p, kind: "file" });
-                  }}
+                  onOpenPath={handleOpenPathInline}
                 />
               </Suspense>
             )}
@@ -2313,13 +2393,17 @@ export default function App() {
             </div>
             <div className="panel-body">
               <div className={`panel-view ${panelTab === "terminal" ? "" : "hidden"}`}>
-                <TerminalPane
-                  defaultDir={selected?.path ?? null}
-                  openSignal={terminalSignal}
-                  visible={panelTab === "terminal" && !panelCollapsed}
-                  onToolbar={handleTermToolbar}
-                  onLastSessionClosed={handleLastSessionClosed}
-                />
+                {terminalMounted && (
+                  <Suspense fallback={null}>
+                    <TerminalPane
+                      defaultDir={selected?.path ?? null}
+                      openSignal={terminalSignal}
+                      visible={panelTab === "terminal" && !panelCollapsed}
+                      onToolbar={handleTermToolbar}
+                      onLastSessionClosed={handleLastSessionClosed}
+                    />
+                  </Suspense>
+                )}
               </div>
               <div className={`panel-view ${panelTab === "log" ? "" : "hidden"}`}>
                 <LogView active={panelTab === "log" && !panelCollapsed} ask={ask} />
@@ -2338,7 +2422,6 @@ export default function App() {
       </div>
       <StatusBar
         project={gitProject}
-        cursor={cursor}
         language={activeTab && activeTab.kind === "file" ? langForPath(activeTab.path) : null}
         lspRoot={selected?.path ?? null}
         indent={`${settings.tabSize}`}

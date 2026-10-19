@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useT } from "../i18n";
 import { CheckIcon } from "./Chevron";
 
@@ -75,7 +75,10 @@ export function Select({ value, options, onChange, disabled, placeholder, classN
   const t = useT();
   const [open, setOpen] = useState(false);
   const [direction, setDirection] = useState<"down" | "up">("down");
+  // 键盘高亮项：打开时对准当前值，↑/↓ 移动，回车选中。鼠标走 hover 不变
+  const [activeIndex, setActiveIndex] = useState(0);
   const ref = useRef<HTMLDivElement>(null);
+  const listId = useId();
 
   useEffect(() => {
     if (!open) return;
@@ -110,13 +113,60 @@ export function Select({ value, options, onChange, disabled, placeholder, classN
   const current = options.find((o) => o.value === value);
   const currentLabel = typeof current?.label === "string" ? current.label : undefined;
 
+  const openWith = (index: number) => {
+    setActiveIndex(Math.max(0, Math.min(options.length - 1, index)));
+    setOpen(true);
+  };
+  const commit = (index: number) => {
+    const option = options[index];
+    setOpen(false);
+    if (option) onChange(option.value);
+  };
+  // 键盘操作挂在外层（失焦前事件都会冒泡到这里）：按钮本身是唯一可聚焦元素，
+  // 弹层里的选项是 div，焦点不转移，所以 ↑↓/回车必须在按钮上处理
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (disabled) return;
+    const currentIndex = Math.max(0, options.findIndex((o) => o.value === value));
+    if (!open) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openWith(currentIndex);
+      }
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setOpen(false);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveIndex((i) => Math.min(options.length - 1, i + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveIndex((i) => Math.max(0, i - 1));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setActiveIndex(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      setActiveIndex(options.length - 1);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      commit(activeIndex);
+    } else if (e.key === "Tab") {
+      setOpen(false);
+    }
+  };
+
   return (
-    <div className={`select ${className ?? ""}`} ref={ref}>
+    <div className={`select ${className ?? ""}`} ref={ref} onKeyDown={onKeyDown}>
       <button
         type="button"
         className="select-btn"
         disabled={disabled}
-        onClick={() => setOpen((o) => !o)}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        onClick={() => (open ? setOpen(false) : openWith(Math.max(0, options.findIndex((o) => o.value === value))))}
       >
         {/* 长值（模型 ID、分支名）会被 ellipsis 截断，挂 title 便于看全 */}
         <span className="select-value" title={currentLabel}>
@@ -127,19 +177,24 @@ export function Select({ value, options, onChange, disabled, placeholder, classN
         </span>
       </button>
       {open && (
-        <div className={`select-popup ${direction === "up" ? "up" : ""}`}>
+        <div
+          className={`select-popup ${direction === "up" ? "up" : ""}`}
+          id={listId}
+          role="listbox"
+          aria-label={currentLabel}
+        >
           {options.length === 0 ? (
             <div className="select-empty">{t("select.empty")}</div>
           ) : (
-            options.map((o) => (
+            options.map((o, i) => (
               <div
                 key={o.value}
-                className={`select-option ${o.value === value ? "active" : ""}`}
+                role="option"
+                aria-selected={o.value === value}
+                className={`select-option ${o.value === value ? "active" : ""} ${i === activeIndex ? "keyboard-active" : ""}`}
                 title={typeof o.label === "string" ? o.label : undefined}
-                onClick={() => {
-                  onChange(o.value);
-                  setOpen(false);
-                }}
+                onMouseEnter={() => setActiveIndex(i)}
+                onClick={() => commit(i)}
               >
                 <span className="select-check">{o.value === value ? <CheckIcon /> : null}</span>
                 <span className="select-option-label">{o.label}</span>

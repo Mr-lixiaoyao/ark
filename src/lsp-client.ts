@@ -4,12 +4,16 @@ import { lspCleanupIdle, lspNotify, lspRequest, lspStart, lspStop, type LspStart
 import {
   clearLspStatuses,
   currentLspMode,
+  markLspClientLoaded,
   setLspMode,
   setLspUiStatus,
   type LspMode,
 } from "./lsp-status";
 import { ensureDefinitionModels } from "./definition-model";
 import { toFoldingRanges } from "./folding-ranges";
+
+// 本模块被加载 = 有文件真的走过 LSP 通道（EditorArea 静态 import 它）
+markLspClientLoaded();
 
 type DocumentState = {
   model: monaco.editor.ITextModel;

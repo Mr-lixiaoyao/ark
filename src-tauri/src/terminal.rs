@@ -16,7 +16,8 @@ pub struct TerminalState {
 }
 
 pub struct Session {
-    master: Box<dyn MasterPty + Send>,
+    /// 用 Arc<Mutex> 包着：resize 是 ioctl，克隆出去做可以避免占着全局 sessions 锁
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     /// writer 单独用 Arc<Mutex> 包裹：terminal_input 克隆 Arc 后立刻释放全局
     /// sessions 锁再写。PTY 写入在子进程不读输入时会阻塞（cat 大文件 / 暂停的
@@ -84,7 +85,13 @@ fn spawn_session(
     // 与下一块拼接后再解码，避免中文/emoji 输出出现乱码。
     // 用独立 OS 线程而非 spawn_blocking：读循环永不返回，spawn_blocking 会永久
     // 占用 Tokio 阻塞池线程（默认 512），多开会耗尽池子拖垮 DB/git 等阻塞任务
-    let handle = handle.clone();
+    // 事件合并：原始实现是每个 8KB 读块就 emit 一次，`cargo build`/`cat 大文件`
+    // 这种每秒上兆的输出会变成上百次 IPC + JSON 序列化，把主线程压住（终端看着卡、
+    // 输入回声变慢）。这里读线程只负责切 UTF-8 边界并送进通道，另起一个线程把
+    // 已经排队的块合成一条事件再发：闲时（交互输入）队列里只有一块，行为与原来
+    // 完全一致、不引入额外延迟；忙时一次最多带 MAX_BATCH_BYTES，事件数降一个量级。
+    const MAX_BATCH_BYTES: usize = 64 * 1024;
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(1024);
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut carry: Vec<u8> = Vec::new();
@@ -104,21 +111,41 @@ fn spawn_session(
                         // 无法与后续字节拼成合法序列（非法字节开头），按替换字符输出，
                         // 避免 carry 无限增长
                         let data = String::from_utf8_lossy(&chunk).to_string();
-                        let _ = handle.emit("terminal://output", json!({ "id": id, "data": data }));
+                        if out_tx.send(data).is_err() {
+                            break;
+                        }
                     } else {
                         if cut < chunk.len() {
                             carry.extend_from_slice(&chunk[cut..]);
                         }
                         let data = String::from_utf8_lossy(&chunk[..cut]).to_string();
-                        let _ = handle.emit("terminal://output", json!({ "id": id, "data": data }));
+                        // 通道满说明前端已经追不上了：阻塞等待比无限堆积内存好
+                        if out_tx.send(data).is_err() {
+                            break;
+                        }
                     }
                 }
             }
         }
     });
 
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        while let Ok(first) = out_rx.recv() {
+            let mut batch = first;
+            // 只合并「已经到达」的块，不等待：交互场景下队列为空，立即发出
+            while batch.len() < MAX_BATCH_BYTES {
+                match out_rx.try_recv() {
+                    Ok(more) => batch.push_str(&more),
+                    Err(_) => break,
+                }
+            }
+            let _ = handle.emit("terminal://output", json!({ "id": id, "data": batch }));
+        }
+    });
+
     Ok(Session {
-        master: pair.master,
+        master: Arc::new(Mutex::new(pair.master)),
         child,
         writer: Arc::new(Mutex::new(writer)),
     })
@@ -169,7 +196,10 @@ pub async fn terminal_input(
         .map_err(|e| e.to_string())
 }
 
-/// 调整指定会话的 PTY 尺寸
+/// 调整指定会话的 PTY 尺寸。
+/// resize 是 ioctl，持有全局 sessions 锁时做它会把「别的标签页正在 open/close/
+/// input」全部串在这一个调用后面（拖分隔条 = 每秒上百次 ioctl），所以照
+/// terminal_input 的办法：锁内只把 master 的 Arc 克隆出来，出锁再真的改尺寸。
 #[tauri::command]
 pub async fn terminal_resize(
     state: State<'_, TerminalState>,
@@ -177,12 +207,15 @@ pub async fn terminal_resize(
     rows: u16,
     cols: u16,
 ) -> Result<(), String> {
-    let guard = state.sessions.lock().map_err(|e| e.to_string())?;
-    let Some(session) = guard.get(&id) else {
+    let master = {
+        let guard = state.sessions.lock().map_err(|e| e.to_string())?;
+        guard.get(&id).map(|session| session.master.clone())
+    };
+    let Some(master) = master else {
         return Ok(());
     };
-    session
-        .master
+    let master = master.lock().map_err(|e| e.to_string())?;
+    master
         .resize(PtySize {
             rows,
             cols,
@@ -199,8 +232,13 @@ pub async fn terminal_close(
     logger: State<'_, LoggerState>,
     id: u32,
 ) -> Result<(), String> {
-    let mut guard = state.sessions.lock().map_err(|e| e.to_string())?;
-    if let Some(mut session) = guard.remove(&id) {
+    // 锁内只摘出会话：kill + wait 会阻塞到子进程真的退出（zsh 正在跑 build 时
+    // 可能要几十毫秒），放在全局锁里会连带卡住其它标签页的输入/开合
+    let session = {
+        let mut guard = state.sessions.lock().map_err(|e| e.to_string())?;
+        guard.remove(&id)
+    };
+    if let Some(mut session) = session {
         let _ = session.child.kill();
         // kill 后必须 wait() 回收子进程，否则每次开关终端都会泄漏一个僵尸进程
         let _ = session.child.wait();

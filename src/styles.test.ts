@@ -111,6 +111,38 @@ describe("styles.css", () => {
     expect(rule![0]).toMatch(/position:\s*absolute/);
   });
 
+  // 同一个类名在文件里定义两次、且后者改了 display 之类的关键属性，靠"后者胜出"
+  // 静默覆盖前一条——.git-file-actions 就这么复发过一次：前面写 display:none +
+  // .gv-file:hover 才显形，末尾又补一条 display:flex，结果每行的「放弃/暂存」
+  // 常驻在列表里（误点放弃不可恢复）。这里禁止重复定义顶层类。
+  it("同一个顶层类没有被不同块重复定义", () => {
+    // 按 ={} 切块（@media 内部也算独立块）：同一个类在**同一个块里**出现多次
+    // 是合并写法（.a, .b { } 加单独的 .a { }），没问题；分布在两个块里则是
+    // 「后写的块整条覆盖」的高危形态。.git-file-actions 就是这么复发的。
+    const blocks: { sel: string; body: string }[] = [];
+    const re = /([^{}]+)\{([^{}]*)\}/g;
+    for (const m of css.matchAll(re)) {
+      const sel = m[1].trim();
+      if (sel.startsWith("@") || sel.startsWith("from") || sel.startsWith("to")) continue;
+      blocks.push({ sel, body: m[2] });
+    }
+    const seen = new Map<string, { disp?: string; gap?: string }>();
+    const conflicts: string[] = [];
+    for (const block of blocks) {
+      const sel = block.sel.split(",").map((p) => p.trim()).find((p) => /^\.(-?[A-Za-z_][\w-]*)$/.test(p));
+      if (!sel) continue;
+      const cls = sel.slice(1);
+      const display = block.body.match(/(?:^|;)\s*display\s*:\s*([^;]+)/)?.[1]?.trim();
+      if (!display) continue; // 只盯 display：它决定"元素在不在"，最容易静默失效
+      const prev = seen.get(cls);
+      if (prev && prev.disp !== undefined && prev.disp !== display) {
+        conflicts.push(`${cls}：${prev.disp} → ${display}`);
+      }
+      seen.set(cls, { disp: display });
+    }
+    expect(conflicts, `这些类的 display 被后面的重复定义覆盖了：\n${conflicts.join("\n")}`).toEqual([]);
+  });
+
   // .term-host 的留白只能用 inset，写回 padding 就会静默少一行终端：
   // @xterm/addon-fit 只减 .xterm 自己的 padding，父元素的 padding 不算，而
   // * { box-sizing: border-box } 下 WKWebView 的 getComputedStyle().height 是

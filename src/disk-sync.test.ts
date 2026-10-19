@@ -277,4 +277,22 @@ describe("createDiskRevalidator", () => {
     expect(h.tabs[0].content).toBe("old");
     expect(h.tabs[0].diskStamp).toBe("100-3");
   });
+
+  it("巡检中到达的 force 请求不会被降级成普通巡检（同秒同长度改写必须被发现）", async () => {
+    // 场景：窗口聚焦触发了一次普通巡检，它按版本戳判定「没变化」正在收尾；
+    // watcher 紧接着报来变更。若排队的请求丢了 force，下一轮会再读一次戳——
+    // 而同秒同长度的改写戳不变，于是又被判成「跳过」，外部改动永远看不到。
+    const h = harness([tab({ content: "v1", diskStamp: "s1" })]);
+    const release = h.holdNextRead();
+    const first = h.revalidator.revalidate(path); // 普通巡检：本轮要按戳跳过
+    h.setDisk({ content: "v2", stamp: "s1" }); // 内容变了，戳没变
+    const second = h.revalidator.revalidate(path, true); // watcher：force
+    release({ binary: false, content: "v2", stamp: "s1" });
+    await Promise.all([first, second]);
+    expect(h.tabs[0].content).toBe("v2");
+    expect(h.tabs[0].reloadToken).toBe(1);
+    expect(h.tabs[0].diskStamp).toBe("s1");
+    // 第二轮直接读内容，不再用戳做前置判断
+    expect(h.stampCalls).toEqual([path]);
+  });
 });

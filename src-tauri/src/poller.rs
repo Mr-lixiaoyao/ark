@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -34,6 +36,44 @@ fn list_projects(db: &Arc<Mutex<Connection>>) -> Result<Vec<(i64, String, String
     Ok(rows)
 }
 
+/// 单个项目的 fetch 失败退避状态：项目 id -> 下次允许尝试的时刻。
+/// 没有退避时，离线/仓库损坏（比如没有凭据的私有仓库）的项目每轮都会被 fetch 一遍，
+/// 每轮都等满超时才失败——历史日志里 29 天累计 3747 条「fetch 失败」，全是同一个
+/// 项目每 10 分钟撞一次墙。失败一次就把间隔翻倍，最长 1 小时。
+fn backoff_state() -> &'static Mutex<HashMap<i64, Instant>> {
+    static STATE: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
+    STATE.get_or_init(Default::default)
+}
+
+/// 单次退避上限：再失败也不至于永远不重试
+const MAX_BACKOFF: Duration = Duration::from_secs(3600);
+
+fn note_fetch_result(id: i64, ok: bool) {
+    let Ok(mut state) = backoff_state().lock() else {
+        return;
+    };
+    if ok {
+        state.remove(&id);
+        return;
+    }
+    // 用「上次失败时刻 + 递增等待」表示下次可试时刻：连续失败时指数翻倍
+    let previous = state.get(&id).copied();
+    let now = Instant::now();
+    let wait = match previous {
+        // 距上次失败多久 -> 上次算出的等待翻倍（首次失败等 2 轮）
+        Some(at) if at > now => (at - now) * 2,
+        _ => Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS * 2),
+    };
+    state.insert(id, now + wait.min(MAX_BACKOFF));
+}
+
+fn fetch_allowed(id: i64) -> bool {
+    backoff_state()
+        .lock()
+        .map(|state| state.get(&id).is_none_or(|at| *at <= Instant::now()))
+        .unwrap_or(true)
+}
+
 /// 对单个项目：fetch（CLI）→ 对比落后 → 去重判断 → 通知 + 记录 + emit
 async fn check_project(
     db: &Arc<Mutex<Connection>>,
@@ -45,11 +85,16 @@ async fn check_project(
     if !Path::new(&path).join(".git").exists() {
         return Ok(None);
     }
+    // 上一轮失败过、退避时间还没到：直接跳过，不碰网络
+    if !fetch_allowed(id) {
+        return Ok(None);
+    }
     // 网络 fetch（走系统 git，复用 keychain/SSH 凭据）；失败静默（离线等）
     let fetch_path = path.clone();
     let fetched = tauri::async_runtime::spawn_blocking(move || git::git_fetch(&fetch_path).is_ok())
         .await
         .map_err(|e| e.to_string())?;
+    note_fetch_result(id, fetched);
     if !fetched {
         logger::log(
             &handle.state::<LoggerState>(),

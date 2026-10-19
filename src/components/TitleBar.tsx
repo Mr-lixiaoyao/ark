@@ -91,6 +91,18 @@ export const TitleBar = memo(function TitleBar(p: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // 点搜索框以外的地方关闭结果弹层。以前只有 Escape 能关：输入内容后点别处，
+  // 弹层会一直盖在编辑器上（它比 td 输入框宽），看起来像界面卡住了
+  const wrapRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    window.addEventListener("mousedown", close);
+    return () => window.removeEventListener("mousedown", close);
+  }, [open]);
+
   const pick = (result: QuickSearchResult) => {
     if (result.kind === "content") p.onOpenFileAt(result.node.path, result.line);
     else p.onOpenFile(result.node);
@@ -117,7 +129,7 @@ export const TitleBar = memo(function TitleBar(p: Props) {
             </svg>
           </button>
         </div>
-        <div className="tb-search-wrap">
+        <div className="tb-search-wrap" ref={wrapRef}>
           <input
             ref={inputRef}
             className="tb-search"

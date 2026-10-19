@@ -393,7 +393,11 @@ function DiffPane({
   );
 }
 
-export function EditorArea({
+/// 用 memo 包一层：App 有三十多个顶层 state（切换侧栏、弹层、终端面板……），
+/// 任何一个变了都会重渲染整棵子树。EditorArea 里每个标签是一个 Monaco 实例，
+/// 虽然实例本身被复用，但标签栏 map、面包屑、每个 .editor-slot 的 diff 计算
+/// 全部要重跑一遍——这是文件树之外第二个「一动就卡」的来源
+export const EditorArea = memo(function EditorArea({
   tabs,
   activeTabId,
   externalModified,
@@ -525,17 +529,33 @@ export function EditorArea({
     setBreadcrumbMenu(null);
   }, [activeTabId]);
 
-  // 预览模式：从编辑器实例读取实时内容，并订阅后续内容变化（外部重载也能同步）
+  // 预览模式：从编辑器实例读取实时内容，并订阅后续内容变化（外部重载也能同步）。
+  // 每次改动都 setState 会把整篇 markdown 拷进 state 再让 MarkdownPreview 重新
+  // marked.parse + DOMPurify——大文档里逐键输入就是「打一个字母卡一下」。这里合并
+  // 到一帧结束后再同步一次，输入法连打/连续粘贴只付出一次解析代价。
   useEffect(() => {
     if (!active || active.kind !== "file" || !shouldPreviewMarkdown(active.path, previewMode[active.tabId])) return;
     const ed = editors.current.get(active.tabId);
     if (!ed || isDiff(ed)) return;
     const model = ed.getModel();
     if (!model) return;
-    const sync = () => setPreviewSrc((prev) => ({ ...prev, [active!.tabId]: model.getValue() }));
-    sync();
+    const tabId = active.tabId;
+    let frame = 0;
+    const sync = () => {
+      if (frame !== 0) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        setPreviewSrc((prev) => (prev[tabId] === model.getValue() ? prev : { ...prev, [tabId]: model.getValue() }));
+      });
+    };
     const d = model.onDidChangeContent(sync);
-    return () => d.dispose();
+    // 切换进预览时先同步一次（此时内容已稳定，不必等帧）
+    const initial = model.getValue();
+    setPreviewSrc((prev) => (prev[tabId] === initial ? prev : { ...prev, [tabId]: initial }));
+    return () => {
+      d.dispose();
+      if (frame !== 0) cancelAnimationFrame(frame);
+    };
   }, [active?.tabId, previewMode[active?.tabId ?? ""]]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 设置变更时同步到所有已挂载编辑器（仅改 props 不一定生效）
@@ -985,4 +1005,4 @@ export function EditorArea({
       </div>
     </div>
   );
-}
+});

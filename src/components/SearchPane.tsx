@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { grepFiles, type GrepMatch } from "../api";
 import { useT } from "../i18n";
 
@@ -31,7 +31,9 @@ function groupMatches(matches: GrepMatch[]): FileGroup[] {
 }
 
 /** 全局内容搜索面板（底部面板 search tab）：⌘⇧F 唤起，点击命中跳转打开文件 */
-export function SearchPane({ projectPath, focusSignal, onOpenFile, onToast }: Props) {
+/// memo：这个面板挂在底部面板里常驻（切到终端只是 CSS 隐藏），
+/// 不加 memo 会让每次 App 顶层 setState 都重跑一遍命中分组与列表渲染
+export const SearchPane = memo(function SearchPane({ projectPath, focusSignal, onOpenFile, onToast }: Props) {
   const t = useT();
   const [query, setQuery] = useState("");
   const [groups, setGroups] = useState<FileGroup[] | null>(null);
@@ -134,4 +136,4 @@ export function SearchPane({ projectPath, focusSignal, onOpenFile, onToast }: Pr
       </div>
     </div>
   );
-}
+});

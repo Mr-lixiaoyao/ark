@@ -1288,10 +1288,8 @@ body[data-platform="macos"] .title-bar {
 }
 .editor-empty .dim {
   font-size: 12px;
-  color: #b8b8bf;
-}
-[data-theme="dark"] .editor-empty .dim {
-  color: #6b7480;
+  /* 空状态里的提示文字：浅底上 #b8b8bf 只有 1.97:1，等于看不见 */
+  color: var(--fg-muted);
 }
 .editor-wrap {
   flex: 1;
@@ -2265,7 +2263,8 @@ body[data-platform="macos"] .title-bar {
   flex: 0 0 auto;
   gap: 2px;
 }
-.gv-file:hover .git-file-actions {
+.gv-file:hover .git-file-actions,
+.gv-file:focus-within .git-file-actions {
   display: flex;
 }
 
@@ -2543,6 +2542,8 @@ body[data-platform="macos"] .title-bar {
 }
 .git-stat-add { color: var(--green); font-weight: 650; }
 .git-stat-del { color: var(--red); font-weight: 650; }
+/* 展开提交时改动统计是懒加载的，加载中给个占位免得整行跳动 */
+.git-commit-stat-loading { color: var(--fg-muted); letter-spacing: 1px; }
 .git-hash-copy {
   display: inline-flex;
   align-items: center;
@@ -2863,10 +2864,13 @@ body[data-platform="macos"] .title-bar {
   content: "";
 }
 
-.status-lsp.ready { color: #73c991; }
-.status-lsp.starting { color: #dcdcaa; }
+/* LSP 状态用主题 token：写死 One Dark 的三个色在浅色底上只有 2.00:1 / 1.41:1 /
+   2.46:1（状态栏底下是 --bg-sidebar 的冷白），基本看不见。语义色本身在两套主题
+   里都有对应值（绿=就绪、橙=启动中、红=缺失/出错） */
+.status-lsp.ready { color: var(--green); }
+.status-lsp.starting { color: var(--orange); }
 .status-lsp.missing,
-.status-lsp.error { color: #f48771; }
+.status-lsp.error { color: var(--red); }
 .status-lsp.off { opacity: 0.72; }
 [data-theme="dark"] .status-dirty {
   color: #d9a066;
@@ -3157,11 +3161,9 @@ body[data-platform="macos"] .title-bar {
 @keyframes toast-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 
 /* ---------- Git 面板补充 ---------- */
-.git-file-actions {
-  display: flex;
-  gap: 2px;
-  flex: 0 0 auto;
-}
+/* 只留尺寸：display/gap/flex 已在上面 .git-file-actions 定过（display:none +
+   .gv-file:hover 才显形）。这里同权重再写一次 display:flex 会把悬停显形的规则
+   覆盖掉，于是每行的「暂存/放弃」按钮常驻在列表里——误点「放弃」不可恢复。 */
 .git-file-actions .icon-btn {
   width: 22px;
   height: 22px;
@@ -3250,7 +3252,8 @@ body[data-platform="macos"] .title-bar {
   cursor: pointer;
   transition: background-color 0.12s ease;
 }
-.select-option:hover {
+.select-option:hover,
+.select-option.keyboard-active {
   background: var(--bg-hover);
 }
 .select-option.active {

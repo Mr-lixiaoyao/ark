@@ -40,6 +40,75 @@ describe("pickDirection", () => {
   });
 });
 
+describe("Select keyboard interaction", () => {
+  it("opens with ArrowDown and commits the highlighted option with Enter", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const picked: string[] = [];
+    await act(async () =>
+      root.render(
+        <LangProvider lang="zh">
+          <Select value="a" options={OPTIONS} onChange={(v) => picked.push(v)} />
+        </LangProvider>,
+      ),
+    );
+
+    const btn = host.querySelector<HTMLButtonElement>(".select-btn")!;
+    // 关闭状态按 ↓ 打开（并把高亮对准当前值 a），再按一次移到 b
+    await act(async () => btn.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    expect(host.querySelector(".select-popup")).not.toBeNull();
+    await act(async () => btn.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    const highlighted = host.querySelector(".select-option.keyboard-active");
+    expect(highlighted?.textContent).toContain("LoRA/Qwen/Qwen2.5-72B");
+
+    await act(async () => btn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(picked).toEqual(["b"]);
+    expect(host.querySelector(".select-popup")).toBeNull();
+  });
+
+  it("closes on Escape without changing the value", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const picked: string[] = [];
+    await act(async () =>
+      root.render(
+        <LangProvider lang="zh">
+          <Select value="a" options={OPTIONS} onChange={(v) => picked.push(v)} />
+        </LangProvider>,
+      ),
+    );
+
+    const btn = host.querySelector<HTMLButtonElement>(".select-btn")!;
+    await act(async () => btn.click());
+    await act(async () => btn.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(host.querySelector(".select-popup")).toBeNull();
+    expect(picked).toEqual([]);
+  });
+
+  it("exposes listbox semantics for screen readers", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () =>
+      root.render(
+        <LangProvider lang="zh">
+          <Select value="b" options={OPTIONS} onChange={() => {}} />
+        </LangProvider>,
+      ),
+    );
+    const btn = host.querySelector<HTMLButtonElement>(".select-btn")!;
+    expect(btn.getAttribute("aria-haspopup")).toBe("listbox");
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => btn.click());
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    const options = host.querySelectorAll(".select-option");
+    expect(options).toHaveLength(3);
+    expect(options[1].getAttribute("aria-selected")).toBe("true");
+  });
+});
+
 describe("Select popup placement", () => {
   it("opens upward when the scrolling ancestor has no space below", async () => {
     const rects = new Map<Element, DOMRect>();

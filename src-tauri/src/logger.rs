@@ -9,14 +9,25 @@ use tauri::State;
 pub struct LoggerState {
     pub path: PathBuf,
     pub lock: Arc<Mutex<()>>,
+    /// 与 path 配套：已写入的字节数。每次写日志都 stat 一次文件、每行都 open/close
+    /// 在快捷键监视器（主线程）上代价明显（实测 29 天 353 条 [keys] 记录），
+    /// 所以把「当前大小」当状态缓存起来，只在轮转后才重新 stat。
+    pub size: Arc<Mutex<u64>>,
 }
 
 pub fn init_logger(data_dir: &Path) -> LoggerState {
+    let path = data_dir.join("ark.log");
+    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     LoggerState {
-        path: data_dir.join("ark.log"),
+        path,
         lock: Arc::new(Mutex::new(())),
+        size: Arc::new(Mutex::new(size)),
     }
 }
+
+/// 单个日志文件的上限：超过就裁到后 500KB
+const MAX_LOG_BYTES: u64 = 1_000_000;
+const KEEP_LOG_BYTES: u64 = 500_000;
 
 fn append_impl(state: &LoggerState, level: &str, source: &str, message: &str) {
     let _guard = state.lock.lock();
@@ -24,23 +35,29 @@ fn append_impl(state: &LoggerState, level: &str, source: &str, message: &str) {
     let line = format!("{ts} [{level}] [{source}] {message}\n");
 
     // 追加写入；超限时保留后半部分
-    let size = fs::metadata(&state.path).map(|m| m.len()).unwrap_or(0);
-    if size > 1_000_000 {
+    let mut size = state.size.lock().map(|s| *s).unwrap_or(0);
+    if size > MAX_LOG_BYTES {
         if let Ok(content) = fs::read_to_string(&state.path) {
             // split_off 以字节为界，偏移若落在多字节 UTF-8 字符中间会 panic（日志含中文），
             // 先向后对齐到字符边界再切
-            let mut start = content.len().saturating_sub(500_000);
+            let mut start = content.len().saturating_sub(KEEP_LOG_BYTES as usize);
             while start < content.len() && !content.is_char_boundary(start) {
                 start += 1;
             }
             let keep = &content[start..];
             if let Ok(mut f) = fs::File::create(&state.path) {
                 let _ = f.write_all(keep.as_bytes());
+                size = keep.len() as u64;
             }
         }
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&state.path) {
-        let _ = f.write_all(line.as_bytes());
+        if f.write_all(line.as_bytes()).is_ok() {
+            size += line.len() as u64;
+        }
+    }
+    if let Ok(mut cached) = state.size.lock() {
+        *cached = size;
     }
 }
 
@@ -50,10 +67,18 @@ pub fn log(state: &LoggerState, level: &str, source: &str, message: &str) {
 }
 
 /// 供同步回调（如 watcher）使用：用克隆的 path + lock 写入
-pub fn write_line(path: &Path, lock: &Arc<Mutex<()>>, level: &str, source: &str, message: &str) {
+pub fn write_line(
+    path: &Path,
+    lock: &Arc<Mutex<()>>,
+    size: &Arc<Mutex<u64>>,
+    level: &str,
+    source: &str,
+    message: &str,
+) {
     let tmp = LoggerState {
         path: path.to_path_buf(),
         lock: lock.clone(),
+        size: size.clone(),
     };
     append_impl(&tmp, level, source, message);
 }
@@ -102,8 +127,12 @@ pub async fn log_get(state: State<'_, LoggerState>) -> Result<String, String> {
 #[tauri::command]
 pub async fn log_clear(state: State<'_, LoggerState>) -> Result<(), String> {
     let path = state.path.clone();
+    let size = state.size.clone();
     tauri::async_runtime::spawn_blocking(move || {
         fs::File::create(&path).map_err(|e| e.to_string())?;
+        if let Ok(mut cached) = size.lock() {
+            *cached = 0;
+        }
         Ok(())
     })
     .await

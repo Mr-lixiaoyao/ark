@@ -440,14 +440,31 @@ export const FileTree = memo(function FileTree({
   expandedRef.current = expanded;
   const refreshAll = useCallback(() => {
     seqRef.current += 1;
+    const seq = seqRef.current;
     // 丢弃在途加载的「正在加载」标记：它们的响应已被 seq 作废，finally 里不会再清
     // （seq 守卫），留着会变成永不消失的加载行、还会挡住该目录后续的展开加载
     setLoadingDirs(new Set());
-    void loadDir(projectPath, true, true);
-    for (const p of expandedRef.current) {
-      if (p !== projectPath) void loadDir(p, true, true);
-    }
-  }, [loadDir, projectPath]);
+    // 一次 listDirs 批量读回根 + 全部已展开目录。逐个 loadDir 会把 force 语义
+    // 原样传给后端，而 force = 跳缓存重扫：N 个已展开目录就是 N 次全仓
+    // git status，且都在 STATUS_CACHE 的全局锁上串行（大仓库上表现为
+    // 「每按一次 git 操作，树就卡一两秒」）。批量接口那边按仓库根去重，只扫一次。
+    const targets = [projectPath, ...[...expandedRef.current].filter((p) => p !== projectPath)];
+    void (async () => {
+      try {
+        const listings = await listDirs(targets, true);
+        if (seq !== seqRef.current) return; // 期间又刷新过，这批作废
+        setChildrenMap((prev) => applyDirListings(projectPath, prev, listings).map);
+      } catch (e) {
+        // 整批失败（极少见）：退回逐个重读，至少让根目录跟上；这里不递归
+        // 调用 refreshAll，避免失败时反复重试
+        if (seq !== seqRef.current) return;
+        void loadDir(projectPath, true, true);
+        onError?.(String(e));
+      } finally {
+        if (seq === seqRef.current) setLoadingDirs(new Set());
+      }
+    })();
+  }, [loadDir, projectPath, onError]);
 
   /**
    * 增量刷新：watcher 报来的一批变更路径 → 只重读「变更所在 + 已加载」的目录，
@@ -531,6 +548,9 @@ export const FileTree = memo(function FileTree({
       // 非 silent 会先插一行"加载中"再随响应拔掉，那次行高变化正是点文件时
       // 整树闪一下的来源（项目根不是 FileNode，这行只出现在已展开的祖先目录下）。
       // 未缓存的目录保持非 silent：那里本来就没有内容，提示行是有效的首载反馈。
+      // 这里刻意不合并成一次 listDirs：reveal 命中的祖先通常早已缓存，内容没变时
+      // mergeDirListing 返回原引用、不引起重渲染，批量读的收益近似为零；而批量会被
+      // 最慢的那个目录拖住，定位链整体延后（首载提示反而挂得更久）。
       const cached = childrenMapRef.current;
       await Promise.all([
         loadDir(projectPath, false, cached.has(projectPath)),
@@ -885,12 +905,19 @@ export const FileTree = memo(function FileTree({
     });
   }, []);
 
-  // 外部文件分组顶边拖拽调高：向上拖变高（同底部面板 resizer 模式）
+  // 外部文件分组顶边拖拽调高：向上拖变高（同底部面板 resizer 模式）。
+  // 逐帧只写 DOM，松手才 setState + 落 localStorage——这段以前每帧 setExternalHeight，
+  // 一次拖拽就是几十次整棵树的重渲染（FileTree 的 childrenMap 又整体换引用，
+  // 全部 FileNode 跟着 reconcile），手感发涩
   const externalDrag = useRef<{ startY: number; startH: number } | null>(null);
+  const externalRef = useRef<HTMLDivElement | null>(null);
+  const externalFrame = useRef<number | null>(null);
+  const liveExternalH = useRef(0);
   const startExternalResize = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      liveExternalH.current = externalHeight;
       externalDrag.current = { startY: e.clientY, startH: externalHeight };
       setExternalResizing(true);
     },
@@ -900,16 +927,27 @@ export const FileTree = memo(function FileTree({
     const d = externalDrag.current;
     if (!d) return;
     const maxH = Math.max(EXTERNAL_MIN_H + 40, (rootRef.current?.clientHeight ?? 600) - EXTERNAL_RESERVE_H);
-    setExternalHeight(Math.min(maxH, Math.max(EXTERNAL_MIN_H, d.startH + (d.startY - e.clientY))));
+    liveExternalH.current = Math.min(maxH, Math.max(EXTERNAL_MIN_H, d.startH + (d.startY - e.clientY)));
+    if (externalFrame.current !== null) return;
+    externalFrame.current = requestAnimationFrame(() => {
+      externalFrame.current = null;
+      const el = externalRef.current;
+      if (el) el.style.height = `${liveExternalH.current}px`;
+    });
   }, []);
   const endExternalResize = useCallback(() => {
+    const moved = externalDrag.current !== null;
+    if (externalFrame.current !== null) {
+      cancelAnimationFrame(externalFrame.current);
+      externalFrame.current = null;
+    }
     externalDrag.current = null;
     setExternalResizing(false);
-    // 拖拽结束后持久化最终高度
-    setExternalHeight((h) => {
-      localStorage.setItem("ark.treeExternal.height", String(h));
-      return h;
-    });
+    if (!moved) return;
+    const h = Math.round(liveExternalH.current);
+    if (externalRef.current) externalRef.current.style.height = `${h}px`;
+    setExternalHeight(h);
+    localStorage.setItem("ark.treeExternal.height", String(h));
   }, []);
   useEffect(() => {
     if (!externalResizing) return;
@@ -996,6 +1034,7 @@ export const FileTree = memo(function FileTree({
   const externalSection =
     externalFiles.length > 0 ? (
       <div
+        ref={externalRef}
         className={`tree-external ${externalCollapsed ? "collapsed" : ""} ${externalResizing ? "dragging" : ""}`}
         style={externalCollapsed ? undefined : { height: externalHeight }}
       >

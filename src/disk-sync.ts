@@ -139,7 +139,13 @@ export function createDiskRevalidator<
   F extends SyncableTab & T,
 >(deps: RevalidatorDeps<T, F>): DiskRevalidator {
   const checking = new Set<string>();
-  const queued = new Set<string>();
+  /**
+   * 巡检在跑时又到达的请求：值 = 该请求是否带 force。
+   * 不能只记「有没有排队」——force 语义是「事件已证明磁盘变了，别信 mtime 戳」，
+   * 若被降级成非 force 重跑，同秒同长度的改写就会因为戳没变而被跳过。
+   * 取 OR：只要有一轮是 force，这一轮就按 force 做。
+   */
+  const queued = new Map<string, boolean>();
   const saving = new Set<string>();
 
   const findTab = (path: string): F | null => {
@@ -148,50 +154,65 @@ export function createDiskRevalidator<
   };
 
   const run = async (path: string, force: boolean): Promise<void> => {
-    for (let pass = 0; pass < MAX_PASSES; pass++) {
-      queued.delete(path);
-      const live = findTab(path);
-      if (!live) return; // 标签已关闭
-      // 首次读取还在路上：不抢跑（force 路径同样适用，否则会和回填互相覆盖）
-      if (live.content === null) return;
-      if (!force) {
-        const stamp = await deps.readStamp(path);
-        if (decideByStamp(live, stamp).kind === "skip") {
-          // 本轮跳过，但期间排队了新事件：刚读到的戳可能是写前的，再确认一轮
-          if (!queued.has(path)) return;
-          continue;
+    // 排队请求可能带 force：把它并进下一轮的判定，不能只记「有没有排队」——
+    // 降级成非 force 会让「同秒同长度改写」因为戳没变而被跳过
+    let needForce = force;
+    try {
+      for (let pass = 0; pass < MAX_PASSES; pass++) {
+        const live = findTab(path);
+        if (!live) return; // 标签已关闭
+        // 首次读取还在路上：不抢跑（force 路径同样适用，否则会和回填互相覆盖）
+        if (live.content === null) return;
+        if (!needForce) {
+          const stamp = await deps.readStamp(path);
+          if (decideByStamp(live, stamp).kind === "skip") {
+            // 本轮跳过，但期间排队了新事件：刚读到的戳可能是写前的，再确认一轮
+            const next = queued.get(path);
+            if (next === undefined) return;
+            queued.delete(path);
+            needForce = next;
+            continue;
+          }
         }
+        const disk = await deps.readContent(path);
+        deps.updateTabs((tabs) =>
+          tabs.map((t) => {
+            // 判定用 updater 里的最新标签：读取期间用户可能已经编辑或保存过
+            const file = deps.asFile(t);
+            if (!file || file.path !== path) return t;
+            const d = decideByContent(file, disk);
+            if (d.kind === "stamp-only") {
+              return file.diskStamp === d.stamp ? t : { ...file, diskStamp: d.stamp };
+            }
+            if (d.kind === "reload") {
+              deps.log?.(`外部改动已重载：${path}`);
+              return {
+                ...file,
+                content: d.content,
+                diskStamp: d.stamp,
+                externalModified: false,
+                reloadToken: file.reloadToken + 1,
+              };
+            }
+            if (d.kind === "conflict") {
+              // 有未保存改动：只挂标记、不覆盖用户内容，也**不推进 diskStamp**——
+              // 推进了下次巡检就会因为"戳一致"跳过，标记被清掉后再也不会被发现
+              if (!file.externalModified) deps.log?.(`外部改动与未保存内容冲突：${path}`);
+              return file.externalModified ? t : { ...file, externalModified: true };
+            }
+            return t; // 变成二进制文件：保持现状，不把文本编辑器清空
+          }),
+        );
+        const next = queued.get(path);
+        if (next === undefined) return;
+        queued.delete(path);
+        needForce = next;
       }
-      const disk = await deps.readContent(path);
-      deps.updateTabs((tabs) =>
-        tabs.map((t) => {
-          // 判定用 updater 里的最新标签：读取期间用户可能已经编辑或保存过
-          const file = deps.asFile(t);
-          if (!file || file.path !== path) return t;
-          const d = decideByContent(file, disk);
-          if (d.kind === "stamp-only") {
-            return file.diskStamp === d.stamp ? t : { ...file, diskStamp: d.stamp };
-          }
-          if (d.kind === "reload") {
-            deps.log?.(`外部改动已重载：${path}`);
-            return {
-              ...file,
-              content: d.content,
-              diskStamp: d.stamp,
-              externalModified: false,
-              reloadToken: file.reloadToken + 1,
-            };
-          }
-          if (d.kind === "conflict") {
-            // 有未保存改动：只挂标记、不覆盖用户内容，也**不推进 diskStamp**——
-            // 推进了下次巡检就会因为"戳一致"跳过，标记被清掉后再也不会被发现
-            if (!file.externalModified) deps.log?.(`外部改动与未保存内容冲突：${path}`);
-            return file.externalModified ? t : { ...file, externalModified: true };
-          }
-          return t; // 变成二进制文件：保持现状，不把文本编辑器清空
-        }),
-      );
-      if (!queued.has(path)) return;
+    } finally {
+      // 轮数耗尽、标签关闭、首次读在路上、读盘抛错——所有提前退出的路径都要清掉
+      // 排队标记。留着它会让下一次巡检无故走强读（每次整文件重读），而事件本身
+      // 已经过期：内容早已不在这个路径上（或下一次事件/聚焦会重新触发）。
+      queued.delete(path);
     }
   };
 
@@ -200,7 +221,9 @@ export function createDiskRevalidator<
       if (deps.isPreview(path)) return;
       if (saving.has(path)) return;
       if (checking.has(path)) {
-        queued.add(path); // 已有巡检在跑：排队再跑一轮，别把读到一半的版本当最新
+        // 已有巡检在跑：排队再跑一轮，别把读到一半的版本当最新。
+        // force 取 OR：只要其中一次来自 watcher 事件，这一轮就必须强读
+        queued.set(path, force || (queued.get(path) ?? false));
         return;
       }
       checking.add(path);

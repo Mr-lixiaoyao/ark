@@ -141,27 +141,54 @@ pub fn run() {
                 post_monitor_self_test();
             }
 
-            // 文件变化监听：watcher 回调 -> 通道 -> 后台任务 300ms 批量 emit 到前端。
+            // 文件变化监听：watcher 回调 -> 通道 -> 后台任务批量 emit 到前端。
             // 有界通道（2048）：高频变更（npm install/cargo build）时消费端跟不上也不会
-            // 无限堆内存，满时丢弃的事件由下次 list_dir 全量读取兜底
+            // 无限堆内存；丢了多少记在 dropped 上，消费端据此通知前端整树刷新兜底
             let (fs_tx, fs_rx) = std::sync::mpsc::sync_channel::<String>(2048);
+            let fs_dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             app.manage(watcher::WatcherState {
                 tx: fs_tx,
+                dropped: fs_dropped.clone(),
                 watcher: std::sync::Mutex::new(None),
             });
             // recv_timeout 是同步阻塞调用：跑在 async 任务里会永久占用一个 Tokio
             // worker 线程，必须放 spawn_blocking
             tauri::async_runtime::spawn_blocking(move || {
+                // 批量窗口按「第一条事件到达的时刻 + FS_FLUSH_MS」算，而不是靠
+                // recv_timeout 的超时分支：持续事件流下每次 recv 都成功返回，
+                // 超时分支永远走不到，pending 会无限增长且一次都不 emit
+                // （构建期间前端表现为「文件树彻底停更」）。
+                const FS_FLUSH_MS: u64 = 300;
+                const FS_IDLE_WAIT_MS: u64 = 1000;
                 let mut pending: Vec<String> = Vec::new();
+                let mut deadline: Option<std::time::Instant> = None;
                 loop {
-                    match fs_rx.recv_timeout(Duration::from_millis(300)) {
-                        Ok(p) => pending.push(p),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if !pending.is_empty() {
-                                let _ = handle.emit("fs://changed", pending.clone());
-                                pending.clear();
-                            }
+                    // 先判到点再收：否则事件源源不断时 deadline 再紧也轮不到 emit
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        if !pending.is_empty() {
+                            let _ = handle.emit("fs://changed", std::mem::take(&mut pending));
                         }
+                        deadline = None;
+                        // 丢过事件：整树刷新 + 巡检已开标签，别让树停在旧状态
+                        if fs_dropped.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
+                            let _ = handle.emit("fs://overflow", ());
+                        }
+                        continue;
+                    }
+                    let wait = match deadline {
+                        Some(d) => d.saturating_duration_since(std::time::Instant::now()),
+                        None => Duration::from_millis(FS_IDLE_WAIT_MS),
+                    };
+                    match fs_rx.recv_timeout(wait) {
+                        Ok(p) => {
+                            if deadline.is_none() {
+                                deadline = Some(
+                                    std::time::Instant::now() + Duration::from_millis(FS_FLUSH_MS),
+                                );
+                            }
+                            pending.push(p);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
@@ -308,6 +335,7 @@ pub fn run() {
             git::git_file_at_head_cmd,
             git::git_diff_file_cmd,
             git::git_log_cmd,
+            git::git_commit_stats_cmd,
             git::git_commit_files_cmd,
             git::git_file_at_rev_cmd,
             git::git_merge_cmd,

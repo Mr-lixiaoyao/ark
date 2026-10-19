@@ -1,6 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::State;
@@ -9,35 +10,57 @@ use crate::logger::{self, LoggerState};
 
 /// watcher 状态：当前监听器 + 事件通道（后台任务批量 emit 到前端）
 pub struct WatcherState {
-    /// 有界通道：高频变更时满则丢弃（下次 list_dir 兜底），不在内存无限堆积
+    /// 有界通道：高频变更时满则丢弃，不在内存无限堆积
     pub tx: mpsc::SyncSender<String>,
+    /// 因通道满被丢弃的事件数：消费端发现它涨了就通知前端整树刷新兜底
+    pub dropped: Arc<AtomicUsize>,
     pub watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
-/// 构建产物/依赖/系统目录：文件树本就按 .gitignore 过滤，监听它们只会制造无意义刷新
-const IGNORED_DIRS: [&str; 15] = [
+/// 构建产物/依赖/系统目录：监听它们只会制造无意义刷新。
+/// 这份名单必须覆盖 `files.rs` 的 `is_skipped_dir`——索引会跳过的目录如果仍被
+/// 监听，事件会持续灌进 2048 的有界通道并把真正要刷新的修改挤掉（曾漏掉
+/// `.gradle`/`.m2`/`out`/`vendor`/`coverage`，表现为文件树长时间不更新）。
+const IGNORED_DIRS: [&str; 29] = [
     ".git",
+    ".svn",
+    ".hg",
+    "CVS",
     "node_modules",
+    ".pnpm-store",
+    ".yarn",
+    ".turbo",
     "target",
     "dist",
     "build",
-    ".vite",
+    "out",
+    "vendor",
+    "coverage",
     ".next",
     ".nuxt",
+    ".vite",
     ".cache",
+    ".gradle",
+    ".m2",
+    ".m2repo",
     ".idea",
-    ".svn",
+    "Pods",
+    "DerivedData",
     ".venv",
     "venv",
     "__pycache__",
-    "Pods",
+    ".pytest_cache",
+    ".mypy_cache",
 ];
 
-fn is_ignored(path: &Path) -> bool {
+/// 只匹配「相对监听根」的路径分量。按绝对路径任意分量匹配时，项目本身落在
+/// `~/dev/target/proj` 这类目录下会让整个项目的事件被误吞。
+fn is_ignored(path: &Path, root: &Path) -> bool {
     if path.file_name().and_then(|n| n.to_str()) == Some(".DS_Store") {
         return true;
     }
-    path.components().any(|c| {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().any(|c| {
         let name = c.as_os_str().to_string_lossy();
         IGNORED_DIRS.iter().any(|d| name.as_ref() == *d)
     })
@@ -52,33 +75,58 @@ pub async fn watch_project(
 ) -> Result<(), String> {
     // 仅在锁内 drop 旧监听器并取所需句柄：创建 watcher 与递归 watch 对大目录
     // 可能耗时数百毫秒，不能在临界区内做（阻塞其他 watch_project 调用与 async 线程）
-    let tx = {
+    let (tx, dropped) = {
         let mut guard = state.watcher.lock().map_err(|e| e.to_string())?;
         *guard = None; // drop 旧监听器
-        state.tx.clone()
+        (state.tx.clone(), state.dropped.clone())
     };
 
     let log_path = logger.path.clone();
     let log_lock = logger.lock.clone();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+    let log_size = logger.size.clone();
+    let root = PathBuf::from(&path);
+    // 回调里要按监听根做相对路径判断，闭包捕获一份
+    let ignore_root = root.clone();
+    let build_root = root.clone();
+    // FSEvents（macOS 上的推荐实现）的建立与递归登记要遍历整棵目录树，几万文件的
+    // 项目实测数百毫秒。这段是同步阻塞代码，直接跑在 async 体里会占住 Tokio 的
+    // async 线程（默认只有一个 worker 也是可能的），期间所有其它 IPC 都排在后面
+    let watcher = tauri::async_runtime::spawn_blocking(move || {
+        let mut watcher = notify::recommended_watcher(
+            move |res: notify::Result<notify::Event>| match res {
         Ok(event) => {
             for p in event.paths {
-                if is_ignored(&p) {
+                if is_ignored(&p, &ignore_root) {
                     continue;
                 }
-                // try_send：通道满（2048）时丢弃事件，靠下次全量读取兜底
-                let _ = tx.try_send(p.to_string_lossy().into_owned());
+                // try_send：通道满（2048）时丢弃事件，但记一笔账——
+                // 消费端据此 emit fs://overflow 让前端整树刷新兜底
+                if tx.try_send(p.to_string_lossy().into_owned()).is_err() {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
-        Err(e) => {
-            logger::write_line(&log_path, &log_lock, "warn", "watcher", &format!("监听事件错误：{e}"));
-        }
-    })
-    .map_err(|e| format!("无法创建文件监听：{e}"))?;
+                Err(e) => {
+                    logger::write_line(
+                        &log_path,
+                        &log_lock,
+                        &log_size,
+                        "warn",
+                        "watcher",
+                        &format!("监听事件错误：{e}"),
+                    );
+                }
+            },
+        )
+        .map_err(|e| format!("无法创建文件监听：{e}"))?;
 
-    watcher
-        .watch(Path::new(&path), RecursiveMode::Recursive)
-        .map_err(|e| format!("无法监听目录：{e}"))?;
+        watcher
+            .watch(&build_root, RecursiveMode::Recursive)
+            .map_err(|e| format!("无法监听目录：{e}"))?;
+        Ok::<_, String>(watcher)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     {
         // 创建完成后短暂加锁存入。期间若用户极速切换项目，后一次 watch_project

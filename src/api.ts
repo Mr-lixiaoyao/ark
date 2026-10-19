@@ -101,6 +101,9 @@ export interface GitLogEntry {
   time: number;
   parents: string[];
   refs: Array<{ name: string; kind: "head" | "local" | "remote" | "tag" | string }>;
+}
+
+export interface GitCommitStat {
   changed_files: number;
   additions: number;
   deletions: number;
@@ -160,8 +163,8 @@ export const listDir = (path: string, force?: boolean) =>
  * 且 Rust 侧对同一仓库的 git 状态只失效一次（否则每个目录各跑一遍全仓扫描）。
  * nodes 为 null 表示该目录已不存在。
  */
-export const listDirs = (paths: string[]) =>
-  invoke<{ path: string; nodes: TreeNode[] | null }[]>("list_dirs", { paths });
+export const listDirs = (paths: string[], force?: boolean) =>
+  invoke<{ path: string; nodes: TreeNode[] | null }[]>("list_dirs", { paths, force: force ?? false });
 export const searchFiles = (path: string, query: string, limit?: number) =>
   invoke<TreeNode[]>("search_files", { path, query, limit });
 /** 全局内容搜索：scope + generation 用来取消同一入口的旧扫描。 */
@@ -250,6 +253,9 @@ export interface GitCommitFile {
 /** 提交修改的文件列表（与第一父提交 diff；id 支持短哈希等 git revision 语法） */
 export const gitCommitFiles = (path: string, id: string) =>
   invoke<GitCommitFile[]>("git_commit_files_cmd", { path, id });
+/** 单个提交的改动统计（列表接口不再返回，展开提交时才查） */
+export const gitCommitStats = (path: string, id: string) =>
+  invoke<GitCommitStat>("git_commit_stats_cmd", { path, id });
 
 export interface GitRevFile {
   /** "text" | "binary" | "missing" */

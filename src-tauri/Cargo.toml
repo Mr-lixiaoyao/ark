@@ -74,3 +74,13 @@ block2 = "0.6"
 keyring = { version = "3", features = ["windows-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service"] }
+
+# release 构建优化：默认没有 lto 且 codegen-units=16，libgit2/notify 这些热路径
+# 跨 crate 无法内联；产物还带着完整符号表（.app 体积虚高）。thin lto 只多花构建
+# 时间，运行期没有副作用。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# 不开 panic = "abort"：单个命令 panic 时让 unwind 把错误回给前端，
+# abort 会让整个 App 直接退出（用户视角就是「点一下就闪退」）

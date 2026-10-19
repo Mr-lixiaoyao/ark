@@ -52,7 +52,11 @@ if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
 
-/** 悬挂指定目录的 listDir（模拟慢后端），用于观察「请求进行中」那一刻的 DOM */
+/**
+ * 悬挂指定目录的读取（模拟慢后端），用于观察「请求进行中」那一刻的 DOM。
+ * 同时接管单个与批量接口：reveal 定位现在一次 listDirs 读回根 + 祖先目录，
+ * 只挡 listDir 会让挂起效果失效、测试变成「什么都没发生」。
+ */
 function hangListDir(files: Record<string, TreeNode[]>, hangPaths: string[]) {
   const waiting: Array<{ path: string; resolve: (nodes: TreeNode[]) => void }> = [];
   vi.mocked(listDir).mockImplementation((path: string) => {
@@ -60,6 +64,15 @@ function hangListDir(files: Record<string, TreeNode[]>, hangPaths: string[]) {
     return new Promise<TreeNode[]>((resolve) => {
       waiting.push({ path, resolve });
     });
+  });
+  vi.mocked(listDirs).mockImplementation((paths: string[]) => {
+    const listings = paths.map((path) => {
+      if (!hangPaths.includes(path)) return Promise.resolve({ path, nodes: files[path] ?? [] });
+      return new Promise<{ path: string; nodes: TreeNode[] | null }>((done) => {
+        waiting.push({ path, resolve: (nodes) => done({ path, nodes }) });
+      });
+    });
+    return Promise.all(listings);
   });
   return {
     pending: () => waiting.map((w) => w.path),
@@ -203,6 +216,36 @@ describe("FileTree 刷新粒度", () => {
     await render({ seq: 2, paths: ["/repo/src/x.ts"] });
     expect(nodeAt("/repo/a.ts")).toBe(untouched);
     expect(nodeAt("/repo/src/x.ts")).toBe(expandedChild);
+  });
+
+  it("整树刷新走一次批量接口，不是每个已展开目录各发一次", async () => {
+    serve({
+      [PROJECT]: [dir("/repo/src"), dir("/repo/lib")],
+      "/repo/src": [file("/repo/src/x.ts")],
+      "/repo/lib": [file("/repo/lib/y.ts")],
+    });
+    await render({ seq: 0, paths: null });
+    await expand("/repo/src");
+    await expand("/repo/lib");
+    const before = vi.mocked(listDir).mock.calls.length;
+
+    // 一次 git 操作 = 整树刷新：必须一次 listDirs 覆盖根与所有已展开目录，
+    // 且带 force（git 操作后不能吃 30s 状态缓存）
+    vi.mocked(listDirs).mockResolvedValue([
+      { path: PROJECT, nodes: [dir("/repo/src"), dir("/repo/lib"), file("/repo/new.ts")] },
+      { path: "/repo/src", nodes: [file("/repo/src/x.ts", "M")] },
+      { path: "/repo/lib", nodes: [file("/repo/lib/y.ts")] },
+    ]);
+    await render({ seq: 1, paths: null });
+
+    expect(vi.mocked(listDirs)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(listDirs)).toHaveBeenCalledWith(
+      [PROJECT, "/repo/src", "/repo/lib"],
+      true,
+    );
+    expect(vi.mocked(listDir).mock.calls.length).toBe(before); // 没有退回逐个重读
+    expect(nodeAt("/repo/new.ts")).not.toBeNull();
+    expect(nodeAt("/repo/src/x.ts")?.textContent).toContain("M");
   });
 
   it("目录被删除时连它的缓存一起剪掉，不再出现在树上", async () => {
