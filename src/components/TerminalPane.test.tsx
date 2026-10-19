@@ -192,21 +192,49 @@ describe("TerminalPane 多格布局", () => {
     expect(document.querySelectorAll(".term-pane-tab")).toHaveLength(5);
   });
 
-  /** 借格内 tab 条起拖（面板栏 chips 由 App 渲染，这里没有 DOM 挂点） */
-  const dragTab = (el: Element) => {
-    const ev = new Event("dragstart", { bubbles: true }) as Event & { dataTransfer: unknown };
-    (ev as unknown as { dataTransfer: unknown }).dataTransfer = { effectAllowed: "", setData: () => {} };
-    el.dispatchEvent(ev);
+  /**
+   * 拖会话走的是指针事件（不是 HTML5 拖放——macOS 的 Tauri 壳里 dragover/drop
+   * 到不了 DOM，见 src/terminal-drag.ts 顶部）。落点判定用 getBoundingClientRect
+   * 自己算，所以这里给每个格一个互不重叠的矩形，按真实几何来。
+   */
+  const PANE_W = 200;
+  const PANE_H = 100;
+  const stubPaneRects = () => {
+    panes().forEach((el, i) => {
+      const rect = {
+        left: i * PANE_W,
+        top: 0,
+        width: PANE_W,
+        height: PANE_H,
+        right: (i + 1) * PANE_W,
+        bottom: PANE_H,
+        x: i * PANE_W,
+        y: 0,
+        toJSON: () => {},
+      };
+      el.getBoundingClientRect = () => rect as DOMRect;
+    });
   };
 
-  /** 在指定 pane 上抛一个 dragover / drop，落点用比例坐标给定 */
-  const dropOn = async (pane: Element, fx: number, fy: number, kind: "dragover" | "drop") => {
-    const rect = { left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100, x: 0, y: 0, toJSON: () => {} };
-    pane.getBoundingClientRect = () => rect as DOMRect;
-    const ev = new Event(kind, { bubbles: true }) as Event & { dataTransfer: unknown; clientX: number; clientY: number };
-    Object.assign(ev, { dataTransfer: { dropEffect: "" }, clientX: rect.width * fx, clientY: rect.height * fy });
+  /** 在 tab 上按下并拖到第 targetIndex 个格的 (fx, fy)（比例坐标）：不松手，可断言中途落点 */
+  const dragFrom = async (tab: Element, targetIndex: number, fx: number, fy: number) => {
     await act(async () => {
-      pane.dispatchEvent(ev);
+      tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 0 }));
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new MouseEvent("mousemove", {
+          bubbles: true,
+          clientX: targetIndex * PANE_W + PANE_W * fx,
+          clientY: PANE_H * fy,
+        }),
+      );
+    });
+  };
+
+  const releaseDrag = async (index = 0) => {
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: index * PANE_W + PANE_W / 2, clientY: PANE_H / 2 }));
     });
   };
 
@@ -225,12 +253,12 @@ describe("TerminalPane 多格布局", () => {
     });
     await flush();
     const moved = tb.current!.sessions[0].id;
+    stubPaneRects();
 
-    dragTab(document.querySelectorAll(".term-pane-tab")[0]);
     const target = panes()[1];
-    await dropOn(target, 0.5, 0.5, "dragover");
+    await dragFrom(document.querySelectorAll(".term-pane-tab")[0], 1, 0.5, 0.5);
     expect(target.className).toContain("drop-center");
-    await dropOn(target, 0.5, 0.5, "drop");
+    await releaseDrag(1);
     await flush();
 
     // 会话搬进了目标格，两格都还在（源格还剩一个会话）
@@ -247,11 +275,11 @@ describe("TerminalPane 多格布局", () => {
     await flush();
     const source = panes()[0];
     const dragged = tb.current!.sessions[0].id;
+    stubPaneRects();
 
-    dragTab(document.querySelectorAll(".term-pane-tab")[0]);
-    await dropOn(source, 0.95, 0.5, "dragover");
+    await dragFrom(document.querySelectorAll(".term-pane-tab")[0], 0, 0.95, 0.5);
     expect(source.className).toContain("drop-right");
-    await dropOn(source, 0.95, 0.5, "drop");
+    await releaseDrag(0);
     await flush();
 
     // 右边多出一格，且被拖的终端在新格里（有焦点）
@@ -260,5 +288,95 @@ describe("TerminalPane 多格布局", () => {
     expect(focused).not.toBe(source);
     expect(tb.current!.sessions.map((s) => s.id)).toContain(dragged);
     expect(focused.querySelectorAll(".term-host.active")).toHaveLength(1);
+  });
+
+  it("只是点一下 tab（没拖过阈值）：不出现落点提示，也不改布局", async () => {
+    const tb = await mount();
+    await act(async () => {
+      tb.current!.newTerminal();
+    });
+    await flush();
+    stubPaneRects();
+    const before = panes().length;
+
+    const tab = document.querySelectorAll(".term-pane-tab")[0] as HTMLElement;
+    await act(async () => {
+      tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+    });
+    // 指头动了 2px：没到阈值，仍算点击
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 12, clientY: 10 }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 12, clientY: 10 }));
+    });
+    await flush();
+
+    expect(document.querySelectorAll(".term-pane[class*='drop-']")).toHaveLength(0);
+    expect(panes()).toHaveLength(before);
+  });
+
+  it("拖出去又没落在任何格上：松手后那一下 click 不再切终端（拖拽的尾巴）", async () => {
+    const tb = await mount();
+    await act(async () => {
+      tb.current!.newTerminal();
+    });
+    await flush();
+    stubPaneRects();
+    const second = tb.current!.sessions[1].id;
+    // 先让第二个成为活动会话：拖拽若没生效，activeId 就该还是它
+    await act(async () => {
+      tb.current!.select(second);
+    });
+    await flush();
+    expect(tb.current!.activeId).toBe(second);
+
+    // 把第一个会话拖到所有格之外（超出矩形范围）松手：算"拖过"，但没有落点
+    const tab = document.querySelectorAll(".term-pane-tab")[0] as HTMLElement;
+    await act(async () => {
+      tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: -100, clientY: -100 }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: -100, clientY: -100 }));
+    });
+    await flush();
+    expect(tb.current!.activeId).toBe(second); // 没落点 = 布局不动
+
+    // 浏览器在 mouseup 后会补一次 click：不能把它当成"点一下切终端"
+    await act(async () => {
+      tab.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(tb.current!.activeId).toBe(second);
+  });
+
+  it("对照：没有拖拽的普通点击照旧切终端（别把点击一起挡掉）", async () => {
+    const tb = await mount();
+    await act(async () => {
+      tb.current!.newTerminal();
+    });
+    await flush();
+    stubPaneRects();
+    const [first, second] = tb.current!.sessions.map((s) => s.id);
+    await act(async () => {
+      tb.current!.select(second);
+    });
+    await flush();
+
+    const tab = document.querySelectorAll(".term-pane-tab")[0] as HTMLElement;
+    await act(async () => {
+      tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 5, clientY: 5 }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 5, clientY: 5 }));
+    });
+    await act(async () => {
+      tab.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(tb.current!.activeId).toBe(first);
   });
 });

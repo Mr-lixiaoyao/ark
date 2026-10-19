@@ -3283,7 +3283,7 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  /* 必须跟 xterm 的背景同色：.term-host 有 10px/6px 内边距，留白处就是这个底色，
+  /* 必须跟 xterm 的背景同色：.term-host 内缩了 10px/6px，留白处就是这个底色，
      写死近黑（曾经是 #17171c）会在终端左侧和顶部露出一圈"黑边" */
   background: var(--panel-bg);
 }
@@ -3428,8 +3428,15 @@ body[data-platform="macos"] .title-bar {
 }
 .term-host {
   position: absolute;
-  inset: 0;
-  padding: 6px 0 6px 10px;
+  /* 留白必须走 inset，不能写 padding：@xterm/addon-fit 的 proposeDimensions() 拿
+     getComputedStyle(父元素).height 当可用高度，却只减 .xterm 自己的 padding——父元素的
+     padding 一分都不算；而 * { box-sizing: border-box } 下 WKWebView 的 getComputedStyle()
+     给的是 border-box 高度（含上下各 6px，实测 WebKit：padding 版 1275px / 无 padding 版
+     1263px，同一容器）。于是每格多算一行：面板拉高到 1275px 时算成 floor(1275/17)=75 行，
+     而正确值是 floor(1263/17)=74 行 —— 最后一行（正好是用户正在输入的那行）被面板底边裁掉
+     下半截，画布还越界 5px 盖住状态栏。无 padding 时 content-box 与 border-box 读数一致，
+     两种 box 模型、所有引擎都算得对；gap 处露出的仍是 .terminal-wrap 的底色，观感不变。 */
+  inset: 6px 0 6px 10px;
   display: none;
 }
 .term-host.active {

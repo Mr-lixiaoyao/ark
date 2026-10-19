@@ -47,6 +47,7 @@ import type { FileTab, Tab } from "./components/EditorArea";
 import { previewKind } from "./components/BinaryPreview";
 import { createDiskRevalidator, staleCandidatePaths } from "./disk-sync";
 import { parentDirOf } from "./tree-refresh";
+import { needsRevealFallback } from "./tree-reveal";
 import type { ChangeFileActions } from "./components/GitPanel";
 // 编辑器区（含 Monaco ~4MB）懒加载：项目总览/列表秒开，首次打开文件时才拉取
 const EditorArea = lazy(() =>
@@ -237,8 +238,12 @@ export default function App() {
   // 当前激活文件只用于文件树高亮，不触发自动展开或滚动定位。
   const treeHighlightPath =
     activeTab && (activeTab.kind === "file" || activeTab.kind === "diff") ? activeTab.path : null;
+  // activateEditorLocation 已经为这次切换发过 revealRequest 时，这里不再补发：
+  // 一次点击发两个请求（key 各 +1）会让祖先目录被重读两遍，
+  // 那是点文件树时整树闪一下的放大器。判据见 tree-reveal 的 needsRevealFallback。
   useEffect(() => {
     if (!activeTab || (activeTab.kind !== "file" && activeTab.kind !== "diff")) return;
+    if (!needsRevealFallback(treeRevealRequest, treeRevealSeq.current, activeTab.path)) return;
     setTreeRevealRequest({ path: activeTab.path, key: ++treeRevealSeq.current });
   }, [activeTabId, activeTab?.path]); // eslint-disable-line react-hooks/exhaustive-deps
   // 项目外打开的文件（拖入等场景）：文件树单独分组展示
@@ -2089,15 +2094,16 @@ export default function App() {
                             tabIndex={0}
                             aria-pressed={s.id === termTb.activeId}
                             title={s.dir}
-                            /* 拖到某个格子上：中间=移入该格，边缘=在那侧拆出新格 */
-                            draggable
-                            onDragStart={(e) => {
-                              e.dataTransfer.effectAllowed = "move";
-                              e.dataTransfer.setData("text/plain", String(s.id));
-                              termTb.onChipDrag(s.id);
+                            /* 拖到某个格子上：中间=移入该格，边缘=在那侧拆出新格。
+                               走 pointer 拖拽（HTML5 拖放在 macOS 的 Tauri 壳里到不了 DOM，
+                               还会触发原生「松开以打开」蒙层，见 terminal-drag.ts 顶部说明） */
+                            onMouseDown={(e) => {
+                              if (e.button === 0) termTb.startChipDrag(e, s.id);
                             }}
-                            onDragEnd={() => termTb.onChipDrag(null)}
-                            onClick={() => termTb.select(s.id)}
+                            onClick={() => {
+                              if (termTb.dragJustEnded()) return;
+                              termTb.select(s.id);
+                            }}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();

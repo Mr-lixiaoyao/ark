@@ -110,4 +110,16 @@ describe("styles.css", () => {
     expect(rule, "styles.css 缺少 .panel-menu 规则").not.toBeNull();
     expect(rule![0]).toMatch(/position:\s*absolute/);
   });
+
+  // .term-host 的留白只能用 inset，写回 padding 就会静默少一行终端：
+  // @xterm/addon-fit 只减 .xterm 自己的 padding，父元素的 padding 不算，而
+  // * { box-sizing: border-box } 下 WKWebView 的 getComputedStyle().height 是
+  // border-box 高度 → 全屏时多算一行，最后一行（用户正在输入那行）被面板底边裁一半。
+  // 详见 src/terminal-fit.ts 与 styles.css 里 .term-host 的注释。
+  it("终端宿主 .term-host 不能用 padding 留白", () => {
+    const rule = css.match(/\.term-host\s*\{[^}]*\}/);
+    expect(rule, "styles.css 缺少 .term-host 规则").not.toBeNull();
+    expect(rule![0]).not.toMatch(/padding/);
+    expect(rule![0]).toMatch(/inset:\s*6px 0 6px 10px/);
+  });
 });

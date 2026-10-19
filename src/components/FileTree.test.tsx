@@ -42,6 +42,40 @@ function serve(files: Record<string, TreeNode[]>) {
   });
 }
 
+// jsdom 缺这两样，reveal 的滚动定位会直接抛错（CSS.escape 为 undefined）
+if (typeof (globalThis as { CSS?: unknown }).CSS === "undefined") {
+  (globalThis as { CSS: unknown }).CSS = {
+    escape: (value: string) => value.replace(/[^a-zA-Z0-9_\u00a0-\uffff-]/g, (c) => `\\${c}`),
+  };
+}
+if (!Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = () => {};
+}
+
+/** 悬挂指定目录的 listDir（模拟慢后端），用于观察「请求进行中」那一刻的 DOM */
+function hangListDir(files: Record<string, TreeNode[]>, hangPaths: string[]) {
+  const waiting: Array<{ path: string; resolve: (nodes: TreeNode[]) => void }> = [];
+  vi.mocked(listDir).mockImplementation((path: string) => {
+    if (!hangPaths.includes(path)) return Promise.resolve(files[path] ?? []);
+    return new Promise<TreeNode[]>((resolve) => {
+      waiting.push({ path, resolve });
+    });
+  });
+  return {
+    pending: () => waiting.map((w) => w.path),
+    release: async () => {
+      await act(async () => {
+        waiting.splice(0).forEach((w) => w.resolve(files[w.path] ?? []));
+        await Promise.resolve();
+      });
+      await flush();
+    },
+  };
+}
+
+/** 「加载中…」提示行的数量——它的插入/拔除就是用户看到的那次闪动 */
+const treeInfoCount = () => container.querySelectorAll(".tree-info").length;
+
 async function flush() {
   await act(async () => {
     await Promise.resolve();
@@ -49,30 +83,42 @@ async function flush() {
   });
 }
 
+// 回调与 externalFiles 必须是稳定引用：真实 App 传的是 useCallback/常量，
+// 测试里每次渲染新建字面量会让 loadDir 身份变化 → reveal effect 重跑，
+// 于是同一批目录被读两遍（那是测试的假象，不是产品行为）
+const noop = () => {};
+const NO_EXTERNAL: never[] = [];
+const PROPS = {
+  pasteSignal: 0,
+  selectAllSignal: 0,
+  externalFiles: NO_EXTERNAL,
+  onCloseExternal: noop,
+  onOpenFile: noop,
+  onRefresh: noop,
+  onNewFile: noop,
+  onNewDir: noop,
+  onRename: noop,
+  onDelete: noop,
+  onReveal: noop,
+  onOpenTerminal: noop,
+  onError: noop,
+  onToast: noop,
+} as const;
+
 /** 渲染并触发一次外部刷新信号（refresh.seq 变化才会被 FileTree 采纳） */
-async function render(refresh: { seq: number; paths: string[] | null }) {
+async function render(
+  refresh: { seq: number; paths: string[] | null },
+  revealRequest: { path: string; key: number } | null = null,
+) {
   await act(async () => {
     root.render(
       <LangProvider lang="zh">
         <FileTree
           projectPath={PROJECT}
           refresh={refresh}
-          pasteSignal={0}
-          selectAllSignal={0}
           highlightPath={null}
-          revealRequest={null}
-          externalFiles={[]}
-          onCloseExternal={() => {}}
-          onOpenFile={() => {}}
-          onRefresh={() => {}}
-          onNewFile={() => {}}
-          onNewDir={() => {}}
-          onRename={() => {}}
-          onDelete={() => {}}
-          onReveal={() => {}}
-          onOpenTerminal={() => {}}
-          onError={() => {}}
-          onToast={() => {}}
+          revealRequest={revealRequest}
+          {...PROPS}
         />
       </LangProvider>,
     );
@@ -180,5 +226,60 @@ describe("FileTree 刷新粒度", () => {
     expect(nodeAt("/repo/gone")).toBeNull();
     expect(nodeAt("/repo/src/x.ts")).toBeNull(); // src 未展开，本来就不渲染
     expect(nodeAt("/repo/src")).not.toBeNull();
+  });
+});
+
+describe("reveal 定位不闪动", () => {
+  it("已缓存目录的 reveal 重读不挂「加载中」行", async () => {
+    // 展开 src（手动展开，允许有一次首载提示），此时根与 src 都已有缓存
+    const files: Record<string, TreeNode[]> = {
+      [PROJECT]: [dir("/repo/src"), file("/repo/a.ts")],
+      "/repo/src": [dir("/repo/src/deep"), file("/repo/src/x.ts")],
+      "/repo/src/deep": [file("/repo/src/deep/y.ts")],
+    };
+    serve(files);
+    // refresh 对象必须保持同一引用：FileTree 的刷新 effect 以它做依赖，
+    // 每次渲染都新建一个字面量会额外触发 refreshAll（那是测试的假象，不是产品行为）
+    const refresh = { seq: 0, paths: null };
+    await render(refresh);
+    await expand("/repo/src");
+    expect(nodeAt("/repo/src/x.ts")).not.toBeNull();
+    expect(treeInfoCount()).toBe(0); // 稳态：没有加载提示
+
+    // 换成悬挂后端，模拟慢 IPC
+    const backend = hangListDir(files, [PROJECT, "/repo/src"]);
+    await render(refresh, { path: "/repo/src/deep/y.ts", key: 1 });
+    // 请求还挂着：这一刻不许出现「加载中」行（修复前 src 下会挂 1 行——
+    // 项目根不是 FileNode，它的加载提示不渲染成 .tree-info）
+    expect(backend.pending().sort()).toEqual([PROJECT, "/repo/src"].sort());
+    expect(treeInfoCount()).toBe(0);
+
+    await backend.release();
+    // 提示行从未出现过，稳态依旧是 0（旧实现是 0 → N → 0，那一下就是闪动）
+    expect(treeInfoCount()).toBe(0);
+    expect(nodeAt("/repo/src/deep")).not.toBeNull(); // reveal 的展开效果保留
+  });
+
+  it("未缓存目录的 reveal 仍保留首载提示（不误伤空目录反馈）", async () => {
+    const files: Record<string, TreeNode[]> = {
+      [PROJECT]: [dir("/repo/src"), dir("/repo/other")],
+      "/repo/src": [dir("/repo/src/deep")],
+      "/repo/src/deep": [file("/repo/src/deep/y.ts")],
+    };
+    serve(files);
+    // 同上：refresh 保持同一引用，避免测试自己触发整树刷新
+    const refresh = { seq: 0, paths: null };
+    await render(refresh);
+
+    // 目标在未展开的 src 里：src 与 deep 都还没有缓存 → 允许出现提示行，
+    // 否则深层未加载路径的 reveal 看起来像"什么都没发生"
+    const backend = hangListDir(files, ["/repo/src", "/repo/src/deep"]);
+    await render(refresh, { path: "/repo/src/deep/y.ts", key: 1 });
+    expect(backend.pending().sort()).toEqual(["/repo/src", "/repo/src/deep"].sort());
+    expect(treeInfoCount()).toBeGreaterThan(0); // 未缓存 → 首载反馈有效
+
+    await backend.release();
+    expect(nodeAt("/repo/src/deep/y.ts")).not.toBeNull();
+    expect(treeInfoCount()).toBe(0);
   });
 });

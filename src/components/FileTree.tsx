@@ -167,7 +167,7 @@ const FileNode = memo(function FileNode({
   cutPaths: Set<string>;
   onToggle: (path: string) => void;
   /** 触加载入一个目录（懒加载层级深处时，自动预载唯一子目录链） */
-  onLoad: (path: string) => void;
+  onLoad: (path: string, silent?: boolean) => void;
   onOpen: (node: TreeNode) => void;
   /** 节点点击（统一走父组件：普通=单选+打开/展开，⌘=加减选，⇧=范围选） */
   onClick: (e: React.MouseEvent, node: TreeNode) => void;
@@ -210,7 +210,10 @@ const FileNode = memo(function FileNode({
   useEffect(() => {
     if (!isDir || !isOpen) return;
     if (compactTarget && !childrenMap.has(compactTarget) && !loadingDirs.has(compactTarget)) {
-      onLoad(compactTarget);
+      // 静默预载：这是"顺手把链末端补齐"而不是用户手动展开了这一层。
+      // 非 silent 会先挂一行"加载中"再随响应拔掉，展开任何单子目录链
+      // （src → components）都抖一次；reveal 深层未加载路径时同样走这里。
+      onLoad(compactTarget, true);
     }
   }, [isDir, isOpen, compactTarget, childrenMap, loadingDirs, onLoad]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -409,6 +412,10 @@ export const FileTree = memo(function FileTree({
       } finally {
         if (seq === seqRef.current) {
           setLoadingDirs((prev) => {
+            // silent 重读（含 reveal 的巡检）从头到尾没往集合里加过这个 path，
+            // 无条件 new Set 会平白换掉引用，让 FileNode 的 memo 全部失效、
+            // 每次点文件都整树重渲染一遍（内容不变、只换来一次无谓 reconcile）
+            if (!prev.has(path)) return prev;
             const next = new Set(prev);
             next.delete(path);
             return next;
@@ -512,12 +519,23 @@ export const FileTree = memo(function FileTree({
     const reveal = async () => {
       const dirs = revealAncestorDirectories(projectPath, target);
       setExpanded((previous) => {
+        // 目录都已在集合里时返回原引用：每次点击都新建 Set 会让 FileNode 的
+        // memo 全部失效，整棵树跟着重渲染一遍（内容其实没变）
+        if (dirs.every((dir) => previous.has(dir))) return previous;
         const next = new Set(previous);
         dirs.forEach((dir) => next.add(dir));
         return next;
       });
       // 根目录也必须等待：应用恢复现场时 Tab 激活可能早于 FileTree 首次根加载完成。
-      await Promise.all([loadDir(projectPath, false), ...dirs.map((dir) => loadDir(dir, false))]);
+      // 但「已经有缓存的目录」只能用 silent 重读——reveal 是定位不是刷新，
+      // 非 silent 会先插一行"加载中"再随响应拔掉，那次行高变化正是点文件时
+      // 整树闪一下的来源（项目根不是 FileNode，这行只出现在已展开的祖先目录下）。
+      // 未缓存的目录保持非 silent：那里本来就没有内容，提示行是有效的首载反馈。
+      const cached = childrenMapRef.current;
+      await Promise.all([
+        loadDir(projectPath, false, cached.has(projectPath)),
+        ...dirs.map((dir) => loadDir(dir, false, cached.has(dir))),
+      ]);
       if (cancelled) return;
       // React 提交、紧凑目录预载和侧栏布局可能跨多帧完成；短暂重试直到节点出现，
       // 避免恢复现场/深层目录下偶发只高亮却不滚动。
@@ -853,8 +871,11 @@ export const FileTree = memo(function FileTree({
     if (x !== menu.x || y !== menu.y) setMenu((prev) => (prev ? { ...prev, x, y } : prev));
   }, [menu]);
 
-  // 紧凑折叠的自动预载入口（loadDir 已 useCallback 稳定，可安全传给 memo 的 FileNode）
-  const handleLoad = useCallback((p: string) => void loadDir(p, false), [loadDir]);
+  // 紧凑折叠的自动预载入口（loadDir 已 useCallback 稳定，可安全传给 memo 的 FileNode）。
+  // silent 默认 true：预载是后台补齐，不该在链末端插一行"加载中"，否则每次展开
+  // 单子目录链都会抖一下——用户的说法是"点文件树时整棵树闪一下"。
+  // 手动展开（toggle）不走这里，它在 :500 直接调 loadDir(path, false)，仍显示首载提示。
+  const handleLoad = useCallback((p: string, silent = true) => void loadDir(p, false, silent), [loadDir]);
 
   // 外部文件分组：折叠 / 展开并持久化
   const toggleExternal = useCallback(() => {

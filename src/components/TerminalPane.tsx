@@ -5,7 +5,6 @@ import {
   useEffect,
   useRef,
   useState,
-  type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
@@ -15,7 +14,14 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { logAdd, terminalClose, terminalInput, terminalOpen, terminalResize } from "../api";
 import { createImeKeyFilter } from "../terminal-ime";
+import { fitTerminal } from "../terminal-fit";
 import { useT } from "../i18n";
+import {
+  dropEdgeAt,
+  exceedsDragThreshold,
+  pointInRect,
+  type DropEdge,
+} from "../terminal-drag";
 import {
   buildPreset,
   clampAdjacentDelta,
@@ -42,9 +48,6 @@ interface PaneInfo {
   placeholder: boolean;
 }
 
-/** 拖会话到格子上时的落点（落在边缘 = 在该侧拆出新格） */
-type DropEdge = "left" | "right" | "top" | "bottom" | "center";
-
 /** 暴露给面板栏的终端操作（VS Code 式工具条） */
 export interface TermToolbar {
   sessions: SessionInfo[];
@@ -59,8 +62,10 @@ export interface TermToolbar {
   /** 拆分「聚焦格」（不是全局随便挑两个会话） */
   split: (dir: SplitDir) => void;
   applyPreset: (preset: LayoutPreset) => void;
-  /** 面板栏 chips 开始/结束拖动（dragover 阶段读不到 dataTransfer，用引用传递） */
-  onChipDrag: (sessionId: number | null) => void;
+  /** 在面板栏 chip 上按下就开始拖（拖到格子中间=移入，边缘=在那一侧拆出新格） */
+  startChipDrag: (e: ReactMouseEvent, sessionId: number) => void;
+  /** 判断这次 click 是不是刚拖完的尾巴（是就别再当"点一下切终端"） */
+  dragJustEnded: () => boolean;
 }
 
 interface Props {
@@ -159,8 +164,6 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
   const openingRef = useRef<Set<string>>(new Set());
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
-  /** 正在拖的会话 id（面板栏 chips / 格内 tab 条都会写） */
-  const dragSessionRef = useRef<number | null>(null);
   const sashDrag = useRef<SashDrag | null>(null);
   const sashFrame = useRef<number | null>(null);
 
@@ -404,51 +407,104 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     [focusPane, nextPaneId],
   );
 
-  const onChipDrag = useCallback((sessionId: number | null) => {
-    dragSessionRef.current = sessionId;
-    if (sessionId == null) setDropHint(null);
+  /** 每个格的 DOM（落点命中判定用 getBoundingClientRect 自己算，不依赖原生拖放层） */
+  const paneRefs = useRef<Map<string, HTMLElement>>(new Map());
+  /** 正在拖的这套 window 监听：卸载 / 新一轮拖拽开始时必须摘掉，别留下悬挂的会话 */
+  const chipDragTeardown = useRef<(() => void) | null>(null);
+  /** 刚拖完的那一下 click 是拖拽的尾巴，不该再当成"点一下切终端"（带时限，自愈） */
+  const suppressSelectUntil = useRef(0);
+
+  /** 指针落在哪个格、落在该格的哪一块 */
+  const hitPane = useCallback((x: number, y: number): { paneId: string; edge: DropEdge } | null => {
+    for (const [paneId, el] of paneRefs.current) {
+      const rect = el.getBoundingClientRect();
+      if (pointInRect(rect, x, y)) return { paneId, edge: dropEdgeAt(rect, x, y) };
+    }
+    return null;
   }, []);
 
-  /// 落点判定：离某条边框 22% 以内就算"在那侧拆分"，其余算移入该格
-  const onPaneDragOver = useCallback((e: ReactDragEvent, paneId: string) => {
-    if (dragSessionRef.current == null) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
-    const r = e.currentTarget.getBoundingClientRect();
-    const x = (e.clientX - r.left) / Math.max(1, r.width);
-    const y = (e.clientY - r.top) / Math.max(1, r.height);
-    const edges: [DropEdge, number][] = [
-      ["left", x],
-      ["right", 1 - x],
-      ["top", y],
-      ["bottom", 1 - y],
-    ];
-    edges.sort((a, b) => a[1] - b[1]);
-    const edge = edges[0][1] < 0.22 ? edges[0][0] : "center";
-    setDropHint((prev) => (prev && prev.paneId === paneId && prev.edge === edge ? prev : { paneId, edge }));
-  }, []);
-
-  const onPaneDragLeave = useCallback((e: ReactDragEvent, paneId: string) => {
-    // 只是在格内部子元素间移动：别清了又画，抖得厉害
-    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-    setDropHint((prev) => (prev?.paneId === paneId ? null : prev));
-  }, []);
-
-  const onPaneDrop = useCallback(
-    (e: ReactDragEvent, paneId: string) => {
-      const sessionId = dragSessionRef.current;
-      dragSessionRef.current = null;
-      setDropHint(null);
-      if (sessionId == null) return;
-      e.preventDefault();
-      const edge = dropHint?.paneId === paneId ? dropHint.edge : "center";
+  const applyDrop = useCallback(
+    (sessionId: number, paneId: string, edge: DropEdge) => {
       if (edge === "center") moveToPane(sessionId, paneId);
       else splitWith(sessionId, paneId, edge);
     },
-    [dropHint, moveToPane, splitWith],
+    [moveToPane, splitWith],
+  );
+
+  /**
+   * 开始拖一个会话（面板栏 chip / 格内 tab 条共用）。
+   *
+   * 用 mousemove/mouseup 而不是 HTML5 拖放：macOS 的 Tauri 壳里 dragover/drop 根本
+   * 到不了 DOM（wry 覆写了 AppKit 的拖放回调且 Tauri 的 handler 恒 true，见
+   * ../terminal-drag.ts 顶部说明），旧实现单测全绿但真机毫无反应。
+   *
+   * 位移超过阈值才算「拖」——否则一次普通点击也会闪出落点提示。
+   * 移动过程中只调 setDropHint，且落点没变时返回原引用，React 直接 bail out，
+   * 所以不需要再套 rAF 合帧。
+   */
+  const startChipDrag = useCallback(
+    (e: ReactMouseEvent, sessionId: number) => {
+      if (e.button !== 0) return;
+      chipDragTeardown.current?.(); // 上一轮没收干净（比如鼠标在窗口外松开）先清掉
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let lastX = startX;
+      let lastY = startY;
+      let dragging = false;
+
+      const onMove = (ev: MouseEvent) => {
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        if (!dragging) {
+          if (!exceedsDragThreshold(startX, startY, lastX, lastY)) return;
+          dragging = true;
+          // 拖过终端上方时别顺手把终端里的文字选中
+          document.body.style.userSelect = "none";
+          document.body.style.cursor = "grabbing";
+        }
+        const hit = hitPane(lastX, lastY);
+        setDropHint((prev) => {
+          if (!hit) return prev === null ? prev : null;
+          return prev && prev.paneId === hit.paneId && prev.edge === hit.edge ? prev : hit;
+        });
+      };
+
+      const finish = (apply: boolean) => {
+        detach();
+        document.body.style.userSelect = "";
+        document.body.style.cursor = "";
+        setDropHint(null);
+        if (!dragging) return; // 没拖动：这就是一次普通点击，交给 onClick
+        suppressSelectUntil.current = Date.now() + 250;
+        if (!apply) return;
+        // 落点用松手时的坐标算：dropHint 可能还停在上一帧
+        const hit = hitPane(lastX, lastY);
+        if (hit) applyDrop(sessionId, hit.paneId, hit.edge);
+      };
+
+      const onUp = () => finish(true);
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") finish(false);
+      };
+      const detach = () => {
+        chipDragTeardown.current = null;
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("keydown", onKey);
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+      window.addEventListener("keydown", onKey);
+      chipDragTeardown.current = detach;
+    },
+    [applyDrop, hitPane],
   );
 
   // ===== 工具条动作（供面板栏调用） =====
+  /** 刚拖完的那一下 click（面板栏 chip 上 mouseup 后必来的 click）不该再切终端 */
+  const dragJustEnded = useCallback(() => Date.now() < suppressSelectUntil.current, []);
+
   const newTerminal = useCallback(() => {
     const dir = defaultDirRef.current;
     if (dir) void openSession(dir);
@@ -500,9 +556,21 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     killAll,
     split,
     applyPreset,
-    onChipDrag,
+    startChipDrag,
+    dragJustEnded,
   });
-  actionsRef.current = { newTerminal, newTerminalInDir, select, kill, killActive, killAll, split, applyPreset, onChipDrag };
+  actionsRef.current = {
+    newTerminal,
+    newTerminalInDir,
+    select,
+    kill,
+    killActive,
+    killAll,
+    split,
+    applyPreset,
+    startChipDrag,
+    dragJustEnded,
+  };
   useEffect(() => {
     onToolbar?.({ sessions, activeId, paneCount: panes.length, ...actionsRef.current });
   }, [sessions, activeId, panes.length, onToolbar]);
@@ -556,6 +624,10 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     });
     return () => {
       void unlisten.then((fn) => fn());
+      // 卸载时可能正拖着一个会话：不摘监听，松手会落在已经拆掉的组件上
+      chipDragTeardown.current?.();
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
       for (const [id, h] of handlesRef.current) {
         h.detachIme();
         h.ro.disconnect();
@@ -581,7 +653,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         existing.ro.observe(node);
         requestAnimationFrame(() => {
           try {
-            existing.fit.fit();
+            fitTerminal(existing.term, existing.fit, node);
             void terminalResize(id, existing.term.rows, existing.term.cols);
           } catch {
             /* 容器还没布局完 */
@@ -626,7 +698,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       term.loadAddon(fit);
       term.open(node);
       try {
-        fit.fit();
+        fitTerminal(term, fit, node);
       } catch {
         /* 容器暂不可见 */
       }
@@ -641,7 +713,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
 
       const ro = new ResizeObserver(() => {
         try {
-          fit.fit();
+          fitTerminal(term, fit, node);
           void terminalResize(id, term.rows, term.cols);
         } catch {
           /* 忽略隐藏时的 fit 失败 */
@@ -739,10 +811,11 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     return (
       <div
         className={`term-pane ${paneId === focusedPaneId ? "focused" : ""} ${hint ? `drop-${hint}` : ""}`}
+        ref={(el) => {
+          if (el) paneRefs.current.set(paneId, el);
+          else paneRefs.current.delete(paneId);
+        }}
         onMouseDown={() => focusPane(paneId)}
-        onDragOver={(e) => onPaneDragOver(e, paneId)}
-        onDragLeave={(e) => onPaneDragLeave(e, paneId)}
-        onDrop={(e) => onPaneDrop(e, paneId)}
       >
         {sessionIds.length > 1 && (
           <div className="term-pane-tabs">
@@ -755,20 +828,21 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
                   role="button"
                   tabIndex={0}
                   title={dir}
-                  onClick={() => select(id)}
+                  onClick={() => {
+                    // 拖拽松手后浏览器还会补一次 click：别把它当成"点一下切终端"
+                    if (dragJustEnded()) return;
+                    select(id);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       select(id);
                     }
                   }}
-                  draggable
-                  onDragStart={(e) => {
-                    dragSessionRef.current = id;
-                    e.dataTransfer.effectAllowed = "move";
-                    e.dataTransfer.setData("text/plain", String(id));
+                  onMouseDown={(e) => {
+                    // 别抢 xterm 的焦点，但要让 pointer 拖拽拿得到起点
+                    if (e.button === 0) startChipDrag(e, id);
                   }}
-                  onDragEnd={() => onChipDrag(null)}
                 >
                   <span className="term-pane-tab-name">{baseName(dir)}</span>
                   <span

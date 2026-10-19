@@ -29,3 +29,21 @@ export function revealAncestorDirectories(projectPath: string, target: string): 
   }
   return directories;
 }
+
+/**
+ * 「激活标签」的兜底是否该补发一次 reveal。
+ *
+ * activateEditorLocation 已经为这次切换发过请求（点文件树、点标签、⌘⇧[ 等），
+ * 再补发一次会让同一次操作产生两个请求、祖先目录被重读两遍——那是点文件树时
+ * 整树闪一下的放大器。只有当 pending 正是「这个路径、且是最后一次发出的」时才跳过；
+ * 关标签 / 恢复现场 / ⌘W 这类只改 activeTabId 的切换必须由调用方补发，
+ * 否则文件树不会跟着定位。
+ */
+export function needsRevealFallback(
+  pending: { path: string; key: number } | null,
+  currentSeq: number,
+  activePath: string | null,
+): boolean {
+  if (!activePath) return false;
+  return !(pending && pending.path === activePath && pending.key === currentSeq);
+}
