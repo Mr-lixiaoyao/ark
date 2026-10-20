@@ -3984,7 +3984,7 @@ select.qi-input {
   flex-direction: column;
   min-height: 0;
   background: var(--panel-bg);
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--panel-border);
   transition: height 0.18s ease;
 }
 .bottom-panel.dragging {
@@ -4003,7 +4003,7 @@ select.qi-input {
 }
 .panel-resizer:hover,
 .panel-resizer[data-dragging] {
-  background: var(--accent, #4a6cf7);
+  background: var(--panel-accent);
   opacity: 0.55;
 }
 .panel-bar {
@@ -4037,7 +4037,7 @@ select.qi-input {
   color: var(--panel-fg);
   background: transparent;
   font-weight: 600;
-  box-shadow: inset 0 -2px 0 var(--accent);
+  box-shadow: inset 0 -2px 0 var(--panel-accent);
 }
 /* 面板栏右侧动作区（VS Code 风格） */
 .panel-actions {
@@ -4156,12 +4156,18 @@ select.qi-input {
 }
 
 /* ---------- 全局搜索面板（⌘⇧F） ---------- */
+/* 底部面板是固定深色、不随主题切换的（见 .bottom-panel 的 token），
+   所以这里一律用 --panel-* 而不是主题自适应的 --fg*/--bg*。
+   历史 bug：输入框用了 var(--fg)，浅色主题下 --fg 是近黑 #24272e，落在
+   深色的 --panel-btn-bg(#2b313a) 上只有 1.1:1，输入的字几乎看不见
+   （用户原话「原来是看不清输入的字」）；分组头/行号/命中行同病。 */
 .search-pane {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--panel-bg);
+  color: var(--panel-fg);
 }
 .search-input-row {
   flex: 0 0 auto;
@@ -4171,7 +4177,7 @@ select.qi-input {
   padding: 6px 10px;
 }
 .search-icon {
-  color: var(--fg-muted);
+  color: var(--panel-fg-muted);
   flex: 0 0 auto;
   display: inline-flex;
 }
@@ -4180,15 +4186,36 @@ select.qi-input {
   min-width: 0;
   background: var(--panel-btn-bg);
   border: 1px solid var(--panel-border);
-  color: var(--fg);
+  color: var(--panel-fg);
   border-radius: 5px;
   padding: 4px 10px;
   font-size: 12px;
   outline: none;
 }
+.search-input::placeholder {
+  color: var(--panel-fg-muted);
+}
 .search-input:focus {
-  border-color: var(--panel-border);
-  box-shadow: 0 0 0 1px var(--accent, #4a6cf7);
+  border-color: var(--panel-accent);
+  box-shadow: 0 0 0 1px var(--panel-accent);
+}
+/* 与日志视图的 .log-btn 同一套面板按钮：面板内不要用 .btn（那是主题自适应底色） */
+.search-btn {
+  flex: 0 0 auto;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-btn-bg);
+  color: var(--panel-btn-fg);
+  font-size: 11px;
+  padding: 3px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.search-btn:hover:not(:disabled) {
+  background: var(--panel-btn-bg-hover);
+}
+.search-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .search-results {
   flex: 1;
@@ -4198,9 +4225,16 @@ select.qi-input {
 }
 .search-empty {
   padding: 20px 16px;
-  color: var(--fg-muted);
+  color: var(--panel-fg-muted);
   font-size: 12px;
   text-align: center;
+}
+/* 汇总条：说明「搜到多少文件/多少处」，命中被上限截断时也在这里说清 */
+.search-summary {
+  flex: 0 0 auto;
+  padding: 2px 12px 6px;
+  color: var(--panel-fg-muted);
+  font-size: 10.5px;
 }
 .search-group {
   margin-bottom: 8px;
@@ -4209,19 +4243,43 @@ select.qi-input {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 12px;
+  padding: 5px 12px;
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--fg-secondary);
+  color: var(--panel-fg);
   position: sticky;
   top: 0;
-  background: var(--panel-bg);
+  background: var(--panel-bar);
   border-bottom: 1px solid var(--panel-border);
 }
-.search-count {
+/* 文件名独占剩余宽度；目录前缀可以被裁，但文件名本身永不缩（flex: 0 0 auto）。
+   不用 direction: rtl 那套「从左边截断」的技巧——bidi 会把路径末尾的 `/` 挪位，
+   在中文/混合路径上更不可控。 */
+.search-file {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.search-dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--panel-fg-muted);
   font-weight: 400;
-  color: var(--fg-muted);
+}
+.search-base {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.search-count {
+  flex: 0 0 auto;
+  font-weight: 400;
+  color: var(--panel-fg-muted);
   font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
 }
 .search-hit {
   display: flex;
@@ -4229,23 +4287,29 @@ select.qi-input {
   gap: 10px;
   width: 100%;
   text-align: left;
-  padding: 3px 12px 3px 30px;
+  padding: 4px 12px 4px 30px;
   font-size: 12px;
   cursor: pointer;
   background: none;
   border: none;
-  color: var(--fg-secondary);
+  color: var(--panel-fg-muted);
   font-family: inherit;
+  border-left: 2px solid transparent;
 }
 .search-hit:hover {
-  background: var(--bg-active);
+  background: var(--panel-hover);
+  color: var(--panel-fg);
+}
+.search-hit:focus-visible {
+  border-left-color: var(--panel-accent);
 }
 .search-line-no {
   flex: 0 0 auto;
   min-width: 30px;
   text-align: right;
-  color: var(--fg-muted);
+  color: var(--panel-fg-faint);
   font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
 }
 .search-line-text {
   flex: 1;
@@ -4255,6 +4319,17 @@ select.qi-input {
   text-overflow: ellipsis;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 11.5px;
+  color: var(--panel-fg-muted);
+}
+.search-hit:hover .search-line-text {
+  color: var(--panel-fg);
+}
+/* 命中词高亮：字号/字重不动，避免整行抖动 */
+.search-line-text mark {
+  background: color-mix(in srgb, var(--panel-accent) 26%, transparent);
+  color: var(--panel-fg);
+  border-radius: 2px;
+  padding: 0 1px;
 }
 
 /* ---------- 命令面板（⌘⇧P） ---------- */

@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { grepFiles, searchFiles, type TreeNode } from "../api";
 import { useT } from "../i18n";
+import { isImeConfirm } from "../ime-confirm";
 import { mergeQuickSearchResults, type QuickSearchResult } from "../quick-search";
 
 interface Props {
@@ -143,6 +144,9 @@ export const TitleBar = memo(function TitleBar(p: Props) {
             }}
             onFocus={() => setOpen(true)}
             onKeyDown={(e) => {
+              // 输入法确认候选的那下回车不当「打开选中项」用：中文打拼音按回车会
+              // 直接打开结果列表里第一项（列表是打字时实时更新的），顺手开错文件
+              if (isImeConfirm(e)) return;
               if (e.key === "Escape") {
                 setOpen(false);
                 setQuery("");

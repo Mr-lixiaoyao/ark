@@ -437,8 +437,10 @@ pub async fn search_files(
 
 /// 内容搜索跳过大于该大小的文件（避免读大产物/二进制）
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// 命中行文本最大展示字符数（超出截断加省略号）
+/// 命中行文本最大展示字符数（超出时以命中处为中心开窗，两侧加省略号）
 const MAX_GREP_LINE_CHARS: usize = 240;
+/// 开窗时命中词两侧各保留的字符数（实际会按 240 预算收窄）
+const MATCH_PAD_CHARS: usize = 40;
 
 /// 同一搜索入口的新请求会使旧扫描尽快退出，避免连续输入时多个全仓扫描叠加。
 static GREP_GENERATIONS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
@@ -508,11 +510,7 @@ fn grep_file(
         }
         let raw = String::from_utf8_lossy(&line);
         let trimmed = raw.trim_end_matches(['\r', '\n']);
-        let text = if trimmed.chars().count() > MAX_GREP_LINE_CHARS {
-            format!("{}…", trimmed.chars().take(MAX_GREP_LINE_CHARS).collect::<String>())
-        } else {
-            trimmed.to_string()
-        };
+        let text = windowed_match_text(trimmed, query);
         matches.push(GrepMatch {
             path: rel_path.clone(),
             abs_path: abs_path.clone(),
@@ -524,6 +522,49 @@ fn grep_file(
         }
     }
     matches
+}
+
+/// 命中行的展示文本：把窗口开到**命中处**附近，而不是从行首硬截。
+///
+/// 从行首取 240 字符时，命中词一旦落在 240 字符之后就被截掉了——列表里会出现
+/// 一行「看起来跟查询毫无关系」的文字（用户报的「结果看着很乱不清晰」有一半来自这里）。
+/// 现在命中处两侧各留 `MATCH_PAD_CHARS`，两侧超出部分用省略号表示。
+fn windowed_match_text(trimmed: &str, query: &str) -> String {
+    if trimmed.chars().count() <= MAX_GREP_LINE_CHARS {
+        return trimmed.to_string();
+    }
+    // 在 char 序列上做大小写不敏感的定位，不碰字节边界
+    let chars: Vec<char> = trimmed.chars().collect();
+    let needle: Vec<char> = query.chars().collect();
+    let lower_chars: Vec<char> = trimmed.to_lowercase().chars().collect();
+    let lower_needle: Vec<char> = query.to_lowercase().chars().collect();
+    if needle.is_empty() || lower_needle.len() > lower_chars.len() {
+        return format!("{}…", trimmed.chars().take(MAX_GREP_LINE_CHARS).collect::<String>());
+    }
+    // to_lowercase 可能改变字符数（如 İ），此时长度对不上，退回行首截断
+    if lower_chars.len() != chars.len() {
+        return format!("{}…", trimmed.chars().take(MAX_GREP_LINE_CHARS).collect::<String>());
+    }
+    let Some(hit) = (0..=lower_chars.len() - lower_needle.len())
+        .find(|&i| lower_chars[i..i + lower_needle.len()] == lower_needle[..])
+    else {
+        return format!("{}…", trimmed.chars().take(MAX_GREP_LINE_CHARS).collect::<String>());
+    };
+    // 命中处两侧先各留一半，余量按「前面不够就补到后面」分配，保证输出不超过预算
+    let budget = MAX_GREP_LINE_CHARS.saturating_sub(lower_needle.len());
+    let pad = MATCH_PAD_CHARS.min(budget / 2);
+    let from = hit.saturating_sub(pad);
+    let tail_pad = pad + budget.saturating_sub(hit - from + pad);
+    let to = (hit + lower_needle.len() + tail_pad).min(chars.len());
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    out.extend(chars[from..to].iter());
+    if to < chars.len() {
+        out.push('…');
+    }
+    out
 }
 
 /// 全局内容搜索（⌘⇧F）：.gitignore 过滤 + 跳过二进制/大文件，逐行子串匹配（不区分大小写）
@@ -1327,5 +1368,31 @@ mod tests {
         assert_eq!(unicode.len(), 1);
         assert_eq!(unicode[0].line, 3);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 命中行超过 240 字符时必须把窗口开到**命中处**：旧实现从行首截断，
+    /// 命中词落在 240 字符之后就被切掉了，列表里那行看起来跟查询毫无关系。
+    #[test]
+    fn grep_long_line_windows_around_match() {
+        // 命中在行尾（前缀 300 个 x，远超 240）
+        let tail_hit = format!("{}NEEDLE", "x".repeat(300));
+        let shown = windowed_match_text(&tail_hit, "NEEDLE");
+        assert!(shown.contains("NEEDLE"), "命中词必须出现在展示文本里：{shown}");
+        assert!(shown.starts_with('…'), "前面被截断要能看出来：{shown}");
+        assert!(shown.chars().count() <= MAX_GREP_LINE_CHARS + 2, "长度要受控：{shown}");
+
+        // 命中在行首
+        let head_hit = format!("NEEDLE{}", "y".repeat(300));
+        let shown = windowed_match_text(&head_hit, "NEEDLE");
+        assert!(shown.starts_with("NEEDLE"));
+        assert!(shown.ends_with('…'));
+
+        // 短行原样返回，不因为开窗而变形
+        assert_eq!(windowed_match_text("short NEEDLE line", "needle"), "short NEEDLE line");
+
+        // 中文命中不能被多字节切坏（char 边界）
+        let cn = format!("{}标注工具{}", "中".repeat(300), "文".repeat(300));
+        let shown = windowed_match_text(&cn, "标注");
+        assert!(shown.contains("标注"), "中文命中词不能被切坏：{shown}");
     }
 }

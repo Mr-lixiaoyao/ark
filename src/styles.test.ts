@@ -77,7 +77,7 @@ function collectUsedClassNames(): Set<string> {
  * 历史遗留：这些类名在本次改动前就没有对应样式（HEAD 版本同样缺失），不算回归。
  * 列出来是为了让本测试只对"新删掉的样式"报警。
  */
-const PRE_EXISTING_UNDEFINED = new Set(["cp-item-title", "search-file", "tab-readonly", "tag-dot"]);
+const PRE_EXISTING_UNDEFINED = new Set(["cp-item-title", "tab-readonly", "tag-dot"]);
 
 describe("styles.css", () => {
   const css = stripComments(CSS_TEXT);
@@ -153,5 +153,31 @@ describe("styles.css", () => {
     expect(rule, "styles.css 缺少 .term-host 规则").not.toBeNull();
     expect(rule![0]).not.toMatch(/padding/);
     expect(rule![0]).toMatch(/inset:\s*6px 0 6px 10px/);
+  });
+
+  // 底部面板是「固定深色、不随主题切换」的一块（见 styles.css 里 .bottom-panel 的
+  // 注释与 --panel-* token 的定义）。历史 bug：搜索面板的输入框用了主题自适应的
+  // var(--fg)，浅色主题下 --fg 是近黑 #24272e，落在深色 --panel-btn-bg(#2b313a) 上
+  // 对比度只有 1.1:1 —— 输入的字几乎看不见，用户报的就是「原来是看不清输入的字」。
+  // 这类混用在浅色主题下静默失效、深色主题下完全正常，tsc/vitest 都不会红，只能靠这里钉住。
+  it("底部面板内的样式只能用 --panel-* 与 --panel 色阶，不得用主题自适应 token", () => {
+    const themeTokens = /var\(--(fg|bg|border|accent)[\w-]*\s*[,)]/;
+    const offenders: string[] = [];
+    const blockRe = /([^{}]+)\{([^{}]*)\}/g;
+    for (const m of css.matchAll(blockRe)) {
+      const sel = m[1].trim();
+      if (sel.startsWith("@") || sel.startsWith("from") || sel.startsWith("to")) continue;
+      // 只看「面板作用域」内的规则：底部面板本身、面板栏、以及面板里的各视图
+      const inPanel = sel.split(",").some((part) =>
+        /\.(bottom-panel|panel-[\w-]*|search-[\w-]*|term-[\w-]*|log-view|log-btn)/.test(part),
+      );
+      if (!inPanel) continue;
+      const hit = m[2].match(themeTokens);
+      if (hit) offenders.push(`${sel} → ${hit[0]}`);
+    }
+    expect(
+      offenders,
+      `底部面板是固定深色的，这里却用了会随主题翻转的 token（浅色主题下会变成近黑/近白而看不见）：\n${offenders.join("\n")}`,
+    ).toEqual([]);
   });
 });

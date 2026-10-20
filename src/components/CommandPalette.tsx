@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n";
+import { isImeConfirm } from "../ime-confirm";
 
 export interface CommandItem {
   id: string;
@@ -69,6 +70,8 @@ export function CommandPalette({ open, commands, onClose }: Props) {
       aria-modal="true"
       aria-label={t("cmd.palette")}
       onKeyDown={(e) => {
+        // 输入法确认候选的那下回车不当「执行选中命令」用（同 ⌘⇧F 搜索面板的处理）
+        if (isImeConfirm(e)) return;
         if (e.key === "Escape") {
           e.preventDefault();
           onClose();
