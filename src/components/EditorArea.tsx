@@ -11,7 +11,7 @@ import { langForPath } from "../lang";
 import { useT } from "../i18n";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { BinaryFileView, previewKind } from "./BinaryPreview";
-import { isMarkdown, shouldPreviewMarkdown } from "../document-preview";
+import { isMarkdown, MAX_AUTO_PREVIEW_CHARS, shouldPreviewMarkdown } from "../document-preview";
 
 export type Tab =
   | {
@@ -441,8 +441,11 @@ export const EditorArea = memo(function EditorArea({
     items: TreeNode[];
     loading: boolean;
   } | null>(null);
+  // 源字符数决定「要不要自动进预览」：大文档的 marked+DOMPurify 净化同步跑在主线程，
+  // 默认预览等于打开即冻 UI（见 document-preview 的 MAX_AUTO_PREVIEW_CHARS）
+  const previewChars = active?.kind === "file" ? (active.content?.length ?? 0) : 0;
   const inPreview = active?.kind === "file"
-    ? shouldPreviewMarkdown(active.path, previewMode[active.tabId])
+    ? shouldPreviewMarkdown(active.path, previewMode[active.tabId], previewChars)
     : false;
   const previewActive = active && active.kind === "file" && isMarkdown(active.path) && active.content !== null;
   const parts = active?.kind === "file" && projectRoot ? breadcrumbParts(active.path, projectRoot) : [];
@@ -534,7 +537,7 @@ export const EditorArea = memo(function EditorArea({
   // marked.parse + DOMPurify——大文档里逐键输入就是「打一个字母卡一下」。这里合并
   // 到一帧结束后再同步一次，输入法连打/连续粘贴只付出一次解析代价。
   useEffect(() => {
-    if (!active || active.kind !== "file" || !shouldPreviewMarkdown(active.path, previewMode[active.tabId])) return;
+    if (!active || active.kind !== "file" || !shouldPreviewMarkdown(active.path, previewMode[active.tabId], active.content?.length ?? 0)) return;
     const ed = editors.current.get(active.tabId);
     if (!ed || isDiff(ed)) return;
     const model = ed.getModel();
@@ -881,6 +884,9 @@ export const EditorArea = memo(function EditorArea({
               <button
                 type="button"
                 className={inPreview ? "active" : ""}
+                // 大文档默认不自动预览（净化会冻 UI）；按钮上说明原因，
+                // 让「为什么这次没直接看到预览」有个可见的解释
+                title={previewChars > MAX_AUTO_PREVIEW_CHARS ? t("md.previewLarge") : undefined}
                 onClick={() => {
                   setBreadcrumbMenu(null);
                   setPreviewMode((prev) => ({ ...prev, [active!.tabId]: true }));
@@ -960,7 +966,7 @@ export const EditorArea = memo(function EditorArea({
                 <div className="editor-empty">{t("ed.loading")}</div>
               ) : (
                 <>
-                  <div style={{ display: shouldPreviewMarkdown(tab.path, previewMode[tab.tabId]) ? "none" : "block", height: "100%" }}>
+                  <div style={{ display: shouldPreviewMarkdown(tab.path, previewMode[tab.tabId], tab.content.length) ? "none" : "block", height: "100%" }}>
                     <FilePane
                       tabId={tab.tabId}
                       path={tab.path}
@@ -978,7 +984,7 @@ export const EditorArea = memo(function EditorArea({
                       onSave={onSave}
                     />
                   </div>
-                  {shouldPreviewMarkdown(tab.path, previewMode[tab.tabId]) && (
+                  {shouldPreviewMarkdown(tab.path, previewMode[tab.tabId], tab.content.length) && (
                     <MarkdownPreview
                       content={previewSrc[tab.tabId] ?? tab.content}
                       fileDir={dirOf(tab.path)}

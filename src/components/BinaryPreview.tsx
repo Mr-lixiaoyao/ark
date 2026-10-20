@@ -240,7 +240,7 @@ function AssetFileView({ path, name, kind }: { path: string; name: string; kind:
     <>
       {kind === "image" && <ImageViewer src={src} name={name} />}
       {kind === "pdf" && (
-        // WKWebView / WebView2 内置 PDF 渲染；asset 协议直读磁盘，不受文本预览 2MB 上限约束
+        // WKWebView / WebView2 内置 PDF 渲染；asset 协议直读磁盘，不受文本打开上限约束
         <iframe className="bin-pdf" src={src} title={name} />
       )}
       {(kind === "video" || kind === "audio") && (

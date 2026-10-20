@@ -360,9 +360,10 @@ pub fn status_map(root: &str) -> HashMap<String, String> {
 
 /// 文件在 HEAD 中的内容（diff 的 original 侧；新文件返回 None）
 /// blob 过大就不取内容：这个函数的返回值会整份经 IPC 传回前端做并排 diff
-/// （`read_file` 有 2MB 上限，这里不设限的话大文件会让半边有内容半边报错，
-/// 还会把几百 MB 的字符串塞进 IPC）。与 read_file 的上限保持一致
-const MAX_HEAD_BLOB_BYTES: usize = 2 * 1024 * 1024;
+/// （`read_file` 有 16MB 上限，这里不设限的话大文件会让半边有内容半边报错，
+/// 还会把几百 MB 的字符串塞进 IPC）。上限直接复用 `read_file` 的常量，
+/// 两处写死各改各的必然漂移成"一边能开一边报错"
+const MAX_HEAD_BLOB_BYTES: usize = crate::files::MAX_PREVIEW_BYTES as usize;
 
 pub fn file_at_head(path: &str, file: &str) -> Option<String> {
     let repo = Repository::discover(path).ok()?;

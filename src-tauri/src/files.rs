@@ -9,8 +9,16 @@ use ignore::{WalkBuilder, WalkState};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
-/// M1 只读预览的最大文件大小（2 MB）
-pub const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+/// 文本/代码文件的可打开上限。
+///
+/// 定 16 MB 是因为 Monaco 自己有一条 20 MB 的线（`LARGE_FILE_SIZE_THRESHOLD`，
+/// 见 monaco-editor 的 textModel）：一旦构造时超过它，`_isTooLargeForTokenization`
+/// 就被永久置位，语法高亮/折叠/bracket 配色全关、之后不可逆。16 MB 既留出余量，
+/// 又能覆盖绝大多数"大文件"（打包产物、日志、生成代码）。
+///
+/// 这个值只管"打开文本"：图片/PDF/音视频走 asset 协议直读磁盘、根本不读内容，
+/// Office 文档走 read_file_binary 另有 MAX_DOCUMENT_BYTES(64 MB)，都不受它影响。
+pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 
 /// git 状态着色缓存有效期：展开目录时复用，避免每次展开都全仓扫描
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -817,8 +825,9 @@ pub async fn read_file(path: String) -> Result<FileContent, String> {    tauri::
         }
         if meta.len() > MAX_PREVIEW_BYTES {
             return Err(format!(
-                "文件过大（{} MB），M1 仅支持预览不超过 2 MB 的文件",
-                meta.len() / 1024 / 1024
+                "文件过大（{} MB），编辑器最多打开 {} MB 的文件",
+                meta.len() / 1024 / 1024,
+                MAX_PREVIEW_BYTES / 1024 / 1024
             ));
         }
         // 戳取「读之前」的 metadata：万一读的瞬间文件又被外部改写，戳会偏旧，

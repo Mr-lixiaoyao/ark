@@ -176,7 +176,7 @@ CREATE TABLE settings (
 | `get_git_info` | `path: string` | `GitInfo` | 单项目徽标刷新（前端 30s 轮询） |
 | `list_dir` | `path: string, force?: bool` | `TreeNode[]` | 目录直接子项（.gitignore 过滤、git 状态着色；懒加载按展开加载，force 强制刷新状态缓存） |
 | `search_files` | `path, query, limit?` | `TreeNode[]` | 按文件名递归搜索（懒加载树的查找入口，默认上限 200 条） |
-| `read_file` | `path: string` | `FileContent` | 读取文件（>2MB 拒绝；二进制检测；附磁盘版本戳 `stamp`） |
+| `read_file` | `path: string` | `FileContent` | 读取文件（>16MB 拒绝；二进制检测；附磁盘版本戳 `stamp`） |
 | `file_stamp` | `path: string` | `FileStamp` | 只 stat 不读内容：判断已打开标签是否还是磁盘上的版本 |
 | `write_file` | `path, content` | `FileStamp` | 保存文件（编辑器 Cmd+S），回传落盘后的版本戳 |
 | `watch_project` | `path: string` | `()` | 切换 notify 监听的项目目录 |

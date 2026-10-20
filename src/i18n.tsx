@@ -244,6 +244,7 @@ const DICT: Record<string, Entry> = {
   "tab.copyFailed": { zh: "复制到剪贴板失败", en: "Failed to copy to clipboard" },
   "md.edit": { zh: "编辑", en: "Edit" },
   "md.preview": { zh: "预览", en: "Preview" },
+  "md.previewLarge": { zh: "文档较大，预览需解析，可能短暂卡顿", en: "Large document; preview may briefly stutter" },
   "bin.actualSize": { zh: "原始尺寸", en: "Actual size" },
   "bin.fitWindow": { zh: "适应窗口", en: "Fit to window" },
   "bin.docError": { zh: "文档预览失败", en: "Failed to preview document" },

@@ -1188,7 +1188,7 @@ export default function App() {
       column: location?.column ?? 1,
     };
     // 图片/PDF/音视频/Office 文档等二进制预览不走 readFile：前两者 asset 协议直读磁盘，
-    // Office 文档由预览组件经 read_file_binary 拉取解析（均不受文本预览 2MB 上限约束）
+    // Office 文档由预览组件经 read_file_binary 拉取解析（均不受文本打开上限约束）
     if (previewKind(node.path)) {
       // asset 协议按需授权。项目目录通常已由 list_projects 整目录放行，但这里再显式放行
       // 一次：否则预览能否成功就依赖「项目列表已加载过」这个前置条件——一旦目录授权没
