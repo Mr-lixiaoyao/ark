@@ -104,7 +104,6 @@ const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: 
   theme: { key: "theme", ser: (v) => String(v) },
   language: { key: "language", ser: (v) => String(v) },
   pollInterval: { key: "poll_interval_secs", ser: (v) => String(v) },
-  badgeInterval: { key: "badge_interval_secs", ser: (v) => String(v) },
   fontSize: { key: "editor_font_size", ser: (v) => String(v) },
   tabSize: { key: "editor_tab_size", ser: (v) => String(v) },
   minimap: { key: "editor_minimap", ser: (v) => (v ? "1" : "0") },
@@ -319,6 +318,8 @@ export default function App() {
 
   const toastSeq = useRef(0);
   const treeTimer = useRef(0);
+  /// 徽标刷新的节流句柄（与文件树的 500ms 分开：两者节奏不同，合并会互相拖）
+  const badgeTimer = useRef(0);
   const showToast = useCallback((msg: string, kind: ToastKind = "info", duration?: number) => {
     const id = ++toastSeq.current;
     setToast({ id, message: msg, kind, duration: duration ?? (kind === "error" ? 7000 : 4200) });
@@ -782,14 +783,13 @@ export default function App() {
     void (async () => {
       try {
         const [
-          list, theme, lang, poll, badge, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed,
+          list, theme, lang, poll, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed,
           sidebarWidth, panelHeight, aiBaseUrl, aiModel, keyFromFile, keyFromDb,
         ] = await Promise.all([
             listProjects(),
             getSetting("theme"),
             getSetting("language"),
             getSetting("poll_interval_secs"),
-            getSetting("badge_interval_secs"),
             getSetting("editor_font_size"),
             getSetting("editor_tab_size"),
             getSetting("editor_minimap"),
@@ -824,8 +824,6 @@ export default function App() {
         if (lang === "zh" || lang === "en") next.language = lang;
         const secs = Number(poll);
         if (Number.isFinite(secs) && secs > 0) next.pollInterval = secs;
-        const badgeSecs = Number(badge);
-        if (Number.isFinite(badgeSecs) && badgeSecs >= 0) next.badgeInterval = badgeSecs;
         const fs = Number(fontSize);
         if (Number.isFinite(fs) && fs >= 10 && fs <= 24) next.fontSize = fs;
         const ts = Number(tabSize);
@@ -960,17 +958,23 @@ export default function App() {
     }
   }, [settings.theme]);
 
-  // 徽标自动刷新：按设置间隔重查选中项目的 git 状态（0 = 关闭）。
+  // 徽标由 watcher 事件驱动刷新（`fs://changed` → 节流 → refreshBadge），
+  // 所以这里不再有"定时重查"的开关：分支名与改动数属于正确性，不该交给
+  // 用户用旋钮决定。窗口回到前台补一次兜底：项目外的文件没有 watcher。
   // 依赖只取路径字符串：applyGitInfo 会更新 projects 里的 branch/dirty_count，
-  // 若依赖整个 selected 对象，每次轮询回来都把定时器清掉重建——间隔永远从头计时。
+  // 若依赖整个 selected 对象，每次刷新回来都把 effect 清掉重建。
   const selectedPath = selected?.path ?? null;
   useEffect(() => {
-    if (!selectedPath) return;
-    const secs = settings.badgeInterval;
-    if (secs <= 0) return;
-    const t = setInterval(() => void refreshBadge(selectedPath), secs * 1000);
-    return () => clearInterval(t);
-  }, [selectedPath, refreshBadge, settings.badgeInterval]);
+    if (!selectedPath) {
+      return;
+    }
+    const un = getCurrentWindow().onFocusChanged(({ payload }) => {
+      if (payload) void refreshBadge(selectedPath);
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [selectedPath, refreshBadge]);
 
   // ===== 磁盘巡检：已打开标签的内容过期时重读 =====
   // 三条触发路径共用：标签被激活、watcher 报来变更、窗口回到前台。
@@ -1031,10 +1035,21 @@ export default function App() {
       for (const path of staleCandidatePaths(tabsRef.current, paths, previewKind)) {
         void disk.revalidate(path, true);
       }
+      // 徽标（分支名 + 脏文件数）：在终端 git checkout / stash、外部工具改文件时
+      // 只有 watcher 能发现。节流 3s 是因为一次保存会连发多个事件，每个都全仓
+      // status 会把编辑卡成幻灯片；后端 status_map_cached 再兜 30s TTL，两层都挡。
+      if (selectedRef.current && badgeTimer.current === 0) {
+        badgeTimer.current = window.setTimeout(() => {
+          badgeTimer.current = 0;
+          const cur = selectedRef.current;
+          if (cur) void refreshBadge(cur.path);
+        }, 3000);
+      }
     }));
     return () => {
       off();
       if (treeTimer.current) window.clearTimeout(treeTimer.current);
+      if (badgeTimer.current) window.clearTimeout(badgeTimer.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

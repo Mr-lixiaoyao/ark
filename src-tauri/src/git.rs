@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use git2::{BranchType, Reference, Repository, Status};
@@ -47,7 +48,128 @@ pub struct GitInfo {
     pub dirty_count: usize,
 }
 
+// ===== git 状态快照缓存 =====
+//
+// 文件树着色与项目徽标共用同一份快照：两者展示的都是"仓库当前脏不脏"，一次全仓
+// status 能同时回答，没必要各扫一遍。缓存放在 git 模块而不是 files 模块，是因为
+// 两个上层都要用它——放在任何一侧都会让另一侧反向依赖。
+
+/// 快照有效期：展开目录/徽标刷新时复用，避免每次触发都全仓扫描
+pub(crate) const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct StatusEntry {
+    at: Instant,
+    /// Arc 包裹：大仓库着色图可能有上万条目，命中时 clone 整个 HashMap 是 O(n)，
+    /// clone Arc 只是引用计数 +1
+    map: Arc<HashMap<String, String>>,
+}
+
+/// 按仓库根缓存的 git 状态着色图（支持一个项目内含多个 git 仓库，各自一份缓存）
+static STATUS_CACHE: OnceLock<Mutex<HashMap<PathBuf, StatusEntry>>> = OnceLock::new();
+
+/// 扫描完成的通知闸门：bool 表示该仓库是否正在扫描
+type ScanGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+static SCAN_GATES: OnceLock<Mutex<HashMap<PathBuf, ScanGate>>> = OnceLock::new();
+
+/// 扫描结束时复位闸门。用 Drop 而不是顺序代码，是为了扫描中途 panic 时不把
+/// 同仓库的其他等待者永久挂住。
+///
+/// 注意**不能**在这里把闸门从 `SCAN_GATES` 里删掉：等待者手里握着的是同一个
+/// `Arc`，删掉之后新来的线程会建一把新闸门、和刚被唤醒的那个等待者同时开跑，
+/// 单飞就失效了。仓库根数量有限，条目留着不占什么。
+struct ScanGuard {
+    gate: ScanGate,
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.gate.0.lock() {
+            *running = false;
+        }
+        self.gate.1.notify_all();
+    }
+}
+
+/// 带 TTL 的 git 状态着色缓存（按仓库根分桶）；force 时跳过缓存重新全仓扫描。
+///
+/// 两条纪律：
+/// 1. **扫描必须在锁外做**。一次全仓 git status 在大仓库上要几百毫秒到数秒，
+///    以前整段都在 `STATUS_CACHE` 的全局 Mutex 里，于是「文件树刷新 / 目录展开 /
+///    多窗口」这些调用全排成一队串行——一个项目的卡顿会传染给所有窗口。
+/// 2. **同一仓库同时只允许一个扫描（单飞）**。只把扫描挪出锁还不够：同一仓库的
+///    几个目录并发刷新会各自 miss 缓存、同时开跑同一次全仓 status，既白烧 CPU
+///    又会在 `.git/index` 上互相打架（update_index 写锁冲突）。
+pub(crate) fn status_map_cached(root: &Path, force: bool) -> Arc<HashMap<String, String>> {
+    // 记下「什么时候开始要这份数据」：等锁期间若有别人刚扫完，凡是在这之后
+    // 完成的快照都不比我们自己扫出来的旧，可以直接用
+    let asked_at = Instant::now();
+    if let Some(hit) = cached_status(root, force, None) {
+        return hit;
+    }
+
+    // 单飞等待：同一仓库已有扫描在跑就等它结束（不同仓库互不阻塞）
+    let gate: ScanGate = {
+        let mut gates = SCAN_GATES.get_or_init(Default::default).lock().unwrap();
+        gates
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Arc::new((Mutex::new(false), std::sync::Condvar::new())))
+            .clone()
+    };
+    {
+        let mut running = gate.0.lock().unwrap();
+        while *running {
+            running = gate.1.wait(running).unwrap();
+        }
+        *running = true;
+    }
+    let _guard = ScanGuard {
+        gate: gate.clone(),
+    };
+    // 等锁期间别人可能刚扫完：非 force 的直接吃这份结果（TTL 内），force 的只认
+    // 「快照时间不早于本次请求时刻」——否则 git 操作后的强刷会拿到操作前的旧快照，
+    // 表现得像「提交完了树还是脏的」，而且这份旧快照还会一直留在缓存里等 TTL 过期
+    if !force {
+        if let Some(hit) = cached_status(root, false, None) {
+            return hit;
+        }
+    } else if let Some(hit) = cached_status(root, true, Some(asked_at)) {
+        return hit;
+    }
+
+    let map = Arc::new(status_map(root.to_string_lossy().as_ref()));
+    STATUS_CACHE.get_or_init(Default::default).lock().unwrap().insert(
+        root.to_path_buf(),
+        StatusEntry {
+            at: Instant::now(),
+            map: map.clone(),
+        },
+    );
+    map
+}
+
+/// 缓存命中。`force` 时不看 TTL；`not_before` 要求快照不早于该时刻（force 专用）
+fn cached_status(
+    root: &Path,
+    force: bool,
+    not_before: Option<Instant>,
+) -> Option<Arc<HashMap<String, String>>> {
+    if force && not_before.is_none() {
+        return None;
+    }
+    let guard = STATUS_CACHE.get_or_init(Default::default).lock().unwrap();
+    let entry = guard.get(root)?;
+    let fresh = match not_before {
+        Some(at) => entry.at >= at,
+        None => entry.at.elapsed() < STATUS_CACHE_TTL,
+    };
+    fresh.then(|| entry.map.clone())
+}
+
 /// 读取仓库当前分支与脏文件数（项目卡片徽标）。
+///
+/// 脏文件数走 `status_map_cached` 而不是自己再扫一遍：徽标由 watcher 事件驱动，
+/// 一次保存能连发好几个事件，各自全仓 status 会直接把编辑卡成幻灯片。缓存与
+/// 文件树着色共用一份快照，两者本来问的就是同一件事。
 pub fn git_info(path: &str) -> GitInfo {
     let repo = match Repository::discover(path) {
         Ok(repo) => repo,
@@ -65,15 +187,33 @@ pub fn git_info(path: &str) -> GitInfo {
         .ok()
         .and_then(|head| head.shorthand().map(|s| s.to_string()));
 
-    let dirty_count = match repo_statuses(&repo) {
-        Ok(statuses) => statuses.len(),
-        Err(_) => 0,
+    // 缓存键按仓库根（discover 到的那层）。`status_map` 只对"传入路径即 workdir"
+    // 的仓库出图，子仓库/裸仓库会得到空 map——那时回退到直接扫描，否则徽标的
+    // 脏文件数会跟着着色图一起退化成 0。
+    //
+    // 比较必须用 `same_dir` 而不是字符串相等：macOS 上 `/var/...` 实际是
+    // `/private/var/...` 的符号链接，`repo.workdir()` 给的是后者、且带尾斜杠，
+    // 前端传来的则是前者。字符串比会恒不相等 → 永远吃不到缓存、每帧重扫全仓。
+    let dirty_count = match repo.workdir() {
+        Some(workdir) if same_dir(workdir, Path::new(path)) => {
+            status_map_cached(workdir, false).len()
+        }
+        _ => repo_statuses(&repo).map(|s| s.len()).unwrap_or(0),
     };
 
     GitInfo {
         is_git: true,
         branch,
         dirty_count,
+    }
+}
+
+/// 两个路径是否指向同一目录：先规范化（解析符号链接、去掉尾斜杠）再比。
+/// canonicalize 失败时退回字符串比较，避免把"路径已删"误判成"同一目录"。
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
     }
 }
 
@@ -334,8 +474,10 @@ pub fn status_map(root: &str) -> HashMap<String, String> {
     let Some(workdir) = repo.workdir() else {
         return map;
     };
-    // 项目根即仓库根时路径才一一对应（M1 约定项目即仓库根）
-    if workdir.to_string_lossy() != Path::new(root).to_string_lossy() {
+    // 项目根即仓库根时路径才一一对应（M1 约定项目即仓库根）。
+    // 用 same_dir 而不是字符串比：macOS 的 /var ↔ /private/var 符号链接会让
+    // 字符串永远不相等，着色图静默变成空表（文件树一条 git 标记都没有）
+    if !same_dir(workdir, Path::new(root)) {
         return map;
     }
     let Ok(statuses) = repo_statuses(&repo) else {
@@ -2139,6 +2281,43 @@ mod tests {
         );
         // plain 目录不是仓库
         assert!(!repos.iter().any(|r| r.root.contains("/plain")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 徽标脏文件数必须走共享快照：`git_info` 每次调用都全仓 status 的话，
+    /// watcher 驱动的徽标刷新会把连续保存放大成一串全仓扫描。
+    /// 判据是"改了工作区但 TTL 内读数不变"——正是缓存生效的样子。
+    #[test]
+    fn git_info_reuses_status_cache() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "one\n", "init");
+
+        // 新建一个未跟踪文件 → 脏文件数 1
+        std::fs::write(std::path::Path::new(&dir).join("new.txt"), "x").unwrap();
+        let first = git_info(&dir);
+        assert!(first.is_git);
+        assert_eq!(first.dirty_count, 1);
+
+        // 再新建一个：TTL 内仍读到 cached 快照（1），证明走的是缓存而不是重扫
+        std::fs::write(std::path::Path::new(&dir).join("another.txt"), "y").unwrap();
+        let cached = git_info(&dir);
+        assert_eq!(cached.dirty_count, 1, "TTL 内应命中缓存");
+
+        // 强刷后能拿到真实值 2：证明缓存只是延迟，不会永久卡住
+        let fresh = status_map_cached(std::path::Path::new(&dir), true);
+        assert_eq!(fresh.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非 git 目录不 panic、is_git=false
+    #[test]
+    fn git_info_non_repo() {
+        let dir = std::env::temp_dir().join(format!("ark-nonrepo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = git_info(dir.to_str().unwrap());
+        assert!(!info.is_git);
+        assert_eq!(info.dirty_count, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

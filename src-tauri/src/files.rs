@@ -3,7 +3,6 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use ignore::{WalkBuilder, WalkState};
 use serde::Serialize;
@@ -19,9 +18,6 @@ use tauri::{AppHandle, Manager};
 /// 这个值只管"打开文本"：图片/PDF/音视频走 asset 协议直读磁盘、根本不读内容，
 /// Office 文档走 read_file_binary 另有 MAX_DOCUMENT_BYTES(64 MB)，都不受它影响。
 pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
-
-/// git 状态着色缓存有效期：展开目录时复用，避免每次展开都全仓扫描
-const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Clone)]
 pub struct TreeNode {
@@ -93,114 +89,6 @@ pub struct CodeDefinition {
 // 文件树懒加载（VSCode 式：展开目录时只读一层）
 // =====================================================================
 
-struct StatusEntry {
-    at: Instant,
-    /// Arc 包裹：大仓库着色图可能有上万条目，命中时 clone 整个 HashMap 是 O(n)，
-    /// clone Arc 只是引用计数 +1
-    map: std::sync::Arc<HashMap<String, String>>,
-}
-
-/// 按仓库根缓存的 git 状态着色图（支持一个项目内含多个 git 仓库，各自一份缓存）
-static STATUS_CACHE: OnceLock<Mutex<HashMap<PathBuf, StatusEntry>>> = OnceLock::new();
-
-/// 扫描完成的通知闸门：bool 表示该仓库是否正在扫描
-type ScanGate = std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>;
-static SCAN_GATES: OnceLock<Mutex<HashMap<PathBuf, ScanGate>>> = OnceLock::new();
-
-/// 扫描结束时复位闸门。用 Drop 而不是顺序代码，是为了扫描中途 panic 时不把
-/// 同仓库的其他等待者永久挂住。
-///
-/// 注意**不能**在这里把闸门从 `SCAN_GATES` 里删掉：等待者手里握着的是同一个
-/// `Arc`，删掉之后新来的线程会建一把新闸门、和刚被唤醒的那个等待者同时开跑，
-/// 单飞就失效了。仓库根数量有限，条目留着不占什么。
-struct ScanGuard {
-    gate: ScanGate,
-}
-
-impl Drop for ScanGuard {
-    fn drop(&mut self) {
-        if let Ok(mut running) = self.gate.0.lock() {
-            *running = false;
-        }
-        self.gate.1.notify_all();
-    }
-}
-
-/// 带 TTL 的 git 状态着色缓存（按仓库根分桶）；force 时跳过缓存重新全仓扫描。
-///
-/// 两条纪律：
-/// 1. **扫描必须在锁外做**。一次全仓 git status 在大仓库上要几百毫秒到数秒，
-///    以前整段都在 `STATUS_CACHE` 的全局 Mutex 里，于是「文件树刷新 / 目录展开 /
-///    多窗口」这些调用全排成一队串行——一个项目的卡顿会传染给所有窗口。
-/// 2. **同一仓库同时只允许一个扫描（单飞）**。只把扫描挪出锁还不够：同一仓库的
-///    几个目录并发刷新会各自 miss 缓存、同时开跑同一次全仓 status，既白烧 CPU
-///    又会在 `.git/index` 上互相打架（update_index 写锁冲突）。
-fn status_map_cached(root: &Path, force: bool) -> std::sync::Arc<HashMap<String, String>> {
-    // 记下「什么时候开始要这份数据」：等锁期间若有别人刚扫完，凡是在这之后
-    // 完成的快照都不比我们自己扫出来的旧，可以直接用
-    let asked_at = Instant::now();
-    if let Some(hit) = cached_status(root, force, None) {
-        return hit;
-    }
-
-    // 单飞等待：同一仓库已有扫描在跑就等它结束（不同仓库互不阻塞）
-    let gate: ScanGate = {
-        let mut gates = SCAN_GATES.get_or_init(Default::default).lock().unwrap();
-        gates
-            .entry(root.to_path_buf())
-            .or_insert_with(|| std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new())))
-            .clone()
-    };
-    {
-        let mut running = gate.0.lock().unwrap();
-        while *running {
-            running = gate.1.wait(running).unwrap();
-        }
-        *running = true;
-    }
-    let _guard = ScanGuard {
-        gate: gate.clone(),
-    };
-    // 等锁期间别人可能刚扫完：非 force 的直接吃这份结果（TTL 内），force 的只认
-    // 「快照时间不早于本次请求时刻」——否则 git 操作后的强刷会拿到操作前的旧快照，
-    // 表现得像「提交完了树还是脏的」，而且这份旧快照还会一直留在缓存里等 TTL 过期
-    if !force {
-        if let Some(hit) = cached_status(root, false, None) {
-            return hit;
-        }
-    } else if let Some(hit) = cached_status(root, true, Some(asked_at)) {
-        return hit;
-    }
-
-    let map = std::sync::Arc::new(crate::git::status_map(root.to_string_lossy().as_ref()));
-    STATUS_CACHE.get_or_init(Default::default).lock().unwrap().insert(
-        root.to_path_buf(),
-        StatusEntry {
-            at: Instant::now(),
-            map: map.clone(),
-        },
-    );
-    map
-}
-
-/// 缓存命中。`force` 时不看 TTL；`not_before` 要求快照不早于该时刻（force 专用）
-fn cached_status(
-    root: &Path,
-    force: bool,
-    not_before: Option<Instant>,
-) -> Option<std::sync::Arc<HashMap<String, String>>> {
-    if force && not_before.is_none() {
-        return None;
-    }
-    let guard = STATUS_CACHE.get_or_init(Default::default).lock().unwrap();
-    let entry = guard.get(root)?;
-    let fresh = match not_before {
-        Some(at) => entry.at >= at,
-        None => entry.at.elapsed() < STATUS_CACHE_TTL,
-    };
-    fresh.then(|| entry.map.clone())
-}
-
 /// 目录 → 仓库根（git 状态着色路径基准）；非 git 目录返回 None
 fn repo_workdir(dir: &Path) -> Option<PathBuf> {
     git2::Repository::discover(dir)
@@ -259,7 +147,7 @@ fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
     let repo_root = repo_workdir(&dir);
     let status_map = repo_root
         .as_deref()
-        .map(|r| status_map_cached(r, force))
+        .map(|r| crate::git::status_map_cached(r, force))
         .unwrap_or_default();
     list_dir_with_status(&dir, repo_root.as_deref(), &status_map)
 }
@@ -400,7 +288,7 @@ fn list_dirs_inner(paths: Vec<String>, force: bool) -> Vec<DirListing> {
         let status_map = match repo_root.as_deref() {
             // 首次遇到该仓库：跳过缓存拿最新状态；同批后续目录复用这次结果。
             // force=false 时仍按 TTL 吃缓存（增量刷新走这条路，没必要每次全仓重扫）
-            Some(r) => status_map_cached(r, force && forced.insert(r.to_path_buf())),
+            Some(r) => crate::git::status_map_cached(r, force && forced.insert(r.to_path_buf())),
             None => std::sync::Arc::new(HashMap::new()),
         };
         match list_dir_with_status(&dir, repo_root.as_deref(), &status_map) {

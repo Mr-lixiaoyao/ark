@@ -10,8 +10,6 @@ export interface AppSettings {
   theme: Theme;
   language: Lang;
   pollInterval: number;
-  /** 侧栏 Git 徽标自动刷新间隔（秒），0 = 关闭 */
-  badgeInterval: number;
   fontSize: number;
   tabSize: number;
   minimap: boolean;
@@ -33,7 +31,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
   language: "zh",
   pollInterval: 600,
-  badgeInterval: 0,
   fontSize: 14,
   tabSize: 2,
   minimap: true,
@@ -66,13 +63,6 @@ const LANG_OPTIONS: { value: Lang; label: string }[] = [
 ];
 
 const POLL_OPTIONS: { value: number; label: string }[] = [
-  { value: 300, label: "set.every5m" },
-  { value: 600, label: "set.every10m" },
-  { value: 1800, label: "set.every30m" },
-];
-
-const BADGE_OPTIONS: { value: number; label: string }[] = [
-  { value: 60, label: "set.every1m" },
   { value: 300, label: "set.every5m" },
   { value: 600, label: "set.every10m" },
   { value: 1800, label: "set.every30m" },
@@ -338,30 +328,6 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
               />
             </div>
             <div className="modal-hint">{t("set.pollHint")}</div>
-          </div>
-
-          <div className="modal-section">
-            <div className="modal-section-title">{t("set.badge")}</div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.badgeAuto")}</span>
-              <Switch
-                on={settings.badgeInterval > 0}
-                onToggle={() => onChange({ badgeInterval: settings.badgeInterval > 0 ? 0 : 300 })}
-                label={t("set.badgeAuto")}
-              />
-            </div>
-            {settings.badgeInterval > 0 && (
-              <div className="modal-row">
-                <span className="modal-label">{t("set.pollInterval")}</span>
-                <Select
-                  className="modal-select"
-                  value={String(settings.badgeInterval)}
-                  options={BADGE_OPTIONS.map((o) => ({ value: String(o.value), label: t(o.label) }))}
-                  onChange={(v) => onChange({ badgeInterval: Number(v) })}
-                />
-              </div>
-            )}
-            <div className="modal-hint">{t("set.badgeHint")}</div>
           </div>
 
           <div className="modal-section">

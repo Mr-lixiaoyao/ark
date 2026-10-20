@@ -62,12 +62,6 @@ const UndoIcon = () => (
     <path d="M21 17a9 9 0 0 0-15-6.7L3 13" />
   </svg>
 );
-const RefreshIcon = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
-    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-    <path d="M21 3v6h-6" />
-  </svg>
-);
 const MoreIcon = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
     <circle cx="5" cy="12" r="1" fill="currentColor" />
@@ -1169,14 +1163,6 @@ export const GitPanel = memo(function GitPanel({
       <div className="gv-header">
         <span className="gv-title">{status && status.files.length > 0 ? t("git.count", { n: status.files.length }) : t("git.title")}</span>
         <span className="gv-actions">
-          <button
-            className={`icon-btn ${loading ? "spinning" : ""}`}
-            title={t("git.refresh")}
-            onClick={() => void refreshAll()}
-            disabled={busy !== null}
-          >
-            <RefreshIcon />
-          </button>
           <div className="gv-menu-wrap" ref={menuRef}>
             <button
               className={`icon-btn ${menuOpen ? "active" : ""}`}

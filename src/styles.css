@@ -2012,9 +2012,6 @@ body[data-platform="macos"] .title-bar {
 .spin-icon {
   animation: spin 0.75s linear infinite;
 }
-.icon-btn.spinning svg {
-  animation: spin 0.75s linear infinite;
-}
 @keyframes spin {
   to {
     transform: rotate(360deg);
