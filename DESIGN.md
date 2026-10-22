@@ -215,7 +215,7 @@ interface FileStamp  { exists: boolean; stamp: string }
 
 ## 七、远程更新提醒机制（核心需求，M4 实现）
 
-1. **触发**：应用启动时、手动刷新按钮、默认每 10 分钟（settings 表可配）；
+1. **触发**：应用启动时、命令面板「检查所有项目的远程更新」（⌘⇧P）、默认每 10 分钟（settings 表可配）；
 2. **拉取**：`git fetch` 走系统 git CLI → 自动复用 macOS keychain / SSH 凭据，无需 token，GitHub / GitLab / Gitee 通吃；
 3. **对比**：`origin/<branch>` 与本地 tracking 分支的 HEAD 对比（git2 本地读），behind > 0 即判定"有更新"；
 4. **记录**：`remote_state` 表存 fetch 基线 `remote_oid` 与已提醒 oid `notified_oid`；

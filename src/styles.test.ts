@@ -180,4 +180,13 @@ describe("styles.css", () => {
       `底部面板是固定深色的，这里却用了会随主题翻转的 token（浅色主题下会变成近黑/近白而看不见）：\n${offenders.join("\n")}`,
     ).toEqual([]);
   });
+
+  // 聚焦描边只在多格时才有意义（单格时没有"拆哪个格"的歧义，那圈框贴着面板四边，
+  // 看起来像终端外面套了个输入框——用户报的「终端为什么有一个线框」）。
+  // 施加条件在 TerminalPane.tsx 的 .term-layout.multi，这里钉住 CSS 侧不能退回裸 .focused。
+  it("终端聚焦描边必须限定在多格布局下", () => {
+    const rule = css.match(/[^{}]*\.term-pane\.focused::after\s*\{[^}]*\}/);
+    expect(rule, "styles.css 缺少 .term-pane.focused::after 规则").not.toBeNull();
+    expect(rule![0]).toMatch(/\.term-layout\.multi\s+\.term-pane\.focused::after/);
+  });
 });

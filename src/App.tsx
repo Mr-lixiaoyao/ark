@@ -2023,7 +2023,6 @@ export default function App() {
           onViewChange={handleViewChange}
           onToggleCollapse={toggleSidebar}
           onOpenSettings={openSettings}
-          onCheckRemotes={handleCheckRemotes}
         >
           {view === "projects" || !selected ? (
             <ProjectList

@@ -61,15 +61,6 @@ function SettingsIcon() {
   );
 }
 
-function RefreshIcon() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
-}
-
 export function CollapseIcon({ collapsed }: { collapsed: boolean }) {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
@@ -90,7 +81,6 @@ interface Props {
   onViewChange: (v: View) => void;
   onToggleCollapse: () => void;
   onOpenSettings: () => void;
-  onCheckRemotes: () => void;
   /** 侧栏主体内容（项目列表 / 文件树 / 变更视图） */
   children: ReactNode;
 }
@@ -117,7 +107,6 @@ export function Sidebar({
   onViewChange,
   onToggleCollapse,
   onOpenSettings,
-  onCheckRemotes,
   children,
 }: Props) {
   const t = useT();
@@ -227,9 +216,6 @@ export function Sidebar({
             <button className="rail-item" title={t("nav.settings")} onClick={onOpenSettings}>
               <SettingsIcon />
             </button>
-            <button className="rail-item" title={t("nav.checkRemotes")} onClick={onCheckRemotes}>
-              <RefreshIcon />
-            </button>
           </div>
         </aside>
       </div>
@@ -280,9 +266,6 @@ export function Sidebar({
           <button className="sidebar-footer-btn" onClick={onOpenSettings}>
             <SettingsIcon />
             {t("nav.settings")}
-          </button>
-          <button className="icon-btn" title={t("nav.checkRemotes")} onClick={onCheckRemotes}>
-            <RefreshIcon />
           </button>
         </div>
       </aside>

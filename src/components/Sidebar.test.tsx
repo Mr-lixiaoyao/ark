@@ -37,7 +37,6 @@ function render(props: Partial<Parameters<typeof Sidebar>[0]> = {}) {
           onViewChange={() => {}}
           onToggleCollapse={() => {}}
           onOpenSettings={() => {}}
-          onCheckRemotes={() => {}}
           {...props}
         >
           <div>content</div>

@@ -135,6 +135,22 @@ describe("TerminalPane 多格布局", () => {
     expect(document.querySelectorAll(".term-host.active")).toHaveLength(1);
   });
 
+  it("单格不画聚焦描边，拆出第二格才画（单格时那圈框是噪声）", async () => {
+    const tb = await mount();
+    // 单格：.focused 照旧在（聚焦语义不变），但布局不带 multi，CSS 据此不画描边
+    expect(panes()).toHaveLength(1);
+    expect(document.querySelectorAll(".term-pane.focused")).toHaveLength(1);
+    expect(document.querySelector(".term-layout")!.className).not.toContain("multi");
+
+    await act(async () => {
+      void tb.current!.split("col");
+    });
+    await flush();
+    expect(panes()).toHaveLength(2);
+    expect(document.querySelector(".term-layout")!.className).toContain("multi");
+    expect(document.querySelectorAll(".term-pane.focused")).toHaveLength(1);
+  });
+
   it("四格一键布局：补出空白格并把终端开进去", async () => {
     const tb = await mount();
     await act(async () => {

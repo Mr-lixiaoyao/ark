@@ -62,6 +62,12 @@ const UndoIcon = () => (
     <path d="M21 17a9 9 0 0 0-15-6.7L3 13" />
   </svg>
 );
+const RefreshIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+    <path d="M21 3v6h-6" />
+  </svg>
+);
 const MoreIcon = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
     <circle cx="5" cy="12" r="1" fill="currentColor" />
@@ -396,6 +402,10 @@ export const GitPanel = memo(function GitPanel({
   );
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [loading, setLoading] = useState(false);
+  // 手动刷新的独立忙碌标记：`loading` 只在「首次加载、还没有旧数据」时为真（驱动骨架屏），
+  // 有数据后的刷新不能复用它——否则按钮 spinner 永远不转，用户点下去看不到任何反馈，
+  // 会以为按钮坏了（历史现象：「这个按钮好像没用，我从来没用过」）。
+  const [refreshing, setRefreshing] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
   // 提交消息自动扩充：默认一行，输入多行时按内容增高（上限由 CSS max-height 封顶）
   const msgRef = useRef<HTMLTextAreaElement>(null);
@@ -631,6 +641,21 @@ export const GitPanel = memo(function GitPanel({
     await Promise.all([loadStatus(), loadLogs()]);
     onGitChanged();
   }, [loadStatus, loadLogs, onGitChanged]);
+  // 手动刷新按钮：与 refreshAll 的区别只在「要有反馈」——置 refreshing 让 spinner 真的转，
+  // 并在结束时用 toast 报告结果。自动化刷新（操作后 / 外部信号）不走这里，避免每次
+  // 提交/暂存都弹提示。
+  const doRefresh = useCallback(async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await refreshAll();
+      onToast(t("git.refreshed"));
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refreshing, refreshAll, onToast, t]);
   // 外部（文件树 / 变更行右键菜单）改了工作区：重读状态与历史。
   // 跳过首次渲染——挂载时 projectPath 的 effect 已经读过一遍
   const refreshSignalRef = useRef(refreshSignal);
@@ -1163,6 +1188,14 @@ export const GitPanel = memo(function GitPanel({
       <div className="gv-header">
         <span className="gv-title">{status && status.files.length > 0 ? t("git.count", { n: status.files.length }) : t("git.title")}</span>
         <span className="gv-actions">
+          <button
+            className={`icon-btn ${refreshing ? "spinning" : ""}`}
+            title={t("git.refresh")}
+            onClick={() => void doRefresh()}
+            disabled={busy !== null || refreshing}
+          >
+            <RefreshIcon />
+          </button>
           <div className="gv-menu-wrap" ref={menuRef}>
             <button
               className={`icon-btn ${menuOpen ? "active" : ""}`}

@@ -2009,7 +2009,11 @@ body[data-platform="macos"] .title-bar {
   font-size: 11px;
   color: var(--fg-secondary);
 }
-.spin-icon {
+.spin-icon,
+/* Git 面板手动刷新：转起来才有「正在刷新」的反馈。
+   旧实现拿 `loading`（只在首次加载为真）驱动，常态为 false，spinner 一次都不播，
+   用户因此觉得按钮没用——别再复用那个 state。 */
+.icon-btn.spinning svg {
   animation: spin 0.75s linear infinite;
 }
 @keyframes spin {
@@ -3355,8 +3359,10 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   flex-direction: column;
 }
-/* 聚焦格：一条强调色描边，告诉用户拆分/⌘D 作用在哪个终端上 */
-.term-pane.focused::after {
+/* 聚焦格：一条强调色描边，告诉用户拆分/⌘D 作用在哪个终端上。
+   只在多格时画（.term-layout.multi）：单格没有歧义，那圈框就是纯噪声，
+   而且它贴着面板四边，看起来像"终端外面套了个输入框"。 */
+.term-layout.multi .term-pane.focused::after {
   content: "";
   position: absolute;
   inset: 0;

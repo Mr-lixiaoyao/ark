@@ -287,3 +287,42 @@ describe("GitPanel commit menu", () => {
     expect(gitPush).toHaveBeenCalledWith("/tmp/repo");
   });
 });
+
+describe("GitPanel 手动刷新按钮", () => {
+  /** 头部动作区第一个按钮就是刷新（在 ⋯ 菜单之前） */
+  const refreshBtn = () =>
+    container.querySelector(".gv-header .gv-actions > .icon-btn")! as HTMLButtonElement;
+
+  it("点击重读 status + log 并提示已刷新", async () => {
+    const { toasts } = await renderPanel();
+    (gitStatus as ReturnType<typeof vi.fn>).mockClear();
+    await act(async () => {
+      refreshBtn().click();
+      await Promise.resolve();
+    });
+    expect(gitStatus).toHaveBeenCalledWith("/tmp/repo");
+    expect(toasts).toContain("已刷新");
+  });
+
+  it("刷新期间按钮转圈并禁用，结束后复位", async () => {
+    await renderPanel();
+    // 让 status 挂住，观察刷新中的中间态
+    let release!: () => void;
+    (gitStatus as ReturnType<typeof vi.fn>).mockImplementation(
+      () => new Promise((res) => (release = () => res(status))),
+    );
+    await act(async () => {
+      refreshBtn().click();
+      await Promise.resolve();
+    });
+    // 转圈靠 .spinning 类驱动 CSS 动画；旧实现用只在首载为真的 loading，spinner 从不播
+    expect(refreshBtn().className).toContain("spinning");
+    expect(refreshBtn().disabled).toBe(true);
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+    expect(refreshBtn().className).not.toContain("spinning");
+    expect(refreshBtn().disabled).toBe(false);
+  });
+});

@@ -19,7 +19,12 @@ custom-protocol = ["tauri/custom-protocol"]
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "ark_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# 只要 rlib：`src/main.rs` 是唯一的可执行入口，走 rlib 链接即可。
+# 曾经是 ["staticlib", "cdylib", "rlib"]（tauri 模板默认），但这两个产物
+# 只服务 iOS/Android 打包，本项目 `src-tauri/gen/` 下没有 apple/android 工程。
+# 代价是每个 profile 都白生成 ~700MB（debug 的 libark_lib.a 561MB + .dylib），
+# 而且 cargo 每次构建都重造一份——删了也会回来。
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -74,6 +79,12 @@ block2 = "0.6"
 keyring = { version = "3", features = ["windows-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service"] }
+
+# dev 侧只保留行号级调试信息：默认 debug=2 会把完整 DWARF 塞进每个 rlib，
+# target/debug 因此长期停在 5GB+（依赖的 rlib 各带一份调试信息）。line-tables-only
+# 仍能给出「文件:行号」堆栈与断点定位，只是没有局部变量视图——日常开发够用。
+[profile.dev]
+debug = "line-tables-only"
 
 # release 构建优化：默认没有 lto 且 codegen-units=16，libgit2/notify 这些热路径
 # 跨 crate 无法内联；产物还带着完整符号表（.app 体积虚高）。thin lto 只多花构建

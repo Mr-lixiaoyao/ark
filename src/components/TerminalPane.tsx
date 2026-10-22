@@ -967,7 +967,10 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
 
   return (
     <div className="terminal-wrap">
-      <div className="term-layout">{renderNode(layout, [])}</div>
+      {/* multi 只决定「聚焦描边」画不画：单格时没有"拆哪个格"的歧义，
+          那圈强调色描边是纯噪声（用户报的"终端为什么有一个线框"）。
+          .focused 类本身始终照旧施加，聚焦语义与测试判据都不变 */}
+      <div className={`term-layout ${panes.length > 1 ? "multi" : ""}`}>{renderNode(layout, [])}</div>
       {/* 全部关光时给全局提示；还有别的终端在跑时，空格自己显示「新建」按钮 */}
       {sessions.length === 0 && <div className="terminal-hint">{t("term.hint")}</div>}
     </div>
