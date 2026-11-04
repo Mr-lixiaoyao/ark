@@ -1,127 +1,140 @@
-/** IDEA 风格文件类型徽标：按扩展名/文件名映射到「彩色圆角底 + 类型标识」，
- *  未知类型回退为通用文件图标。与 lang.ts 的映射对齐并扩展。 */
+/** 文件类型字形：单色描边「纸 + 语义标记」，按语言族只用**一个**色相着色。
+ *
+ *  历史：这里原本是 IDEA 风格的彩色方牌（圆角底 + TS/JS 字样）。一屏 40 行文件树
+ *  就是 40 个高饱和色块，既吵又显旧；而且每块都要单独绘制圆角底与内文字，鼠标
+ *  扫过树时逐行重绘很明显。现在只保留"一条细线字形 + 一族一个色"，颜色照样能
+ *  扫读（蓝=前端、琥珀=配置、灰=文档……），但不再是彩虹图标墙。
+ */
 
-interface BadgeDef {
-  text: string;
-  cls: string;
-  /** 真=黑字（浅色底，如 JS/JSON 黄底）；假=白字 */
-  dark?: boolean;
+type Family = "code" | "config" | "doc" | "style" | "shell" | "data" | "image" | "plain";
+
+interface Kind {
+  family: Family;
+  /** 色相类（styles.css 里 .t-* 定义浅/深两套取值） */
+  tint: string;
 }
 
-const FILE_BADGES: Record<string, BadgeDef> = {
+const KINDS: Record<string, Kind> = {
   // 前端
-  ts: { text: "TS", cls: "b-ts" },
-  tsx: { text: "TSX", cls: "b-ts" },
-  mts: { text: "TS", cls: "b-ts" },
-  js: { text: "JS", cls: "b-js", dark: true },
-  jsx: { text: "JSX", cls: "b-js", dark: true },
-  mjs: { text: "JS", cls: "b-js", dark: true },
-  cjs: { text: "JS", cls: "b-js", dark: true },
-  json: { text: "{}", cls: "b-json", dark: true },
-  jsonc: { text: "{}", cls: "b-json", dark: true },
-  html: { text: "</>", cls: "b-html" },
-  htm: { text: "</>", cls: "b-html" },
-  vue: { text: "VUE", cls: "b-vue" },
-  svelte: { text: "S", cls: "b-svelte" },
-  css: { text: "#", cls: "b-css" },
-  scss: { text: "SCSS", cls: "b-css" },
-  less: { text: "LESS", cls: "b-css" },
-  md: { text: "MD", cls: "b-md" },
-  markdown: { text: "MD", cls: "b-md" },
+  ts: { family: "code", tint: "t-ts" },
+  tsx: { family: "code", tint: "t-ts" },
+  mts: { family: "code", tint: "t-ts" },
+  js: { family: "code", tint: "t-js" },
+  jsx: { family: "code", tint: "t-js" },
+  mjs: { family: "code", tint: "t-js" },
+  cjs: { family: "code", tint: "t-js" },
+  css: { family: "style", tint: "t-css" },
+  scss: { family: "style", tint: "t-css" },
+  less: { family: "style", tint: "t-css" },
+  html: { family: "code", tint: "t-html" },
+  htm: { family: "code", tint: "t-html" },
+  vue: { family: "code", tint: "t-html" },
+  svelte: { family: "code", tint: "t-html" },
 
   // 后端/系统
-  rs: { text: "RS", cls: "b-rs" },
-  py: { text: "PY", cls: "b-py" },
-  pyw: { text: "PY", cls: "b-py" },
-  go: { text: "GO", cls: "b-go" },
-  java: { text: "JAVA", cls: "b-java" },
-  c: { text: "C", cls: "b-c" },
-  h: { text: "H", cls: "b-c" },
-  cpp: { text: "C++", cls: "b-cpp" },
-  hpp: { text: "C++", cls: "b-cpp" },
-  cc: { text: "C++", cls: "b-cpp" },
-  cxx: { text: "C++", cls: "b-cpp" },
-  cs: { text: "C#", cls: "b-cs" },
-  rb: { text: "RB", cls: "b-rb" },
-  php: { text: "PHP", cls: "b-php" },
-  sh: { text: ">_", cls: "b-sh" },
-  bash: { text: ">_", cls: "b-sh" },
-  zsh: { text: ">_", cls: "b-sh" },
-  fish: { text: ">_", cls: "b-sh" },
-  kt: { text: "KT", cls: "b-kt" },
-  kts: { text: "KT", cls: "b-kt" },
-  swift: { text: "SW", cls: "b-swift" },
-  dart: { text: "DART", cls: "b-dart" },
+  rs: { family: "code", tint: "t-rs" },
+  py: { family: "code", tint: "t-py" },
+  pyw: { family: "code", tint: "t-py" },
+  go: { family: "code", tint: "t-go" },
+  java: { family: "code", tint: "t-jvm" },
+  kt: { family: "code", tint: "t-jvm" },
+  kts: { family: "code", tint: "t-jvm" },
+  cs: { family: "code", tint: "t-jvm" },
+  c: { family: "code", tint: "t-c" },
+  h: { family: "code", tint: "t-c" },
+  cpp: { family: "code", tint: "t-c" },
+  hpp: { family: "code", tint: "t-c" },
+  cc: { family: "code", tint: "t-c" },
+  cxx: { family: "code", tint: "t-c" },
+  rb: { family: "code", tint: "t-rb" },
+  php: { family: "code", tint: "t-php" },
+  swift: { family: "code", tint: "t-swift" },
+  dart: { family: "code", tint: "t-swift" },
+  sh: { family: "shell", tint: "t-sh" },
+  bash: { family: "shell", tint: "t-sh" },
+  zsh: { family: "shell", tint: "t-sh" },
+  fish: { family: "shell", tint: "t-sh" },
 
   // 数据/配置
-  yaml: { text: "Y", cls: "b-yaml" },
-  yml: { text: "Y", cls: "b-yaml" },
-  toml: { text: "T", cls: "b-toml" },
-  ini: { text: "INI", cls: "b-toml" },
-  xml: { text: "<>", cls: "b-xml" },
-  plist: { text: "<>", cls: "b-xml" },
-  sql: { text: "SQL", cls: "b-sql" },
-  csv: { text: "CSV", cls: "b-csv" },
-  tsv: { text: "CSV", cls: "b-csv" },
-  lock: { text: "L", cls: "b-lock" },
+  json: { family: "config", tint: "t-cfg" },
+  jsonc: { family: "config", tint: "t-cfg" },
+  yaml: { family: "config", tint: "t-cfg" },
+  yml: { family: "config", tint: "t-cfg" },
+  toml: { family: "config", tint: "t-cfg" },
+  ini: { family: "config", tint: "t-cfg" },
+  xml: { family: "config", tint: "t-cfg" },
+  plist: { family: "config", tint: "t-cfg" },
+  lock: { family: "config", tint: "t-lock" },
+  sql: { family: "data", tint: "t-data" },
+  csv: { family: "data", tint: "t-data" },
+  tsv: { family: "data", tint: "t-data" },
+
+  // 文档
+  md: { family: "doc", tint: "t-md" },
+  markdown: { family: "doc", tint: "t-md" },
 
   // 图形
-  svg: { text: "IMG", cls: "b-img" },
-  png: { text: "IMG", cls: "b-img" },
-  jpg: { text: "IMG", cls: "b-img" },
-  jpeg: { text: "IMG", cls: "b-img" },
-  gif: { text: "IMG", cls: "b-img" },
-  webp: { text: "IMG", cls: "b-img" },
-  bmp: { text: "IMG", cls: "b-img" },
-  ico: { text: "IMG", cls: "b-img" },
-  icns: { text: "IMG", cls: "b-img" },
-  avif: { text: "IMG", cls: "b-img" },
+  svg: { family: "image", tint: "t-img" },
+  png: { family: "image", tint: "t-img" },
+  jpg: { family: "image", tint: "t-img" },
+  jpeg: { family: "image", tint: "t-img" },
+  gif: { family: "image", tint: "t-img" },
+  webp: { family: "image", tint: "t-img" },
+  bmp: { family: "image", tint: "t-img" },
+  ico: { family: "image", tint: "t-img" },
+  icns: { family: "image", tint: "t-img" },
+  avif: { family: "image", tint: "t-img" },
 };
 
-/** 无扩展名但 IDEA 有专属图标的常见文件名（最后参与的匹配优先） */
-const NAME_BADGES: Array<[RegExp, BadgeDef]> = [
-  [/^dockerfile(\.\w+)?$/i, { text: "D", cls: "b-docker" }],
-  [/^makefile$/i, { text: "MK", cls: "b-mk" }],
-  [/^gemfile$/i, { text: "G", cls: "b-rb" }],
-  [/^\.gitignore$/, { text: "GI", cls: "b-git" }],
-  [/^\.gitattributes$/, { text: "GA", cls: "b-git" }],
-  [/^\.env(\.\w+)?$/, { text: "ENV", cls: "b-env" }],
-  [/^license/i, { text: "L", cls: "b-lock" }],
-  [/^readme$/i, { text: "MD", cls: "b-md" }],
+/** 无扩展名但值得单独配色的常见文件名（先匹配，再回退扩展名） */
+const NAME_KINDS: Array<[RegExp, Kind]> = [
+  [/^dockerfile(\.\w+)?$/i, { family: "data", tint: "t-docker" }],
+  [/^makefile$/i, { family: "shell", tint: "t-sh" }],
+  [/^gemfile$/i, { family: "code", tint: "t-rb" }],
+  [/^\.gitignore$/, { family: "config", tint: "t-git" }],
+  [/^\.gitattributes$/, { family: "config", tint: "t-git" }],
+  [/^\.env(\.\w+)?$/, { family: "config", tint: "t-env" }],
+  [/^license/i, { family: "doc", tint: "t-lock" }],
+  [/^readme$/i, { family: "doc", tint: "t-md" }],
 ];
 
-function badgeForName(name: string): BadgeDef | null {
-  for (const [re, def] of NAME_BADGES) {
-    if (re.test(name)) return def;
-  }
+function kindForName(name: string): Kind {
+  for (const [re, kind] of NAME_KINDS) if (re.test(name)) return kind;
   const dot = name.lastIndexOf(".");
-  if (dot <= 0) return null;
-  return FILE_BADGES[name.slice(dot + 1).toLowerCase()] ?? null;
+  if (dot <= 0) return { family: "plain", tint: "t-plain" };
+  return KINDS[name.slice(dot + 1).toLowerCase()] ?? { family: "plain", tint: "t-plain" };
 }
 
-const FileGlyphIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-    <path d="M9.5 1H3.5A1.5 1.5 0 0 0 2 2.5v11A1.5 1.5 0 0 0 3.5 15h9a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 1zM10 5.5V2.26L13.24 5.5H10z" />
-  </svg>
-);
+/** 纸的轮廓 + 折角：所有类型共用，靠内部标记与色相区分 */
+const PAGE = "M10 1.9H4.5a1.8 1.8 0 0 0-1.8 1.8v8.6a1.8 1.8 0 0 0 1.8 1.8h7a1.8 1.8 0 0 0 1.8-1.8V5.4zM10 1.9v3.5h3.3";
 
-/** 图片类型用「山 + 太阳」小图，比字母更直观 */
-const ImageGlyphIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" />
-    <circle cx="5.2" cy="5.8" r="1.1" />
-    <path d="m2.8 12 3.4-3.4 2.4 2.4 1.6-1.6 2.9 2.6" />
-  </svg>
-);
+/** 内部标记：只在 16px 里留 6px 见方的空间，形状要简单到不糊 */
+const MARKS: Record<Exclude<Family, "image" | "plain">, string> = {
+  code: "M6.6 8.8 5.3 10l1.3 1.2M9.4 8.8 10.7 10l-1.3 1.2",
+  config: "M6.9 8.6c-.8 0-.8 2.8 0 2.8M9.1 8.6c.8 0 .8 2.8 0 2.8",
+  doc: "M5.2 8.5h5.6M5.2 10h5.6M5.2 11.5h3.4",
+  style: "M7.1 8.5 6.4 11.4M9.4 8.5 8.7 11.4M5.4 9.4h5.4M5.3 10.7h5.3",
+  shell: "M5.4 8.9 7 10.2 5.4 11.5M8.3 11.6h2.4",
+  data: "M5.2 8.5h5.6v3.1H5.2zM5.2 10.1h5.6",
+};
 
-/** 文件名 → 类型徽标；未知类型返回通用文件图标 */
+/** 图片用独立的「山 + 太阳」框，比"纸里画山"在 16px 下清楚 */
+const IMAGE_GLYPH = "M3.6 3.4h8.8a1.6 1.6 0 0 1 1.6 1.6v6a1.6 1.6 0 0 1-1.6 1.6H3.6A1.6 1.6 0 0 1 2 11V5a1.6 1.6 0 0 1 1.6-1.6zM5.9 6.6a.9.9 0 1 0 0-.01M2.6 11.2l2.7-2.7 2 2 1.5-1.5 2.6 2.6";
+
+/** 文件名 → 类型字形；未知类型是中性描边的空白纸 */
 export function FileBadge({ name }: { name: string }) {
-  const badge = badgeForName(name);
-  if (!badge) return <FileGlyphIcon />;
-  if (badge.cls === "b-img") return <ImageGlyphIcon />;
+  const kind = kindForName(name);
+  if (kind.family === "image") {
+    return (
+      <svg className={`file-glyph ${kind.tint}`} width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d={IMAGE_GLYPH} />
+      </svg>
+    );
+  }
   return (
-    <span className={`file-badge ${badge.cls} ${badge.dark ? "b-dark" : ""}`} aria-hidden="true">
-      {badge.text}
-    </span>
+    <svg className={`file-glyph ${kind.tint}`} width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={PAGE} />
+      {kind.family !== "plain" && <path d={MARKS[kind.family]} />}
+    </svg>
   );
 }

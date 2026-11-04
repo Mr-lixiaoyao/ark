@@ -1,6 +1,13 @@
 /* ============================================================
    Ark · Neutral Pro 设计系统
    冷中性色表面、清晰字阶、紧凑几何；强调色只表达焦点与状态。
+
+   表面语言是「纸栈」：整窗一块桌面（--desk），上面浮着几张纸——侧栏、
+   工作面、底部石板。分区靠落影和一条发丝线，不靠"标题条/标签条/状态条
+   各占一段灰带"：那种三段式金属条是 2008 年 IDE 的分区法，一眼就旧。
+   金属只留在控件上（按键、标签页、下拉），光源统一在左上：凸起 = inset
+   顶白 + 底暗，凹陷 = inset 暗影。材质只上容器，编辑器与终端内容区保持
+   纯平——给代码区加斜面是最快让整屏显得廉价的做法。
    ============================================================ */
 :root {
   /* 让 webview 自带的滚动条/表单控件跟着主题走，深色界面里别插白滚动条 */
@@ -55,6 +62,58 @@
   --ease: 150ms cubic-bezier(0.25, 0.1, 0.25, 1);
 
   --bg-gradient: linear-gradient(180deg, #ffffff 0%, #f7f9fc 100%);
+
+  /* ---- 材质层（上面那段语言的具体取值）----
+     颗粒用 feTurbulence 的 SVG 噪声：别换回 repeating-linear-gradient，细条纹在
+     2x 屏上会跟像素栅格打摩尔纹，看着像 CRT 扫描线而不是金属。 */
+  --mat-noise: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='160' height='160' filter='url(%23n)' opacity='0.16'/></svg>");
+  --mat-base: #dde3ea;
+
+  /* 纸栈：整窗一块桌面；金属只留在控件上，不做"机箱条" */
+  --desk: #ece8e1;
+  --desk-panel: #f6f3ee;
+  --sheet-lift: 0 1px 2px rgba(60, 48, 30, 0.12), 0 10px 24px rgba(60, 48, 30, 0.1);
+  --sheet-edge: inset 0 0 0 1px rgba(16, 20, 28, 0.08);
+  --mat-bar-base: #d4dbe4;
+  --mat-bar: linear-gradient(180deg, #e2e7ed 0%, #c8d0da 100%);
+  --mat-shell: linear-gradient(180deg, #dfe4ea 0%, #cfd7e0 55%, #c2ccd7 100%);
+  --mat-shell-deep: linear-gradient(180deg, #d8dee6 0%, #c6ceda 100%);
+
+  /* 1px 光边：顶亮底暗，所有凸起面共用，保证"同一个光源" */
+  --edge-up: inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 -1px 0 rgba(16, 20, 28, 0.1);
+  --edge-down: inset 0 1px 0 rgba(16, 20, 28, 0.12), inset 0 -1px 0 rgba(255, 255, 255, 0.75);
+  /* 两块金属之间的暗缝 / 缝上的反光 */
+  --seam: rgba(16, 20, 28, 0.18);
+  --glint: rgba(255, 255, 255, 0.5);
+  --app-bezel: inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 0 0 1px rgba(16, 20, 28, 0.12);
+
+  /* 凹槽：内容"沉进机箱里" */
+  --well: inset 0 2px 4px rgba(20, 26, 36, 0.14), inset 0 -1px 0 rgba(255, 255, 255, 0.6),
+    inset 1px 0 0 rgba(20, 26, 36, 0.05), inset -1px 0 0 rgba(20, 26, 36, 0.05);
+  --well-soft: inset 0 1px 2px rgba(16, 20, 28, 0.16), inset 0 -1px 0 rgba(255, 255, 255, 0.6);
+
+  /* 纸：项目卡、活动标签页 */
+  --paper: #fdfdfb;
+  --paper-edge: rgba(16, 20, 28, 0.12);
+  --paper-lift: 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 2px rgba(16, 20, 28, 0.1),
+    0 4px 10px rgba(16, 20, 28, 0.06);
+
+  /* 玻璃按键（主操作）*/
+  --gel: linear-gradient(180deg, #9cc4f5 0%, #5590db 47%, #2f74c6 53%, #2a68b4 100%);
+  --gel-edge: inset 0 1px 0 rgba(255, 255, 255, 0.55), inset 0 -1px 0 rgba(0, 0, 0, 0.18),
+    0 1px 1px rgba(16, 20, 28, 0.2);
+
+  /* 金属按键（次要操作）*/
+  --key-top: linear-gradient(180deg, #ffffff 0%, #f2f4f7 52%, #e6eaef 100%);
+  --key-edge: inset 0 1px 0 #fff, inset 0 -1px 0 rgba(16, 20, 28, 0.14), 0 1px 1px rgba(16, 20, 28, 0.12);
+  --key-border: rgba(16, 20, 28, 0.14);
+
+  /* 悬停水洗：金属面上的高亮是"反光变亮"，不是盖一块灰色 */
+  --hover-wash: rgba(255, 255, 255, 0.5);
+
+  /* 选中：Aqua 蓝条 */
+  --sel: linear-gradient(180deg, #4f92e3 0%, #2f74c6 100%);
+  --sel-edge: inset 0 1px 0 rgba(255, 255, 255, 0.4), inset 0 -1px 0 rgba(0, 0, 0, 0.16);
 
   /* 底部面板（终端/日志）固定深色：与 xterm 的背景色保持一致，不随主题切换 */
   --panel-bg: #1f242b;
@@ -121,6 +180,49 @@
   --panel-btn-bg: #2b313a;
   --panel-btn-bg-hover: #343b46;
   --panel-accent: #61afef;
+
+  /* 材质层：深色下机箱比工作面更暗，编辑器才是"被打亮"的那块 */
+  --mat-noise: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='160' height='160' filter='url(%23n)' opacity='0.1'/></svg>");
+  --mat-base: #262b32;
+
+  --desk: #17191d;
+  --desk-panel: #1f2228;
+  --sheet-lift: 0 1px 2px rgba(0, 0, 0, 0.45), 0 12px 28px rgba(0, 0, 0, 0.32);
+  /* 深色下相邻面只差几级亮度，没有这圈 rim light 石板就糊进桌面 */
+  --sheet-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --mat-bar-base: #2a2f37;
+  --mat-bar: linear-gradient(180deg, #363c45 0%, #24292f 100%);
+  --mat-shell: linear-gradient(180deg, #2b3038 0%, #1f242b 60%, #1a1e24 100%);
+  --mat-shell-deep: linear-gradient(180deg, #262b33 0%, #1d2228 100%);
+
+  --edge-up: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -1px 0 rgba(0, 0, 0, 0.45);
+  --edge-down: inset 0 1px 0 rgba(0, 0, 0, 0.45), inset 0 -1px 0 rgba(255, 255, 255, 0.05);
+  --seam: rgba(0, 0, 0, 0.55);
+  --glint: rgba(255, 255, 255, 0.05);
+  --app-bezel: inset 0 1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(0, 0, 0, 0.5);
+
+  --well: inset 0 2px 6px rgba(0, 0, 0, 0.6), inset 0 -1px 0 rgba(255, 255, 255, 0.045),
+    inset 1px 0 0 rgba(0, 0, 0, 0.35), inset -1px 0 0 rgba(0, 0, 0, 0.35);
+  --well-soft: inset 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+
+  --paper: #32373f;
+  --paper-edge: rgba(0, 0, 0, 0.5);
+  --paper-lift: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.45),
+    0 6px 14px rgba(0, 0, 0, 0.28);
+
+  --gel: linear-gradient(180deg, #6ba5e6 0%, #3a7cc9 47%, #2a64ad 53%, #245794 100%);
+  --gel-edge: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.35),
+    0 1px 1px rgba(0, 0, 0, 0.4);
+
+  --key-top: linear-gradient(180deg, #3d434c 0%, #343a43 52%, #2e343c 100%);
+  --key-edge: inset 0 1px 0 rgba(255, 255, 255, 0.07), inset 0 -1px 0 rgba(0, 0, 0, 0.5),
+    0 1px 1px rgba(0, 0, 0, 0.4);
+  --key-border: rgba(0, 0, 0, 0.45);
+
+  --hover-wash: rgba(255, 255, 255, 0.06);
+
+  --sel: linear-gradient(180deg, #4a86cf 0%, #2d63a8 100%);
+  --sel-edge: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.3);
 }
 
 * {
@@ -145,7 +247,9 @@ body {
   font-size: var(--font-body);
   line-height: 1.45;
   font-weight: 400;
-  background: var(--bg);
+  /* 桌面：整窗一块平色，靠阴影做层次。别在这儿叠大面积渐变 + 噪声：
+     那是"金属条包边"年代的做法，界面会立刻显旧（见 DESIGN 的纸栈说明）。 */
+  background: var(--desk);
   color: var(--fg);
   overflow: hidden;
   -webkit-font-smoothing: auto;
@@ -194,6 +298,8 @@ textarea {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  /* 机箱最外沿的一圈倒角 */
+  box-shadow: var(--app-bezel);
 }
 
 .main-row {
@@ -209,8 +315,8 @@ textarea {
   align-items: center;
   gap: 8px;
   padding: 0 12px;
-  background: color-mix(in srgb, var(--bg-sidebar) 96%, var(--bg));
-  border-bottom: 1px solid var(--border);
+  /* 纸栈：标题栏就是桌面本身，不单独占一段灰条 */
+  background: transparent;
   transition: background-color var(--ease);
   z-index: 10;
 }
@@ -249,19 +355,34 @@ textarea {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: none;
+  border: 1px solid var(--key-border);
   border-radius: var(--radius-sm);
-  background: none;
-  color: var(--fg-muted);
+  background: var(--key-top);
+  box-shadow: var(--key-edge);
+  color: var(--fg-secondary);
   cursor: pointer;
   padding: 0;
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition: box-shadow 0.1s ease, transform 0.1s ease, color 0.12s ease;
 }
 .tb-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
+  background: var(--key-top);
+  box-shadow: var(--key-edge), 0 2px 4px rgba(16, 20, 28, 0.14);
   color: var(--fg);
 }
+/* 按下 = 键帽陷进去，不是变个颜色 */
+.tb-btn:active:not(:disabled) {
+  box-shadow: inset 0 2px 3px rgba(16, 20, 28, 0.28);
+  transform: translateY(0.5px);
+}
+.tb-btn:disabled {
+  box-shadow: none;
+  background: none;
+  border-color: transparent;
+}
+/* 开关类按钮亮着 = 键按下去没弹起来（侧栏/面板的开关语义）*/
 .tb-btn.on {
+  background: var(--key-top);
+  box-shadow: inset 0 2px 3px rgba(16, 20, 28, 0.25);
   color: var(--fg);
 }
 .tb-btn:disabled {
@@ -279,9 +400,10 @@ textarea {
   width: 100%;
   height: 30px;
   padding: 0 12px;
-  background: var(--bg-subtle);
+  background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: var(--radius);
+  box-shadow: var(--well-soft);
   color: var(--fg);
   font-size: 13px;
   font-family: inherit;
@@ -291,7 +413,8 @@ textarea {
 .tb-search:focus {
   background: var(--bg-elevated);
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  /* 聚焦环叠在凹槽阴影上，别把 inset 顶掉（否则输入框会从凹槽里"浮起来"）*/
+  box-shadow: var(--well-soft), 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .tb-search:disabled {
   opacity: 0.55;
@@ -372,9 +495,10 @@ body[data-platform="macos"] .title-bar {
 
 /* ---------- 通用控件 ---------- */
 .icon-btn {
-  background: none;
-  border: none;
-  color: var(--fg-muted);
+  background: var(--key-top);
+  border: 1px solid var(--key-border);
+  box-shadow: var(--key-edge);
+  color: var(--fg-secondary);
   font-size: 14px;
   width: 26px;
   height: 26px;
@@ -385,11 +509,15 @@ body[data-platform="macos"] .title-bar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition: box-shadow 0.1s ease, color 0.12s ease;
 }
 .icon-btn:hover {
-  background: var(--bg-hover);
+  background: var(--key-top);
+  box-shadow: var(--key-edge), 0 2px 4px rgba(16, 20, 28, 0.14);
   color: var(--fg);
+}
+.icon-btn:active {
+  box-shadow: inset 0 2px 3px rgba(16, 20, 28, 0.25);
 }
 .icon-btn.danger:hover {
   color: var(--red);
@@ -400,33 +528,38 @@ body[data-platform="macos"] .title-bar {
 }
 
 .btn {
-  background: var(--bg-elevated);
+  background: var(--key-top);
   color: var(--fg);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--key-border);
   border-radius: var(--radius);
+  box-shadow: var(--key-edge);
   padding: 6px 13px;
   cursor: pointer;
   font-size: var(--font-body);
   font-weight: 500;
-  transition: background-color var(--ease), border-color var(--ease), transform var(--ease);
+  transition: box-shadow var(--ease), transform var(--ease), color var(--ease);
 }
 .btn:hover {
-  background: var(--bg-hover);
+  background: var(--key-top);
+  box-shadow: var(--key-edge), 0 2px 6px rgba(16, 20, 28, 0.14);
 }
 .btn:active {
-  transform: scale(0.97);
+  box-shadow: inset 0 2px 3px rgba(16, 20, 28, 0.25);
+  transform: translateY(0.5px);
 }
 .btn:disabled {
   opacity: 0.45;
   cursor: default;
 }
 .btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg);
+  background: var(--gel);
+  border-color: transparent;
+  box-shadow: var(--gel-edge);
+  /* 玻璃键上一律白字：深色主题的 --accent-fg 是近黑，压在 #2f74c6 上会糊 */
+  color: #fff;
 }
 .btn.primary:hover {
-  background: var(--accent-hover);
+  filter: brightness(1.06);
 }
 .btn.small {
   padding: 2px 12px;
@@ -439,14 +572,22 @@ body[data-platform="macos"] .title-bar {
   padding: 7px 9px 7px 11px;
   border-radius: var(--radius);
   cursor: pointer;
-  margin-bottom: 2px;
-  transition: background-color var(--ease);
+  margin-bottom: 6px;
+  /* 一张压在铝托盘上的卡片：纸面 + 一圈压边 + 落影 */
+  background: var(--paper);
+  border: 1px solid var(--paper-edge);
+  box-shadow: var(--paper-lift);
+  transition: box-shadow var(--ease), border-color var(--ease);
 }
 .project-card:hover {
-  background: var(--bg-hover);
+  background: var(--paper);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--paper-edge));
+  box-shadow: var(--paper-lift), 0 4px 14px rgba(16, 20, 28, 0.12);
 }
 .project-card.selected {
-  background: color-mix(in srgb, var(--accent) 9%, var(--bg-sidebar));
+  background: var(--paper);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--paper-edge));
+  box-shadow: var(--paper-lift), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .project-card.selected::before {
   content: "";
@@ -592,14 +733,17 @@ body[data-platform="macos"] .title-bar {
 .tree-node {
   display: flex;
   align-items: center;
-  gap: 4px;
-  min-height: 26px;
-  padding: 3px 8px 3px 0;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 10px 4px 0;
+  margin: 0 6px;
   font-size: 13px;
   white-space: nowrap;
   cursor: pointer;
-  border-radius: var(--radius);
-  transition: background-color var(--ease);
+  border-radius: 6px;
+  /* 不给 hover 加过渡：快速扫过树时每行都在跑一次 150ms 背景动画，
+     叠出来就是"鼠标跟不上手"的粘滞感。行高亮该是瞬时的。 */
+  transition: none;
 }
 .tree-node:hover {
   background: var(--bg-hover);
@@ -623,6 +767,139 @@ body[data-platform="macos"] .title-bar {
 /* 剪切待粘贴（⌘X）：Finder 同款半透明，表示"将被移走" */
 .tree-node.tree-cut {
   opacity: 0.45;
+}
+/* 拖动落点：只标目录行（落在文件上的语义是「搬进它所在的目录」）。
+   用 outline 而不是 border：不占布局，行高不会因为高亮跳动 */
+.tree-node.tree-drop-target {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.tree-node.tree-drop-target.tree-selected {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+/* 拖动跟随浮层：position: fixed 逃出侧栏 overflow；拖动期间每帧只改 transform，不重渲染。
+   pointer-events: none 是必需的——否则它自己会被 mousemove 命中，落点判定就永远落在浮层上 */
+.tree-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 80;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 280px;
+  padding: 4px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-lg);
+  font-size: 12px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  pointer-events: none;
+}
+.tree-drag-name {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tree-drag-dest {
+  flex: 0 0 auto;
+  color: var(--fg-muted);
+}
+.tree-drag-ghost.invalid {
+  border-color: var(--danger);
+}
+.tree-drag-ghost.invalid .tree-drag-dest {
+  color: var(--danger);
+}
+/* 行内新建/重命名：输入框要吃掉行的剩余宽度，且不能撑高行（26px 的行高是树的手感基线） */
+.tree-rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--bg-subtle);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  outline: none;
+}
+/* 名字非法/重名：边框变红，具体原因挂在 title 上（行内只有 26px 高，塞不下文字） */
+.tree-rename-input.invalid {
+  border-color: var(--danger);
+}
+/* 正在编辑的行不要再给 hover/选中底色，否则输入框像浮在两块颜色上 */
+.tree-node.tree-editing,
+.tree-node.tree-editing:hover {
+  background: var(--bg-subtle);
+}
+/* 新建行没有图标，靠与子项一致的缩进对齐 */
+.tree-node.tree-creating {
+  cursor: default;
+}
+.tree-node.tree-creating:hover {
+  background: none;
+}
+/* 树内过滤：标题栏下方常驻一行，只过滤「文件名」，点结果跳回树中位置 */
+.tree-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 6px;
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--border);
+}
+.tree-filter-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  outline: none;
+}
+.tree-filter-input:focus {
+  border-color: var(--accent);
+}
+/* 过滤结果：名字 + 右侧的所在目录，让同名文件能区分 */
+.tree-filter-result .tree-name {
+  flex: 0 1 auto;
+}
+.tree-filter-dir {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-left: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+/* 标题栏里处于打开状态的按钮（过滤、更多菜单） */
+.icon-btn.active {
+  background: var(--bg-active);
+  color: var(--fg);
+}
+/* 菜单里的分组标题与勾选位：勾选列固定宽度，选项文字才能左对齐成一列 */
+.ctx-label {
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.ctx-check {
+  display: inline-block;
+  width: 14px;
+  flex: 0 0 14px;
+  color: var(--accent);
 }
 /* 粘贴进行中提示：大文件夹复制耗时数秒，给即时反馈 */
 .tree-pasting {
@@ -687,8 +964,9 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   min-height: 0;
   overflow: hidden;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--border);
+  /* 侧栏是桌面上压暗一层的纸，不再用金属渐变 */
+  background: var(--desk-panel);
+  border-right: 1px solid var(--seam);
   transition: width 0.2s cubic-bezier(0.4, 0, 0.2, 1), background-color var(--ease), border-color var(--ease);
 }
 
@@ -711,7 +989,7 @@ body[data-platform="macos"] .title-bar {
   flex-direction: column;
   gap: 2px;
   padding: 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--seam);
 }
 
 .side-nav-item {
@@ -732,12 +1010,14 @@ body[data-platform="macos"] .title-bar {
 }
 
 .side-nav-item:hover:not(:disabled) {
-  background: var(--bg-hover);
+  background: var(--hover-wash);
   color: var(--fg);
 }
 
+/* 当前分区的"键"是亮着的：白键 + 顶白底暗的一圈光边 */
 .side-nav-item.active {
-  background: var(--bg-active);
+  background: var(--key-top);
+  box-shadow: var(--key-edge);
   color: var(--fg);
   font-weight: 500;
 }
@@ -833,7 +1113,7 @@ body[data-platform="macos"] .title-bar {
   align-items: center;
   gap: 4px;
   padding: 8px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--seam);
 }
 
 .sidebar-footer-btn {
@@ -1045,51 +1325,30 @@ body[data-platform="macos"] .title-bar {
 [data-theme="dark"] .tree-file .tree-icon {
   color: var(--fg-muted);
 }
-/* 目录语义色：按工程角色区分，接近 VS Code 图标主题；浅色底让差异不只依赖色相。 */
+/* 目录语义色：只上色相，不再垫色块（色块＋小徽标是 IDEA 方牌的做法，一屏几十行会很吵）。 */
 .tree-dir .tree-icon {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   position: relative;
   align-items: center;
   justify-content: center;
-  border-radius: 4px;
 }
-.folder-kind-mark {
-  position: absolute;
-  right: -1px;
-  bottom: -1px;
-  width: 9px;
-  height: 9px;
-  padding: 1px;
-  border-radius: 3px;
-  background: var(--bg);
-  box-sizing: border-box;
-  pointer-events: none;
-}
-.tree-dir .folder-icon { color: #b78627; }
-.tree-dir .folder-kind-default { background: color-mix(in srgb, #c79a3d 14%, transparent); }
-.tree-dir .folder-source { color: #377fc4; }
-.tree-dir .folder-kind-source { background: color-mix(in srgb, #377fc4 14%, transparent); }
-.tree-dir .folder-dependency { color: #7d61c3; }
-.tree-dir .folder-kind-dependency { background: color-mix(in srgb, #7d61c3 14%, transparent); }
-.tree-dir .folder-config { color: #657180; }
-.tree-dir .folder-kind-config { background: color-mix(in srgb, #657180 13%, transparent); }
-.tree-dir .folder-build { color: #bd682d; }
-.tree-dir .folder-kind-build { background: color-mix(in srgb, #bd682d 14%, transparent); }
-.tree-dir .folder-test { color: #378c55; }
-.tree-dir .folder-kind-test { background: color-mix(in srgb, #378c55 14%, transparent); }
-.tree-dir .folder-docs { color: #278787; }
-.tree-dir .folder-kind-docs { background: color-mix(in srgb, #278787 14%, transparent); }
-.tree-dir .folder-assets { color: #ad5b83; }
-.tree-dir .folder-kind-assets { background: color-mix(in srgb, #ad5b83 14%, transparent); }
-[data-theme="dark"] .tree-dir .folder-icon { color: #e5c07b; }
-[data-theme="dark"] .tree-dir .folder-source { color: #61afef; }
-[data-theme="dark"] .tree-dir .folder-dependency { color: #c678dd; }
-[data-theme="dark"] .tree-dir .folder-config { color: #9aa4b2; }
-[data-theme="dark"] .tree-dir .folder-build { color: #d19a66; }
-[data-theme="dark"] .tree-dir .folder-test { color: #98c379; }
-[data-theme="dark"] .tree-dir .folder-docs { color: #56b6c2; }
-[data-theme="dark"] .tree-dir .folder-assets { color: #dc91b3; }
+.tree-dir .folder-icon { color: #77828f; }
+.tree-dir .folder-source { color: #3d7cb8; }
+.tree-dir .folder-dependency { color: #7b6bb0; }
+.tree-dir .folder-config { color: #6b7583; }
+.tree-dir .folder-build { color: #b0703c; }
+.tree-dir .folder-test { color: #42855c; }
+.tree-dir .folder-docs { color: #2f7f80; }
+.tree-dir .folder-assets { color: #a1638a; }
+[data-theme="dark"] .tree-dir .folder-icon { color: #97a3b1; }
+[data-theme="dark"] .tree-dir .folder-source { color: #6aa0d6; }
+[data-theme="dark"] .tree-dir .folder-dependency { color: #a08fd8; }
+[data-theme="dark"] .tree-dir .folder-config { color: #8d97a5; }
+[data-theme="dark"] .tree-dir .folder-build { color: #c98a5a; }
+[data-theme="dark"] .tree-dir .folder-test { color: #6ba97f; }
+[data-theme="dark"] .tree-dir .folder-docs { color: #5aa3a3; }
+[data-theme="dark"] .tree-dir .folder-assets { color: #c2839f; }
 /* 点文件/点目录独立于工程分类：保留可见性，但以 VS Code 式低强调层级展示。 */
 .tree-node.tree-hidden {
   color: var(--fg-muted);
@@ -1101,81 +1360,63 @@ body[data-platform="macos"] .title-bar {
 .tree-node.tree-hidden .tree-icon,
 .tree-node.tree-hidden .folder-icon {
   color: var(--fg-muted);
-  filter: saturate(0.2);
+  opacity: 0.6;
 }
 .tree-node.tree-hidden.tree-dir .tree-icon {
-  background: transparent;
-  border: 1px dashed color-mix(in srgb, var(--fg-muted) 48%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--fg-muted) 42%, transparent);
+  border-radius: 5px;
 }
-.tree-node.tree-hidden .folder-kind-mark {
-  display: none;
+/* 文件类型字形：一条 1.2px 描边的「纸」+ 内部语义标记，一族一个色相。
+   以前这里是 IDEA 风格彩色方牌（圆角底 + TS/JS 缩写）：40 行的树就是一堵色块墙，
+   而且每块都要独立绘制圆角底与文字，鼠标扫过时逐行重绘非常明显。 */
+.file-glyph {
+  flex: 0 0 auto;
+  color: var(--fg-muted);
 }
-.tree-node.tree-hidden.tree-file .file-badge {
-  filter: grayscale(0.75) saturate(0.35);
-}
-/* IDEA 风格文件类型徽标：彩色圆角底 + 类型缩写（白字，浅底用黑字） */
-.file-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 16px;
-  height: 15px;
-  padding: 0 3px;
-  border-radius: 4px;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 8px;
-  font-weight: 700;
-  line-height: 1;
-  letter-spacing: 0.2px;
-  color: #fff;
-  box-sizing: border-box;
-  user-select: none;
-}
-.file-badge.b-dark {
-  color: #232323;
-}
-/* 各类型底色（IDEA 常用语言色；深浅主题通用） */
-.file-badge.b-ts       { background: #3178c6; }
-.file-badge.b-js       { background: #f0db4f; }
-.file-badge.b-json     { background: #e8c945; }
-.file-badge.b-html     { background: #e34c26; }
-.file-badge.b-vue      { background: #42b883; }
-.file-badge.b-svelte   { background: #ff3e00; }
-.file-badge.b-css      { background: #2965f1; }
-.file-badge.b-md       { background: #4d5d70; }
-.file-badge.b-rs       { background: #d97706; }
-.file-badge.b-py       { background: #3776ab; }
-.file-badge.b-go       { background: #00add8; }
-.file-badge.b-java     { background: #b07219; }
-.file-badge.b-c        { background: #3b82f6; }
-.file-badge.b-cpp      { background: #5b8def; }
-.file-badge.b-cs       { background: #68217a; }
-.file-badge.b-rb       { background: #cc342d; }
-.file-badge.b-php      { background: #777bb4; }
-.file-badge.b-sh       { background: #4eaa25; }
-.file-badge.b-kt       { background: #7f52ff; }
-.file-badge.b-swift    { background: #f05138; }
-.file-badge.b-dart     { background: #0175c2; }
-.file-badge.b-yaml     { background: #cb171e; }
-.file-badge.b-toml     { background: #8a8f98; }
-.file-badge.b-xml      { background: #0060ac; }
-.file-badge.b-sql      { background: #5c6bc0; }
-.file-badge.b-csv      { background: #2e7d32; }
-.file-badge.b-lock     { background: #8a8f98; }
-.file-badge.b-docker   { background: #2496ed; }
-.file-badge.b-mk       { background: #6d28d9; }
-.file-badge.b-git      { background: #f05033; }
-.file-badge.b-env      { background: #8b949e; }
-/* 图片类型：单色「山+太阳」图标（不占字母宽度，与徽标同高宽对齐） */
-.tree-icon .b-img {
-  color: #10b981;
-  width: 15px;
-  height: 15px;
-  display: inline-flex;
-}
-[data-theme="dark"] .tree-icon .b-img {
-  color: #98c379;
-}
+.t-ts     { color: #3f7fbf; }
+.t-js     { color: #9a7c25; }
+.t-rs     { color: #a8674a; }
+.t-py     { color: #46799f; }
+.t-go     { color: #3d8a9e; }
+.t-jvm    { color: #8f5f8a; }
+.t-c      { color: #5b76b0; }
+.t-rb     { color: #b05f65; }
+.t-php    { color: #736aa8; }
+.t-swift  { color: #b56f57; }
+.t-sh     { color: #4a8563; }
+.t-cfg    { color: #9a7c3f; }
+.t-md     { color: #7a828e; }
+.t-css    { color: #7f68b4; }
+.t-html   { color: #b06a4e; }
+.t-data   { color: #3d8188; }
+.t-img    { color: #4f8a76; }
+.t-lock   { color: #8a8f98; }
+.t-git    { color: #a86254; }
+.t-env    { color: #8a8f98; }
+.t-docker { color: #3f7fa8; }
+.t-plain  { color: #8b94a1; }
+[data-theme="dark"] .t-ts     { color: #79aede; }
+[data-theme="dark"] .t-js     { color: #c9ac57; }
+[data-theme="dark"] .t-rs     { color: #cf9174; }
+[data-theme="dark"] .t-py     { color: #74a6cc; }
+[data-theme="dark"] .t-go     { color: #63b4c6; }
+[data-theme="dark"] .t-jvm    { color: #bd8fba; }
+[data-theme="dark"] .t-c      { color: #8ba0d2; }
+[data-theme="dark"] .t-rb     { color: #d98a8e; }
+[data-theme="dark"] .t-php    { color: #a49ac9; }
+[data-theme="dark"] .t-swift  { color: #d99a83; }
+[data-theme="dark"] .t-sh     { color: #78b78e; }
+[data-theme="dark"] .t-cfg    { color: #c2a463; }
+[data-theme="dark"] .t-md     { color: #a2abb8; }
+[data-theme="dark"] .t-css    { color: #ab95d6; }
+[data-theme="dark"] .t-html   { color: #d99a7d; }
+[data-theme="dark"] .t-data   { color: #6cb3b8; }
+[data-theme="dark"] .t-img    { color: #7fbfa8; }
+[data-theme="dark"] .t-lock   { color: #9aa4b1; }
+[data-theme="dark"] .t-git    { color: #d08b7d; }
+[data-theme="dark"] .t-env    { color: #9aa4b1; }
+[data-theme="dark"] .t-docker { color: #79b0d3; }
+[data-theme="dark"] .t-plain  { color: #8b94a1; }
 .tree-name {
   /* flex 子项默认 min-width:auto，不加会被长文件名撑破而不是 ellipsis */
   min-width: 0;
@@ -1240,6 +1481,9 @@ body[data-platform="macos"] .title-bar {
   background: var(--border);
 }
 .ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
   padding: 6px 12px;
   border: none;
   background: transparent;
@@ -1307,8 +1551,8 @@ body[data-platform="macos"] .title-bar {
   gap: 0;
   min-height: 35px;
   padding: 0 6px;
-  background: var(--bg-subtle);
-  border-bottom: 1px solid var(--border);
+  /* 纸栈：标签条不铺底色，只留一条发丝线；浮起来的是活动标签那张纸 */
+  border-bottom: 1px solid var(--seam);
   overflow-x: auto;
 }
 .tab {
@@ -1330,22 +1574,24 @@ body[data-platform="macos"] .title-bar {
   transition: background-color var(--ease), color var(--ease);
 }
 .tab:hover {
-  background: var(--bg-hover);
+  background: var(--hover-wash);
   color: var(--fg-secondary);
 }
+/* 活动标签页 = 一张从铝条里探出来的纸：圆角顶 + 落影，底部不再画强调条 */
 .tab.active {
-  background: color-mix(in srgb, var(--bg) 88%, var(--bg-elevated));
+  background: var(--paper);
   color: var(--fg);
   font-weight: 500;
+  margin-top: 3px;
+  /* 盖住标签条底部的发丝线，纸才不会和下面的工作面被一条线隔开 */
+  margin-bottom: -1px;
+  min-height: 0;
+  border-radius: 10px 10px 0 0;
+  box-shadow: var(--paper-lift);
+  z-index: 1;
 }
 .tab.active::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  background: var(--accent);
+  display: none;
 }
 .tab-name {
   display: inline-flex;
@@ -2835,8 +3081,8 @@ body[data-platform="macos"] .title-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  background: var(--bg);
-  border-top: 1px solid var(--border);
+  /* 纸栈：状态栏也回到桌面 */
+  border-top: 1px solid var(--seam);
   color: var(--fg-secondary);
   font-size: 12px;
   padding: 0 14px;
@@ -3975,6 +4221,8 @@ select.qi-input {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  /* 工作面是被压在机箱里的：顶部一道极浅的内阴影就够，别在代码区做纹理 */
+  box-shadow: inset 0 3px 6px -4px rgba(16, 20, 28, 0.3);
 }
 
 /* ---------- 底部面板（终端 / 日志 / 搜索） ---------- */
@@ -3986,8 +4234,12 @@ select.qi-input {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  /* 纸栈：底部面板是一块浮起来的深色石板，四角圆开 */
+  margin: 0 8px 6px;
+  border-radius: 10px;
+  overflow: hidden;
   background: var(--panel-bg);
-  border-top: 1px solid var(--panel-border);
+  box-shadow: var(--sheet-lift), var(--sheet-edge);
   transition: height 0.18s ease;
 }
 .bottom-panel.dragging {
@@ -4529,4 +4781,431 @@ select.qi-input {
   .tag.remote {
     animation: none !important;
   }
+}
+
+/* ============================================================
+   阶段 2：组件层（选中态 / 纸片浮层 / 状态栏按键）
+   选中态用 Aqua 蓝条表达「被拿起来的那一行」；浮层是纸片而不是毛玻璃，
+   模糊会把菜单和机身混成一片，失去层次。
+   ============================================================ */
+
+/* 选中＝一层薄着色，不再把整行染成 Aqua 蓝条。整条深蓝会把行内所有图标压成白色
+   （否则绿/橙的 git 字母在蓝底上发脏），一屏里选中两三个文件就像贴了几张便利贴；
+   浅着色保住了类型色的可读性，也更符合现在"安静"的取向。 */
+.tree-node.tree-active {
+  background: var(--accent-soft);
+  color: var(--fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.tree-node.tree-active:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  filter: none;
+}
+.tree-node.tree-selected {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--fg);
+}
+.tree-node.tree-selected:hover {
+  background: color-mix(in srgb, var(--accent) 19%, transparent);
+  filter: none;
+}
+
+/* 编辑器头部＝纸张的上边缘，与活动标签同材料 */
+.editor-context-bar {
+  background: linear-gradient(
+    180deg,
+    var(--paper) 0%,
+    color-mix(in srgb, var(--paper) 82%, var(--bg-subtle)) 100%
+  );
+  border-bottom: 1px solid var(--paper-edge);
+  box-shadow: inset 0 1px 0 var(--glint);
+}
+
+/* 浮层统一成纸片：实心纸 + 1px 纸边 + 落影 */
+.ctx-menu,
+.select-popup,
+.status-popup,
+.modal {
+  background: var(--paper);
+  border: 1px solid var(--paper-edge);
+  box-shadow: 0 1px 1px rgba(16, 20, 28, 0.12), 0 12px 32px rgba(16, 20, 28, 0.22),
+    inset 0 1px 0 var(--glint);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* 状态栏里可点的项＝小金属键 */
+.status-btn:hover:not(:disabled) {
+  background: var(--key-top);
+  box-shadow: var(--key-edge);
+  color: var(--fg);
+}
+
+/* 工作面＝摊在工作台上的一页纸：四周露出一圈机箱，圆角与落影把它抬起来。
+   只给容器加材质，纸面本身保持纯平（Monaco 与预览都在里面）。 */
+.main-area {
+  /* 纸栈：工作面是一张浮在桌面上的纸，只靠落影与桌面分开 */
+  margin: 0 8px 8px;
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: var(--sheet-lift), var(--sheet-edge);
+  overflow: hidden;
+}
+
+/* 首页两个入口卡也是纸片，别让它们在白底上"消失" */
+.quick-card {
+  background: var(--paper);
+  border: 1px solid var(--paper-edge);
+  box-shadow: var(--paper-lift);
+  transition: box-shadow var(--ease), transform var(--ease), border-color var(--ease);
+}
+.quick-card:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--paper-edge) 70%, var(--fg-muted));
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.95), 0 2px 4px rgba(16, 20, 28, 0.12),
+    0 10px 22px rgba(16, 20, 28, 0.12);
+  transform: translateY(-1px);
+}
+.quick-card:active:not(:disabled) {
+  transform: translateY(0);
+  box-shadow: 0 1px 2px rgba(16, 20, 28, 0.14);
+}
+
+/* 文件类型图标不再叠 filter。这里原本压了 saturate(0.82)：一个 filter 会给每个
+   图标单独开一层绘制缓冲，一屏四五十行就是四五十张离屏层，hover / 滚动时逐行
+   重绘——这是"鼠标在文件树里移动有点卡"的主要来源之一。颜色现在直接由 .t-*
+   的色相决定，不需要再降饱和。 */
+
+/* ---------- Git 面板：输入是机身里的凹槽，提交键是 gel（与主按钮同一套） ---------- */
+.gv-commit-box {
+  background: color-mix(in srgb, var(--mat-base) 74%, #fff);
+  border: 1px solid transparent;
+  box-shadow: var(--well-soft), inset 0 0 0 1px var(--key-border);
+  transition: box-shadow 0.15s ease;
+}
+[data-theme="dark"] .gv-commit-box {
+  /* 深色下凹槽要比机身更暗，才读得出"陷进去" */
+  background: color-mix(in srgb, var(--mat-base) 86%, #000);
+  box-shadow: var(--well-soft), inset 0 0 0 1px var(--key-border);
+}
+.gv-commit-box:focus-within {
+  border-color: transparent;
+  box-shadow: var(--well-soft), inset 0 0 0 1px var(--key-border),
+    0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.gv-commit {
+  border-bottom: 1px solid var(--seam);
+}
+.gv-commit-split-btn {
+  background: var(--gel);
+  box-shadow: var(--gel-edge);
+  transition: filter 0.12s ease, transform 0.06s ease;
+}
+.gv-commit-main,
+.gv-commit-caret {
+  /* gel 是蓝的，--accent-fg 在深色下是近黑，直接盖成白字 */
+  color: #fff;
+}
+.gv-commit-divider {
+  background: rgba(255, 255, 255, 0.45);
+  opacity: 1;
+}
+.gv-commit-split-btn:hover {
+  filter: brightness(1.06);
+}
+.gv-commit-split-btn:active {
+  filter: brightness(0.97);
+  transform: translateY(0.5px);
+}
+.gv-commit-split-btn:disabled {
+  background: var(--key-top);
+  box-shadow: none;
+}
+.gv-commit-split-btn:disabled .gv-commit-main,
+.gv-commit-split-btn:disabled .gv-commit-caret {
+  color: var(--fg-muted);
+}
+.gv-commit-menu {
+  background: var(--paper);
+  border: 1px solid var(--paper-edge);
+  box-shadow: 0 1px 1px rgba(16, 20, 28, 0.08), 0 12px 32px rgba(16, 20, 28, 0.24),
+    inset 0 1px 0 var(--glint);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.gv-group-head:hover {
+  background: var(--hover-wash);
+}
+.gv-file:hover {
+  background: var(--hover-wash);
+}
+.gv-remotes {
+  border-top: 1px solid var(--seam);
+}
+
+/* 设置弹窗内页：分段控件是机身里的凹槽 + 抬起的一段 */
+.segmented {
+  background: color-mix(in srgb, var(--bg-active) 88%, #000);
+  box-shadow: var(--well-soft);
+}
+.segmented-item.active {
+  background: var(--key-top);
+  border: 1px solid var(--key-border);
+  box-shadow: var(--paper-lift);
+}
+.settings-input,
+.select-btn {
+  border: 1px solid var(--key-border);
+  box-shadow: inset 0 1px 2px rgba(16, 20, 28, 0.12);
+}
+.select-btn {
+  background: var(--key-top);
+  box-shadow: 0 1px 1px rgba(16, 20, 28, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.5);
+}
+
+/* ---------- 底部面板：机加工的深色条（只准用 --panel-* token） ---------- */
+.panel-bar {
+  background: linear-gradient(180deg, var(--panel-btn-bg), var(--panel-bar) 55%, var(--panel-bg));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 0 -1px 0 rgba(0, 0, 0, 0.55);
+  border-bottom: 1px solid var(--panel-border);
+}
+.panel-tab.active {
+  /* 按下的一段：比条暗、带内阴影，底边一条 accent 当作指示灯 */
+  background: var(--panel-bg);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.55), inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    inset 0 -2px 0 var(--panel-accent);
+}
+.panel-icon-btn:hover {
+  background: var(--panel-btn-bg-hover);
+  color: var(--panel-fg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.panel-icon-btn:active {
+  background: var(--panel-bg);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+/* 提交框里的 AI 键：凹槽内部不该再嵌一块金属键面，只有 hover 才浮出来 */
+.gv-commit-box .icon-btn {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.gv-commit-box .icon-btn:hover {
+  background: var(--hover-wash);
+  border-color: var(--key-border);
+}
+
+/* 预览是固定浅色的「一页纸」：在深色工作面里不要铺成整块白，
+   缩进一圈 + 圆角 + 落影，读起来才像桌上的一张纸（BinaryPreview 里的同名类
+   在 .bin-doc-scroll 内，不受这条影响）。 */
+.editor-slot > .md-preview {
+  margin: 12px;
+  height: calc(100% - 24px);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16), 0 10px 24px rgba(0, 0, 0, 0.14),
+    inset 0 0 0 1px rgba(16, 20, 28, 0.06);
+}
+
+/* 侧栏/面板的拖拽手柄只有 5~6px，手指够不着：用伪元素把命中区各加宽 3px，
+   视觉宽度不变（悬停高亮跟着伪元素一起触发）。 */
+.drag-handle::after,
+.panel-resizer::after {
+  content: "";
+  position: absolute;
+  z-index: 1;
+}
+.drag-handle::after {
+  inset: 0 -3px;
+}
+.panel-resizer::after {
+  inset: -3px 0;
+}
+
+/* ============================================================
+   控件现代化（2026-11）
+   上一轮把按钮做成了「金属键」：斜面渐变 + 顶高光 + 底落影。那套 2008 年的
+   skeuomorphic 按键放在纸栈（平、软、大圆角）旁边，显得又小又脏——一屏里
+   按钮一多就像撒了一排水钻。这里改成扁平控制面：单一色面 + 一层极浅阴影 +
+   更大的圆角与命中区；按下只做机位下沉，不再画镜面。
+   取值全部走 token：这些控件在浅色与深色下都得有足够对比，别在下面就写死颜色。
+   ============================================================ */
+:root {
+  --ctl-bg: #ffffff;
+  --ctl-bg-hover: #f5f7fa;
+  --ctl-bg-active: #eaedf2;
+  --ctl-edge: rgba(16, 20, 28, 0.09);
+  --ctl-shadow: 0 1px 2px rgba(16, 20, 28, 0.07);
+  --ctl-shadow-hover: 0 2px 6px rgba(16, 20, 28, 0.11);
+  --ctl-primary: #2f74c6;
+  --ctl-primary-hover: #3d82d4;
+  --ctl-primary-active: #2a68b4;
+  --ctl-ghost-hover: rgba(16, 20, 28, 0.06);
+  --ctl-ghost-active: rgba(16, 20, 28, 0.1);
+}
+[data-theme="dark"] {
+  --ctl-bg: #30353f;
+  --ctl-bg-hover: #383e49;
+  --ctl-bg-active: #2a2f38;
+  --ctl-edge: rgba(255, 255, 255, 0.08);
+  --ctl-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --ctl-shadow-hover: 0 2px 8px rgba(0, 0, 0, 0.45);
+  --ctl-primary: #3f7fc4;
+  --ctl-primary-hover: #4d8ed4;
+  --ctl-primary-active: #356fae;
+  --ctl-ghost-hover: rgba(255, 255, 255, 0.07);
+  --ctl-ghost-active: rgba(255, 255, 255, 0.11);
+}
+
+/* 主按钮 / 次按钮：色面 + 发丝边 + 一层浅影 */
+.btn {
+  background: var(--ctl-bg);
+  border: 1px solid var(--ctl-edge);
+  border-radius: 8px;
+  box-shadow: var(--ctl-shadow);
+  padding: 7px 15px;
+  font-weight: 550;
+  transition: background-color 0.14s ease, box-shadow 0.14s ease, transform 0.08s ease;
+}
+.btn:hover {
+  background: var(--ctl-bg-hover);
+  box-shadow: var(--ctl-shadow-hover);
+}
+.btn:active {
+  background: var(--ctl-bg-active);
+  box-shadow: none;
+  transform: translateY(1px);
+}
+.btn.primary {
+  background: var(--ctl-primary);
+  border-color: transparent;
+  box-shadow: 0 1px 2px rgba(16, 20, 28, 0.18);
+  color: #fff;
+}
+/* 主按钮的 hover 不能再用 filter: brightness()：那是"镜面键"的补光做法，
+   叠在扁平色面上会连带把白字也提亮，看着发灰。直接换一档底色。 */
+.btn.primary:hover {
+  background: var(--ctl-primary-hover);
+  filter: none;
+}
+.btn.primary:active {
+  background: var(--ctl-primary-active);
+}
+.btn.small {
+  padding: 3px 11px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+/* 图标按钮默认是"看不见的键"：只有 hover 才浮出一层薄底。
+   工具栏上一排描边小方块是最显旧的东西之一。 */
+.icon-btn,
+.tb-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+  color: var(--fg-secondary);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.icon-btn:hover:not(:disabled),
+.tb-btn:hover:not(:disabled) {
+  background: var(--ctl-ghost-hover);
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--fg);
+}
+.icon-btn:active,
+.tb-btn:active {
+  background: var(--ctl-ghost-active);
+  box-shadow: none;
+  transform: none;
+}
+/* 开关态（如侧栏的隐藏文件、标题栏的搜索）：薄底 + 强调色，而不是"按下未弹起"的金属键 */
+.icon-btn.active,
+.tb-btn.on {
+  background: var(--ctl-ghost-active);
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent);
+}
+
+/* 左侧导航（项目总览 / 文件浏览 / 变更）：选中是薄着色，不再是键面 */
+.side-nav-item {
+  min-height: 30px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--fg-secondary);
+}
+.side-nav-item:hover:not(:disabled) {
+  background: var(--ctl-ghost-hover);
+  box-shadow: none;
+}
+.side-nav-item.active {
+  background: var(--accent-soft);
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--fg);
+}
+.side-nav-item.active svg {
+  color: var(--accent);
+}
+
+/* 状态栏按钮与侧栏底部按钮：同一套"看不见的键" */
+.status-btn {
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+}
+.status-btn:hover:not(:disabled) {
+  background: var(--ctl-ghost-hover);
+  box-shadow: none;
+}
+.sidebar-footer-btn {
+  border-radius: 6px;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+.sidebar-footer-btn:hover {
+  background: var(--ctl-ghost-hover);
+}
+
+/* 树里的图标统一 16px 网格：文件字形、文件夹、箭头三者共用一条竖线 */
+.tree-icon {
+  width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+}
+.tree-dir .tree-icon {
+  width: 16px;
+  height: 16px;
+}
+
+/* 提交键从"gel 玻璃键"改成扁平主色：渐变 + 内高光在 2026 的界面里是最显旧的东西 */
+.gv-commit-split-btn {
+  background: var(--ctl-primary);
+  box-shadow: 0 1px 2px rgba(16, 20, 28, 0.16);
+  border-radius: 8px;
+  transition: background-color 0.14s ease;
+}
+.gv-commit-split-btn:hover:not(:disabled) {
+  background: var(--ctl-primary-hover);
+  filter: none;
+}
+.gv-commit-split-btn:active:not(:disabled) {
+  background: var(--ctl-primary-active);
+  filter: none;
+  transform: none;
+}
+.gv-commit-split-btn:disabled {
+  background: var(--bg-subtle);
+  box-shadow: none;
+}
+.gv-commit-divider {
+  background: rgba(255, 255, 255, 0.35);
 }
