@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LangProvider } from "../i18n";
-import { listDir, listDirs, type TreeNode } from "../api";
+import { listDir, listDirs, searchFiles, type TreeNode } from "../api";
+import type { SortKey } from "../tree-sort";
 import { FileTree } from "./FileTree";
 
 vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: vi.fn() }));
@@ -15,6 +16,7 @@ vi.mock("../api", () => ({
   clipboardSetFiles: vi.fn(),
   copyInto: vi.fn(),
   moveInto: vi.fn(),
+  searchFiles: vi.fn(),
   pathType: vi.fn(),
   logAdd: vi.fn(),
 }));
@@ -100,6 +102,12 @@ async function flush() {
 // 测试里每次渲染新建字面量会让 loadDir 身份变化 → reveal effect 重跑，
 // 于是同一批目录被读两遍（那是测试的假象，不是产品行为）
 const noop = () => {};
+// 拖动/编辑回调单独抽出：要断言参数（源、目标目录、移动/拷贝、新名字）
+const onMove = vi.fn();
+const onCreate = vi.fn();
+const onRename = vi.fn();
+const onTreeSettings = vi.fn();
+const onMoveToMock = vi.fn();
 const NO_EXTERNAL: never[] = [];
 const PROPS = {
   pasteSignal: 0,
@@ -108,20 +116,25 @@ const PROPS = {
   onCloseExternal: noop,
   onOpenFile: noop,
   onRefresh: noop,
-  onNewFile: noop,
-  onNewDir: noop,
-  onRename: noop,
+  onRename,
+  onMoveTo: onMoveToMock,
+  onCreate,
+  sortKey: "name" as SortKey,
+  showHidden: false,
+  onTreeSettings,
   onDelete: noop,
   onReveal: noop,
   onOpenTerminal: noop,
   onError: noop,
   onToast: noop,
+  onMove,
 } as const;
 
 /** 渲染并触发一次外部刷新信号（refresh.seq 变化才会被 FileTree 采纳） */
 async function render(
   refresh: { seq: number; paths: string[] | null },
   revealRequest: { path: string; key: number } | null = null,
+  overrides: Partial<ComponentProps<typeof FileTree>> = {},
 ) {
   await act(async () => {
     root.render(
@@ -132,6 +145,7 @@ async function render(
           highlightPath={null}
           revealRequest={revealRequest}
           {...PROPS}
+          {...overrides}
         />
       </LangProvider>,
     );
@@ -152,8 +166,13 @@ async function expand(path: string) {
 
 const nodeAt = (path: string) => container.querySelector(`[data-path="${path}"]`);
 
+const writeText = vi.fn().mockResolvedValue(undefined);
+
 beforeEach(() => {
   vi.clearAllMocks();
+  // 展开状态存在 localStorage：用例之间必须隔离，否则「上次展开过」会污染下一次
+  window.localStorage.clear();
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -324,5 +343,348 @@ describe("reveal 定位不闪动", () => {
     await backend.release();
     expect(nodeAt("/repo/src/deep/y.ts")).not.toBeNull();
     expect(treeInfoCount()).toBe(0);
+  });
+});
+
+describe("文件树拖动", () => {
+  const TREE: Record<string, TreeNode[]> = {
+    [PROJECT]: [dir("/repo/src"), dir("/repo/docs"), file("/repo/a.ts")],
+    "/repo/src": [file("/repo/src/x.ts")],
+  };
+
+  /** 指针拖动：按下 from 行 → 移到 to 行上方 → 松手。位移不够阈值时不算拖。 */
+  async function pointerDrag(
+    fromPath: string,
+    toPath: string,
+    opts: { dy?: number; alt?: boolean; release?: boolean } = {},
+  ) {
+    const from = nodeAt(fromPath)!;
+    const to = nodeAt(toPath)!;
+    const y = 100 + (opts.dy ?? 40);
+    await act(async () => {
+      from.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 100, clientY: 100 }));
+    });
+    await act(async () => {
+      to.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 100, clientY: y, altKey: !!opts.alt }));
+    });
+    if (opts.release === false) return;
+    await act(async () => {
+      to.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 100, clientY: y, altKey: !!opts.alt }));
+    });
+  }
+
+  /** ⌘ 点击追加进多选区 */
+  async function metaClick(path: string) {
+    const row = nodeAt(path)!;
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent("click", { bubbles: true, metaKey: true }));
+    });
+  }
+
+  beforeEach(() => {
+    serve(TREE);
+  });
+
+  it("把文件拖到目录行上：搬进该目录", async () => {
+    await render({ seq: 0, paths: null });
+    await pointerDrag("/repo/a.ts", "/repo/src");
+    expect(onMove).toHaveBeenCalledWith(["/repo/a.ts"], "/repo/src", "move");
+  });
+
+  it("落在文件行上：搬进它所在的目录（Finder 同语义）", async () => {
+    await render({ seq: 0, paths: null });
+    await expand("/repo/src");
+    await pointerDrag("/repo/src/x.ts", "/repo/a.ts");
+    expect(onMove).toHaveBeenCalledWith(["/repo/src/x.ts"], "/repo", "move");
+  });
+
+  it("按住 ⌥ 拖动是拷贝", async () => {
+    await render({ seq: 0, paths: null });
+    await pointerDrag("/repo/a.ts", "/repo/docs", { alt: true });
+    expect(onMove).toHaveBeenCalledWith(["/repo/a.ts"], "/repo/docs", "copy");
+  });
+
+  it("拖动经过的目录行会高亮为落点", async () => {
+    await render({ seq: 0, paths: null });
+    await pointerDrag("/repo/a.ts", "/repo/docs", { release: false });
+    expect(nodeAt("/repo/docs")!.classList.contains("tree-drop-target")).toBe(true);
+    expect(nodeAt("/repo/src")!.classList.contains("tree-drop-target")).toBe(false);
+  });
+
+  it("拖完补发的那次 click 被忽略：不会顺手清掉选区", async () => {
+    await render({ seq: 0, paths: null });
+    await act(async () => {
+      nodeAt("/repo/a.ts")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(nodeAt("/repo/a.ts")!.classList.contains("tree-selected")).toBe(true);
+    await pointerDrag("/repo/a.ts", "/repo/docs");
+    // 浏览器在 mouseup 之后一定会补发一次 click（落点常是行的公共祖先 .sidebar-body）
+    await act(async () => {
+      container.querySelector(".sidebar-body")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(nodeAt("/repo/a.ts")!.classList.contains("tree-selected")).toBe(true);
+  });
+
+  it("位移不到阈值不算拖动（点一下仍然只是选中/打开）", async () => {
+    await render({ seq: 0, paths: null });
+    await pointerDrag("/repo/a.ts", "/repo/src", { dy: 2 });
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it("拖进自己的子目录不动作（后端会报「不能复制到自身内部」）", async () => {
+    await render({ seq: 0, paths: null });
+    await expand("/repo/src");
+    await pointerDrag("/repo/src", "/repo/src/x.ts");
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
+  it("多选区整体拖动（按下已选中项时带上整个选区）", async () => {
+    await render({ seq: 0, paths: null });
+    await metaClick("/repo/a.ts");
+    await metaClick("/repo/src");
+    await pointerDrag("/repo/a.ts", "/repo/docs");
+    expect(onMove).toHaveBeenCalledWith(["/repo/a.ts", "/repo/src"], "/repo/docs", "move");
+  });
+});
+
+/** 派发一次真实键盘事件（React 的 onKeyDown 走冒泡，合成事件不会带 isComposing） */
+async function press(el: Element, key: string) {
+  await act(async () => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    await Promise.resolve();
+  });
+  await flush();
+}
+
+/** 受控输入框：必须走原型上的 value setter，否则 React 的 value tracker 认为没变、onChange 不触发 */
+async function typeInto(el: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    await Promise.resolve();
+  });
+}
+
+async function clickEl(el: Element | null) {
+  expect(el).not.toBeNull();
+  await act(async () => {
+    (el as HTMLElement).click();
+    await Promise.resolve();
+  });
+  await flush();
+}
+
+const headerBtn = (title: string) => container.querySelector(`.sidebar-actions .icon-btn[title="${title}"]`);
+
+/** 右键某一行的上下文菜单（菜单项点击不经过 mousedown，所以不会被 window 关闭器吃掉） */
+async function openNodeMenu(path: string) {
+  await act(async () => {
+    nodeAt(path)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 120, clientY: 40 }));
+    await Promise.resolve();
+  });
+  await flush();
+}
+
+const menuItem = (label: string) =>
+  [...container.querySelectorAll('.ctx-menu [role="menuitem"]')].find((el) => el.textContent?.trim() === label) ?? null;
+
+const rowPaths = () =>
+  [...container.querySelectorAll(".sidebar-body [data-path]")].map((el) => el.getAttribute("data-path"));
+
+describe("行内新建/重命名", () => {
+  it("标题栏新建文件：项目根出现行内输入框，回车交给 onCreate", async () => {
+    serve({ [PROJECT]: [file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null });
+    await clickEl(headerBtn("新建文件"));
+    const input = container.querySelector<HTMLInputElement>(".tree-creating .tree-rename-input");
+    expect(input).not.toBeNull();
+    await typeInto(input!, "b.ts");
+    await press(input!, "Enter");
+    expect(onCreate).toHaveBeenCalledWith(PROJECT, "b.ts", "file");
+    // 回车之后输入框卸载会补一次 blur，不能因此又建一个同名文件
+    expect(onCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("行内新建按 Esc 取消，不调用 onCreate", async () => {
+    serve({ [PROJECT]: [file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null });
+    await clickEl(headerBtn("新建文件夹"));
+    const input = container.querySelector<HTMLInputElement>(".tree-rename-input")!;
+    await typeInto(input, "docs");
+    await press(input, "Escape");
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(container.querySelector(".tree-rename-input")).toBeNull();
+  });
+
+  it("右键重命名：输入框里只选中主文件名（扩展名不选中）", async () => {
+    serve({ [PROJECT]: [file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null });
+    await openNodeMenu("/repo/a.ts");
+    await clickEl(menuItem("重命名"));
+    const input = container.querySelector<HTMLInputElement>(".tree-rename-input")!;
+    expect(input.value).toBe("a.ts");
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, 1]);
+    await typeInto(input, "z.ts");
+    await press(input, "Enter");
+    expect(onRename).toHaveBeenCalledWith(expect.objectContaining({ path: "/repo/a.ts" }), "z.ts");
+    expect(onRename).toHaveBeenCalledTimes(1);
+  });
+
+  it("名字里带路径分隔符时留在输入框里报错，不提交", async () => {
+    serve({ [PROJECT]: [file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null });
+    await openNodeMenu("/repo/a.ts");
+    await clickEl(menuItem("重命名"));
+    const input = container.querySelector<HTMLInputElement>(".tree-rename-input")!;
+    await typeInto(input, "a/b.ts");
+    await press(input, "Enter");
+    expect(onRename).not.toHaveBeenCalled();
+    expect(container.querySelector(".tree-rename-input")).not.toBeNull();
+  });
+});
+
+describe("键盘导航", () => {
+  const NAV = () => ({
+    [PROJECT]: [dir("/repo/src"), dir("/repo/docs"), file("/repo/a.ts")],
+    "/repo/src": [file("/repo/src/x.ts")],
+    "/repo/docs": [file("/repo/docs/y.md")],
+  });
+
+  it("↑↓ 移动焦点，→ 展开，← 收起", async () => {
+    serve(NAV());
+    await render({ seq: 0, paths: null });
+    // 目录在前、组内按名排序：docs 在 src 之前
+    (nodeAt("/repo/docs") as HTMLElement).focus();
+    await press(nodeAt("/repo/docs")!, "ArrowDown");
+    expect(document.activeElement?.getAttribute("data-path")).toBe("/repo/src");
+
+    await press(nodeAt("/repo/src")!, "ArrowRight");
+    expect(nodeAt("/repo/src/x.ts")).not.toBeNull();
+    await press(nodeAt("/repo/src")!, "ArrowLeft");
+    expect(nodeAt("/repo/src/x.ts")).toBeNull();
+  });
+
+  it("首字母跳转跳到最后一行之后要绕回开头", async () => {
+    serve(NAV());
+    await render({ seq: 0, paths: null });
+    (nodeAt("/repo/a.ts") as HTMLElement).focus();
+    await press(nodeAt("/repo/a.ts")!, "s");
+    expect(document.activeElement?.getAttribute("data-path")).toBe("/repo/src");
+  });
+
+  it("F2 进入行内重命名", async () => {
+    serve(NAV());
+    await render({ seq: 0, paths: null });
+    (nodeAt("/repo/a.ts") as HTMLElement).focus();
+    await press(nodeAt("/repo/a.ts")!, "F2");
+    const input = container.querySelector<HTMLInputElement>(".tree-rename-input")!;
+    expect(input.value).toBe("a.ts");
+  });
+});
+
+describe("树内过滤", () => {
+  it("按名字搜出深层文件，点击后跳回树中位置并关闭过滤条", async () => {
+    serve({ [PROJECT]: [dir("/repo/src")], "/repo/src": [file("/repo/src/x.ts")] });
+    vi.mocked(searchFiles).mockResolvedValue([file("/repo/src/x.ts")]);
+    await render({ seq: 0, paths: null });
+    await clickEl(headerBtn("按名称过滤"));
+    const input = container.querySelector<HTMLInputElement>(".tree-filter-input")!;
+    await typeInto(input, "x");
+    // 输入防抖 200ms
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    expect(searchFiles).toHaveBeenCalledWith(PROJECT, "x", 200, expect.objectContaining({ scope: "tree-filter" }));
+    const results = [...container.querySelectorAll(".tree-filter-result")];
+    expect(results).toHaveLength(1);
+    expect(results[0].textContent).toContain("x.ts");
+    expect(results[0].textContent).toContain("src");
+
+    await clickEl(results[0]);
+    expect(container.querySelector(".tree-filter")).toBeNull();
+    expect(nodeAt("/repo/src/x.ts")?.classList.contains("tree-selected")).toBe(true);
+  });
+});
+
+describe("右键菜单：复制路径 / 移动到", () => {
+  it("复制路径与复制相对路径", async () => {
+    serve({ [PROJECT]: [file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null });
+    await openNodeMenu("/repo/a.ts");
+    await clickEl(menuItem("复制路径"));
+    expect(writeText).toHaveBeenCalledWith("/repo/a.ts");
+
+    await openNodeMenu("/repo/a.ts");
+    await clickEl(menuItem("复制相对路径"));
+    expect(writeText).toHaveBeenLastCalledWith("a.ts");
+  });
+
+  it("「移动到…」把节点交给 App 去选目标目录", async () => {
+    serve({ [PROJECT]: [file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null });
+    await openNodeMenu("/repo/a.ts");
+    await clickEl(menuItem("移动到…"));
+    expect(onMoveToMock).toHaveBeenCalledWith(["/repo/a.ts"], "move");
+  });
+});
+
+describe("排序与隐藏文件", () => {
+  it("按修改时间排序（新的在前），目录仍在最前", async () => {
+    const older = { ...file("/repo/old.ts"), mtime: 100 };
+    const newer = { ...file("/repo/new.ts"), mtime: 300 };
+    const middle = { ...file("/repo/mid.ts"), mtime: 200 };
+    serve({ [PROJECT]: [older, dir("/repo/src"), newer, middle] });
+    await render({ seq: 0, paths: null }, null, { sortKey: "modified" });
+    expect(rowPaths()).toEqual(["/repo/src", "/repo/new.ts", "/repo/mid.ts", "/repo/old.ts"]);
+  });
+
+  it("隐藏文件默认不显示", async () => {
+    serve({ [PROJECT]: [file("/repo/.env"), file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null });
+    expect(nodeAt("/repo/.env")).toBeNull();
+    expect(nodeAt("/repo/a.ts")).not.toBeNull();
+  });
+
+  it("打开「显示隐藏文件」后点开头的文件出现", async () => {
+    serve({ [PROJECT]: [file("/repo/.env"), file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null }, null, { showHidden: true });
+    expect(nodeAt("/repo/.env")).not.toBeNull();
+  });
+
+  it("标题栏「更多」菜单切换排序与隐藏文件", async () => {
+    serve({ [PROJECT]: [file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null });
+    await clickEl(headerBtn("更多操作"));
+    const radio = [...container.querySelectorAll('.ctx-menu [role="menuitemradio"]')].find(
+      (el) => el.textContent?.trim() === "修改时间",
+    );
+    await clickEl(radio ?? null);
+    expect(onTreeSettings).toHaveBeenCalledWith({ sortKey: "modified" });
+
+    await clickEl(headerBtn("更多操作"));
+    const check = [...container.querySelectorAll('.ctx-menu [role="menuitemcheckbox"]')].find(
+      (el) => el.textContent?.trim() === "显示隐藏文件",
+    );
+    await clickEl(check ?? null);
+    expect(onTreeSettings).toHaveBeenCalledWith({ showHidden: true });
+  });
+});
+
+describe("展开状态记忆", () => {
+  it("重新挂载后仍保持上次展开的目录", async () => {
+    serve({ [PROJECT]: [dir("/repo/src")], "/repo/src": [file("/repo/src/x.ts")] });
+    await render({ seq: 0, paths: null });
+    await expand("/repo/src");
+    expect(nodeAt("/repo/src/x.ts")).not.toBeNull();
+
+    // 模拟重启：整棵树卸载重挂（localStorage 保留）
+    await act(async () => {
+      root.unmount();
+    });
+    container.innerHTML = "";
+    root = createRoot(container);
+    await render({ seq: 0, paths: null });
+    expect(nodeAt("/repo/src/x.ts")).not.toBeNull();
   });
 });

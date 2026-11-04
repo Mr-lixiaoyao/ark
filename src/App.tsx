@@ -9,9 +9,11 @@ import {
   allowAssetFile,
   appClose,
   checkRemotesNow,
+  copyInto,
   createDir,
   createFile,
   deletePath,
+  moveInto,
   restorePath,
   discoverRepos,
   getGitInfo,
@@ -50,6 +52,9 @@ import { setCursorStore } from "./cursor-store";
 import { subscribeEvent } from "./event-subscribe";
 import { isLspClientLoaded, setLspMode } from "./lsp-status";
 import { parentDirOf } from "./tree-refresh";
+import type { SortKey } from "./tree-sort";
+import { movePairs, remapTabsAfterMove, type MovePair } from "./tab-move";
+import type { DropMode } from "./tree-drag";
 import { needsRevealFallback } from "./tree-reveal";
 import type { ChangeFileActions } from "./components/GitPanel";
 // 编辑器区（含 Monaco ~4MB）懒加载：项目总览/列表秒开，首次打开文件时才拉取
@@ -112,6 +117,8 @@ const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: 
   sidebarCollapsed: { key: "sidebar_collapsed", ser: (v) => (v ? "1" : "0") },
   sidebarWidth: { key: "sidebar_width", ser: (v) => String(v) },
   panelHeight: { key: "panel_height", ser: (v) => String(v) },
+  treeSort: { key: "tree_sort", ser: (v) => String(v) },
+  treeShowHidden: { key: "tree_show_hidden", ser: (v) => (v ? "1" : "0") },
   aiBaseUrl: { key: "ai_base_url", ser: (v) => v },
   aiModel: { key: "ai_model", ser: (v) => v },
 };
@@ -660,50 +667,122 @@ export default function App() {
     void refreshBadge(proj.path);
   }, [bumpTree, refreshBadge]);
 
-  const handleNewFile = useCallback(async (dirPath: string) => {
-    const vals = await ask({ title: tr("tree.newFileName"), fields: [{ initial: "untitled" }] });
-    const name = vals?.[0]?.trim();
-    if (!name) return;
+  /** p 是否等于 ancestor 或在它的子树内（路径边界判断，别用裸 startsWith） */
+  const isUnder = (p: string, ancestor: string) => p === ancestor || p.startsWith(`${ancestor}/`);
+
+  /** 标签跟随路径变更（移动/重命名）：active 被关时激活最后一个，还在树上就跟着切 */
+  const applyTabRemap = useCallback((pairs: MovePair[]) => {
+    if (pairs.length === 0) return;
+    const remapped = remapTabsAfterMove(tabsRef.current, pairs);
+    if (!remapped) return;
+    setTabs(remapped.tabs);
+    const next = remapped.idMap.get(activeTabIdRef.current ?? "");
+    if (next === null) {
+      setActiveTabId(remapped.tabs.length > 0 ? remapped.tabs[remapped.tabs.length - 1].tabId : null);
+    } else if (next) {
+      setActiveTabId(next);
+    }
+  }, []);
+
+  /**
+   * 搬运（拖动 / 「移动到…」共用）。与「剪切→粘贴」走同一对后端命令，额外做两件事：
+   * ① 拒绝搬走有未保存改动的文件（标签的 tabId 就是路径，一改就会被重建、丢编辑内容）；
+   * ② 干净的标签跟着改路径，否则 ⌘S 会写回旧位置、把刚搬走的文件「复活」一份。
+   */
+  const performMove = useCallback(async (sources: string[], dir: string, mode: DropMode) => {
+    const proj = selectedRef.current;
+    if (!proj || sources.length === 0) return;
+    const hit = (path: string) => sources.some((src) => isUnder(path, src));
+    const dirty = tabsRef.current.find((t) => t.kind === "file" && t.dirty && hit(t.path));
+    if (dirty) {
+      showToast(tr("tree.dragDirty", { name: dirty.name }), "warning", 5000);
+      return;
+    }
+    // 先收集实际创建的路径：后端部分失败时只静默少返回几项，标签不能瞎配
+    const created = mode === "copy" ? await copyInto(dir, sources) : await moveInto(dir, sources);
+    if (mode === "move") applyTabRemap(movePairs(sources, created) ?? []);
+    const name = dir === proj.path ? proj.name : (dir.split("/").pop() ?? dir);
+    if (created.length > 0) {
+      showToast(tr(mode === "copy" ? "tree.copiedTo" : "tree.movedTo", { n: created.length, name }), "success");
+    }
+    await afterFsChange();
+  }, [applyTabRemap, tr, showToast, afterFsChange]);
+
+  const handleMove = useCallback(async (sources: string[], dir: string, mode: DropMode) => {
     try {
-      await createFile(dirPath, name);
-      showToast(tr("tree.created", { name }), "success");
-      await afterFsChange();
+      await performMove(sources, dir, mode);
     } catch (e) {
       showError(String(e));
     }
-  }, [ask, tr, showError, showToast, afterFsChange]);
+  }, [performMove, showError]);
 
-  const handleNewDir = useCallback(async (dirPath: string) => {
-    const vals = await ask({ title: tr("tree.newFolderName"), fields: [{ initial: "new-folder" }] });
-    const name = vals?.[0]?.trim();
-    if (!name) return;
+  /** 「移动到…/复制到…」：系统目录选择器选目标，之后与拖动同一条路径 */
+  const handleMoveTo = useCallback(async (sources: string[], mode: DropMode) => {
+    const proj = selectedRef.current;
+    if (!proj || sources.length === 0) return;
     try {
-      await createDir(dirPath, name);
-      showToast(tr("tree.created", { name }), "success");
-      await afterFsChange();
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: tr(mode === "copy" ? "tree.copyToTitle" : "tree.moveToTitle"),
+        defaultPath: proj.path,
+      });
+      if (typeof picked !== "string" || !picked) return;
+      // 落进源自身/子树里后端会报错，这里先给一句人话
+      if (sources.some((src) => isUnder(picked, src))) {
+        showError(tr("tree.dragNoTarget"));
+        return;
+      }
+      await performMove(sources, picked, mode);
     } catch (e) {
       showError(String(e));
     }
-  }, [ask, tr, showError, showToast, afterFsChange]);
+  }, [performMove, showError, tr]);
 
+  /** 行内新建：失败直接把异常抛回输入框（它负责显示错误并保持打开） */
+  const handleTreeCreate = useCallback(async (dirPath: string, name: string, kind: "file" | "dir") => {
+    if (kind === "dir") await createDir(dirPath, name);
+    else await createFile(dirPath, name);
+    showToast(tr("tree.created", { name }), "success");
+    await afterFsChange();
+  }, [tr, showToast, afterFsChange]);
+
+  /**
+   * 改名（行内输入框与顶部模态共用）：目录改名要带走整个子树的标签，
+   * 只按精确路径关标签会留下指向已不存在路径的标签。
+   */
+  const renameTo = useCallback(async (node: TreeNode, name: string) => {
+    if (name === node.name) return;
+    const dirty = tabsRef.current.find((t) => t.kind === "file" && t.dirty && isUnder(t.path, node.path));
+    if (dirty) {
+      showToast(tr("tree.dragDirty", { name: dirty.name }), "warning", 5000);
+      throw new Error(tr("tree.dragDirty", { name: dirty.name }));
+    }
+    await renamePath(node.path, name);
+    showToast(tr("tree.renamed", { name }), "success");
+    applyTabRemap([{ from: node.path, to: `${parentDirOf(node.path)}/${name}` }]);
+    await afterFsChange();
+  }, [applyTabRemap, tr, showToast, afterFsChange]);
+
+  /** 旧入口（命令面板 / 菜单栏）：问名字后走同一条 renameTo */
   const handleRename = useCallback(async (node: TreeNode) => {
     const vals = await ask({ title: tr("tree.renameTo"), fields: [{ initial: node.name }] });
     const name = vals?.[0]?.trim();
     if (!name || name === node.name) return;
     try {
-      await renamePath(node.path, name);
-      showToast(tr("tree.renamed", { name }), "success");
-      // 关闭指向旧路径的标签（内容已失效）
-      const remaining = tabsRef.current.filter((t) => t.path !== node.path);
-      setTabs(remaining);
-      if (!remaining.some((t) => t.tabId === activeTabIdRef.current)) {
-        setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
-      }
-      await afterFsChange();
+      await renameTo(node, name);
     } catch (e) {
       showError(String(e));
     }
-  }, [ask, tr, showError, showToast, afterFsChange]);
+  }, [ask, tr, renameTo, showError]);
+
+  /** 排序 / 显示隐藏文件：字段名与 AppSettings 不同，在这里做一次映射 */
+  const handleTreeSettings = useCallback((patch: { sortKey?: SortKey; showHidden?: boolean }) => {
+    const next: Partial<AppSettings> = {};
+    if (patch.sortKey) next.treeSort = patch.sortKey;
+    if (patch.showHidden !== undefined) next.treeShowHidden = patch.showHidden;
+    updateSettings(next);
+  }, [updateSettings]);
 
   // 删除撤销栈（⌘Z）：删除成功后压入 {原路径, 废纸篓路径}，上限 20 条
   const undoStackRef = useRef<{ original: string; trash: string; name: string }[]>([]);
@@ -735,8 +814,8 @@ export default function App() {
         6500,
       );
     }
-    const removed = new Set(nodes.map((n) => n.path));
-    const remaining = tabsRef.current.filter((t) => !removed.has(t.path));
+    // 删目录要连带关掉子树里的标签：只比精确路径会留下一堆指向已不存在路径的标签
+    const remaining = tabsRef.current.filter((t) => !nodes.some((n) => isUnder(t.path, n.path)));
     setTabs(remaining);
     if (!remaining.some((t) => t.tabId === activeTabIdRef.current)) {
       setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
@@ -784,7 +863,7 @@ export default function App() {
       try {
         const [
           list, theme, lang, poll, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed,
-          sidebarWidth, panelHeight, aiBaseUrl, aiModel, keyFromFile, keyFromDb,
+          sidebarWidth, panelHeight, aiBaseUrl, aiModel, treeSortRaw, treeHiddenRaw, keyFromFile, keyFromDb,
         ] = await Promise.all([
             listProjects(),
             getSetting("theme"),
@@ -800,6 +879,8 @@ export default function App() {
             getSetting("panel_height"),
             getSetting("ai_base_url"),
             getSetting("ai_model"),
+            getSetting("tree_sort"),
+            getSetting("tree_show_hidden"),
             // 这两个原先跟在 Promise.all 之后串行 await：启动凭空多两趟 IPC 往返，
             // 而且它们与上面那批毫无依赖关系。键可能不存在/读取失败，各自吞掉错误。
             secretGet("ai_api_key").catch(() => null),
@@ -840,6 +921,9 @@ export default function App() {
         if (typeof aiBaseUrl === "string" && aiBaseUrl.trim()) next.aiBaseUrl = aiBaseUrl;
         if (typeof aiApiKey === "string") next.aiApiKey = aiApiKey;
         if (typeof aiModel === "string" && aiModel.trim()) next.aiModel = aiModel;
+        // 排序/隐藏文件：写了不读的话表现为「设置一次、重启就回默认」
+        if (treeSortRaw === "name" || treeSortRaw === "modified" || treeSortRaw === "type") next.treeSort = treeSortRaw;
+        if (treeHiddenRaw !== null) next.treeShowHidden = treeHiddenRaw === "1";
         setSettings(next);
         setSidebarOpen(!next.sidebarCollapsed);
         let saved: WorkspaceSession | null = null;
@@ -1592,6 +1676,10 @@ export default function App() {
         showToast(tr("ed.binaryDiff"), "warning");
         return;
       }
+      if (parent.kind === "too_large" || cur.kind === "too_large") {
+        showToast(tr("ed.tooLargeDiff"), "warning");
+        return;
+      }
       if (parent.kind === "missing" && cur.kind === "missing") {
         showToast(tr("git.revFileMissing", { path: file }), "warning");
         return;
@@ -2063,9 +2151,13 @@ export default function App() {
               onCloseExternal={handleCloseTab}
               onOpenFile={handleOpenFile}
               onRefresh={afterFsChange}
-              onNewFile={handleNewFile}
-              onNewDir={handleNewDir}
-              onRename={handleRename}
+              onMove={handleMove}
+              onMoveTo={handleMoveTo}
+              onCreate={handleTreeCreate}
+              onRename={renameTo}
+              sortKey={settings.treeSort}
+              showHidden={settings.treeShowHidden}
+              onTreeSettings={handleTreeSettings}
               onDelete={handleDelete}
               onReveal={handleReveal}
               onOpenTerminal={handleOpenTerminal}

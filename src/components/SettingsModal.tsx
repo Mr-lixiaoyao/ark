@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { aiListModels } from "../api";
 import { Select } from "./Select";
 import { useT, type Lang } from "../i18n";
+import type { SortKey } from "../tree-sort";
 
 export type Theme = "light" | "dark" | "system";
 export type LspMode = "off" | "balanced" | "full";
@@ -21,6 +22,10 @@ export interface AppSettings {
   sidebarWidth: number;
   /** 底部面板高度 px（可拖拽调整，持久化） */
   panelHeight: number;
+  /** 文件树排序方式（名称 / 修改时间 / 类型） */
+  treeSort: SortKey;
+  /** 文件树是否显示隐藏文件（点开头） */
+  treeShowHidden: boolean;
   /** AI 提交信息：OpenAI 兼容接口 */
   aiBaseUrl: string;
   aiApiKey: string;
@@ -39,6 +44,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sidebarCollapsed: false,
   sidebarWidth: 300, // 与 VS Code 默认一致（原来 264 偏窄，长文件名老是被截断）
   panelHeight: 300,
+  treeSort: "name",
+  treeShowHidden: false,
   aiBaseUrl: "https://api.openai.com/v1",
   aiApiKey: "",
   aiModel: "gpt-4o-mini",
