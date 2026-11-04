@@ -248,23 +248,16 @@ fn is_skip_dir(name: &str) -> bool {
 
 /// 扫描工作区内的全部 git 仓库根（含项目根自身）。
 /// 支持"项目文件夹内嵌多个 git 仓库"（VS Code 多仓库工作区）：
-/// 每找到一个含 .git 的目录即视为一个仓库根。
+/// 每找到一个「目录下有 .git」的目录即视为一个仓库根。
+///
+/// 这条路径在「切项目 / 切视图」时都会跑，所以判据是「目录 + join(".git").exists()」
+/// 而不是遍历到 .git 条目本身：后者要求走进 .git 目录才能发现它，而 .git/objects
+/// 能占掉整次扫描九成以上的时间。改成主动判断后 .git 可以被 filter_entry 直接剪掉。
 pub fn discover_repos(root: &str) -> Vec<RepoInfo> {
     let root_path = Path::new(root);
     let mut out: Vec<RepoInfo> = Vec::new();
     if !root_path.is_dir() {
         return out;
-    }
-    if root_path.join(".git").exists() {
-        let name = root_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("repo")
-            .to_string();
-        out.push(RepoInfo {
-            root: root_path.to_string_lossy().into_owned(),
-            name,
-        });
     }
     let mut builder = ignore::WalkBuilder::new(root_path);
     builder
@@ -276,30 +269,32 @@ pub fn discover_repos(root: &str) -> Vec<RepoInfo> {
         .require_git(false)
         .max_depth(Some(10)) // 防深扫；仓库一般不会比这更深
         .filter_entry(|e| {
-            e.depth() == 0 || !is_skip_dir(e.file_name().to_string_lossy().as_ref())
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            // .git 不再需要被遍历（见上面的判断方式），剪掉能省掉 objects 整棵树
+            if name == ".git" {
+                return false;
+            }
+            !(e.file_type().is_some_and(|t| t.is_dir()) && is_skip_dir(&name))
         });
     for entry in builder.build() {
         let Ok(entry) = entry else { continue };
-        let Some(ft) = entry.file_type() else { continue };
-        // 命中 .git（目录或 gitdir 文件）→ 父目录是仓库根
-        if !ft.is_dir() && entry.file_name() != ".git" {
+        if !entry.file_type().is_some_and(|t| t.is_dir()) {
             continue;
         }
-        if entry.file_name() != ".git" {
+        let path = entry.path();
+        if !path.join(".git").exists() {
             continue;
         }
-        let Some(parent) = entry.path().parent() else { continue };
-        // 跳过已在结果中的根（项目根自身）
-        if out.iter().any(|r| r.root == parent.to_string_lossy()) {
-            continue;
-        }
-        let name = parent
+        let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("repo")
             .to_string();
         out.push(RepoInfo {
-            root: parent.to_string_lossy().into_owned(),
+            root: path.to_string_lossy().into_owned(),
             name,
         });
     }
@@ -513,7 +508,8 @@ pub fn file_at_head(path: &str, file: &str) -> Option<String> {
     let tree = head.peel_to_tree().ok()?;
     let entry = tree.get_path(Path::new(file)).ok()?;
     let blob = repo.find_blob(entry.id()).ok()?;
-    if blob.is_binary() || blob.content().len() > MAX_HEAD_BLOB_BYTES {
+    // 先看 size 再取内容：content() 是整份载入，先取再判长度等于白读一遍
+    if blob.is_binary() || blob.size() > MAX_HEAD_BLOB_BYTES {
         return None;
     }
     Some(String::from_utf8_lossy(blob.content()).into_owned())
@@ -771,7 +767,7 @@ pub fn commit_files(path: &str, id: &str) -> Result<Vec<GitCommitFile>, String> 
 /// 区分"不存在"与"二进制"：前端提交 diff 需要用空侧渲染新增/删除文件。
 #[derive(Serialize, Clone, Debug)]
 pub struct GitRevFile {
-    /// "text" | "binary" | "missing"
+    /// "text" | "binary" | "missing" | "too_large"
     pub kind: String,
     pub text: Option<String>,
 }
@@ -787,6 +783,12 @@ pub fn file_at_rev(path: &str, file: &str, rev: &str) -> Result<GitRevFile, Stri
     let blob = repo.find_blob(entry.id()).map_err(|e| e.to_string())?;
     if blob.is_binary() {
         return Ok(GitRevFile { kind: "binary".into(), text: None });
+    }
+    // 先看 size 再取内容：content() 会把整份 blob 载入内存，超限的文件在这里
+    // 就该停手（上层一次提交 diff 还要并发取两份：父提交 + 本次提交）。
+    // 上限与 file_at_head / read_file 同源，避免"一边能开、一边报错"
+    if blob.size() > MAX_HEAD_BLOB_BYTES {
+        return Ok(GitRevFile { kind: "too_large".into(), text: None });
     }
     Ok(GitRevFile {
         kind: "text".into(),
@@ -974,11 +976,22 @@ fn git_cli(path: &str, args: &[&str]) -> Result<String, String> {
     git_cli_timeout(path, args, LOCAL_GIT_TIMEOUT)
 }
 
+/// 只有联网的子命令值得为代理付一次 `scutil --proxy`：本地 add/commit/config
+/// 也各来一次的话，一次操作（常常连发 2-4 条 CLI）就是 2-4 次 fork。
+fn needs_network_proxy(args: &[&str]) -> bool {
+    matches!(
+        args.first().copied(),
+        Some("push" | "pull" | "fetch" | "clone" | "ls-remote")
+    )
+}
+
 /// 带超时的 git CLI：SSH 挂起时到点 kill 整组子进程并报错
 fn git_cli_timeout(path: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = git_cmd(path, args);
     // 网络操作注入系统代理（GUI 应用不继承 shell 代理变量）
-    inject_proxy_env(&mut cmd);
+    if needs_network_proxy(args) {
+        inject_proxy_env(&mut cmd);
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     // git 成为新进程组首领：push/pull/fetch 会 spawn ssh 子进程，超时时必须杀整组，
     // 只杀 git 的话存活的 ssh 持有管道写端，reader 线程读不到 EOF 导致 join 永久挂起

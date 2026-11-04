@@ -20,6 +20,8 @@ export interface TreeNode {
   path: string;
   kind: "dir" | "file" | "info";
   status?: string;
+  /** 修改时间（Unix 毫秒，取不到为 0）：前端「按修改时间排序」用 */
+  mtime?: number;
 }
 
 export interface GrepMatch {
@@ -165,8 +167,23 @@ export const listDir = (path: string, force?: boolean) =>
  */
 export const listDirs = (paths: string[], force?: boolean) =>
   invoke<{ path: string; nodes: TreeNode[] | null }[]>("list_dirs", { paths, force: force ?? false });
-export const searchFiles = (path: string, query: string, limit?: number) =>
-  invoke<TreeNode[]>("search_files", { path, query, limit });
+/**
+ * 快速打开 / 文件树过滤的文件名搜索。递归整仓 walk，必须带 scope + generation：
+ * 连续输入时让上一次扫描尽快退出，否则每个 query 都会叠一次完整遍历。
+ */
+export const searchFiles = (
+  path: string,
+  query: string,
+  limit?: number,
+  options?: { scope?: string; generation?: number },
+) =>
+  invoke<TreeNode[]>("search_files", {
+    path,
+    query,
+    limit,
+    scope: options?.scope,
+    generation: options?.generation,
+  });
 /** 全局内容搜索：scope + generation 用来取消同一入口的旧扫描。 */
 export const grepFiles = (
   path: string,
@@ -258,7 +275,7 @@ export const gitCommitStats = (path: string, id: string) =>
   invoke<GitCommitStat>("git_commit_stats_cmd", { path, id });
 
 export interface GitRevFile {
-  /** "text" | "binary" | "missing" */
+  /** "text" | "binary" | "missing" | "too_large" */
   kind: string;
   text: string | null;
 }

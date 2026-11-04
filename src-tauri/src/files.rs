@@ -28,6 +28,9 @@ pub struct TreeNode {
     /// git 状态字母（A/M/D/C），仅文件且项目为 git 仓库时存在
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// 修改时间（Unix 毫秒，取不到为 0）。前端「按修改时间排序」用它，
+    /// 顺序由 tree-sort.ts 决定——这里只负责把时间带到前端。
+    pub mtime: u64,
 }
 
 #[derive(Serialize)]
@@ -138,6 +141,19 @@ fn is_tree_excluded_name(name: &str, is_dir: bool) -> bool {
         || name.starts_with("._")
 }
 
+/// 目录项的修改时间（Unix 毫秒），取不到给 0（前端按最旧排）。
+/// 每个目录项多一次 stat：条目已在内存里，代价是微秒级；
+/// 在前端做「按修改时间排序」就只能把时间一起带过来，否则得逐项再发 IPC。
+fn mtime_millis(entry: &ignore::DirEntry) -> u64 {
+    entry
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// 列出单个目录的直接子项（显示全部条目 + git 状态着色）
 fn list_dir_inner(path: &str, force: bool) -> Result<Vec<TreeNode>, String> {
     let dir = PathBuf::from(path);
@@ -188,6 +204,7 @@ fn list_dir_with_status(
             path: ep.to_string_lossy().into_owned(),
             kind: if is_dir { "dir" } else { "file" }.to_string(),
             status,
+            mtime: mtime_millis(&entry),
         });
     }
     // 目录在前，按名（不区分大小写）排序
@@ -199,9 +216,23 @@ fn list_dir_with_status(
     Ok(nodes)
 }
 
+/// 快速打开的最大遍历深度。不设上限时，深嵌套的生成产物会让一次 walk
+/// 从几十毫秒涨到几百毫秒——它跟「连续输入」叠加起来就是肉眼可见的卡顿。
+const MAX_QUICK_OPEN_DEPTH: usize = 20;
+
 /// 按文件名搜索（懒加载树的查找入口）：递归遍历全部条目（含 .gitignore 忽略），
-/// 返回匹配的文件（上限 limit）
-fn search_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<TreeNode>, String> {
+/// 返回匹配的文件（上限 limit）。
+///
+/// 三处都是输入热路径上的实测问题：
+/// · 并行 walker + 目录级 Skip：在遍历层就剪掉依赖/产物目录，而不是走完再过滤；
+/// · 代令牌（与 grep_files 同一套）：连续输入时旧扫描尽快退出，不再叠加多次全仓 walk；
+/// · 候选名的小写形式随节点一起收集，排序时不再对每次比较重新分配字符串。
+fn search_files_inner(
+    root: &str,
+    query: &str,
+    limit: usize,
+    cancellation: Option<(Arc<AtomicU64>, u64)>,
+) -> Result<Vec<TreeNode>, String> {
     let root_path = PathBuf::from(root);
     if !root_path.is_dir() {
         return Err("目录不存在".to_string());
@@ -209,50 +240,70 @@ fn search_files_inner(root: &str, query: &str, limit: usize) -> Result<Vec<TreeN
     let q = query.to_lowercase();
     // 快速打开只展示工程文件：遵循 gitignore，并排除依赖/构建产物，避免
     // target/*.class、node_modules 等噪声挤占真正的源码结果。
-    let builder = walker_for(&root_path, None);
-    let mut out = Vec::new();
-    for entry in builder.build() {
-        let Ok(entry) = entry else { continue };
-        let ep = entry.path();
-        let Ok(rel) = ep.strip_prefix(&root_path) else { continue };
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        if rel.components().any(|c| {
-            let name = c.as_os_str().to_string_lossy();
-            is_tree_excluded_name(&name, true)
-                || is_tree_excluded_name(&name, false)
-                || is_skipped_dir(&name)
-        }) {
-            continue;
-        }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let name = entry.file_name().to_string_lossy();
-        if is_dir || !name.to_lowercase().contains(&q) {
-            continue;
-        }
-        out.push(TreeNode {
-            name: name.into_owned(),
-            path: ep.to_string_lossy().into_owned(),
-            kind: "file".to_string(),
-            // 快速打开不展示 git 着色；为它扫描一次全仓状态会让第一次输入明显卡顿。
-            status: None,
-        });
-    }
+    let mut builder = walker_for(&root_path, Some(MAX_QUICK_OPEN_DEPTH));
+    builder.threads(std::thread::available_parallelism().map_or(4, usize::from).min(8));
+    let hits: Mutex<Vec<(TreeNode, String)>> = Mutex::new(Vec::new());
+    builder.build_parallel().run(|| {
+        let hits = &hits;
+        let q = q.clone();
+        let cancellation = cancellation.clone();
+        Box::new(move |entry| {
+            if cancellation
+                .as_ref()
+                .is_some_and(|(token, generation)| token.load(Ordering::Acquire) != *generation)
+            {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else { return WalkState::Continue };
+            let Some(ft) = entry.file_type() else { return WalkState::Continue };
+            let name = entry.file_name().to_string_lossy();
+            if ft.is_dir() {
+                return if is_tree_excluded_name(&name, true) || is_skipped_dir(&name) {
+                    WalkState::Skip
+                } else {
+                    WalkState::Continue
+                };
+            }
+            if !ft.is_file() || is_tree_excluded_name(&name, false) {
+                return WalkState::Continue;
+            }
+            let lower = name.to_lowercase();
+            if !lower.contains(&q) {
+                return WalkState::Continue;
+            }
+            hits.lock().unwrap().push((
+                TreeNode {
+                    name: name.into_owned(),
+                    path: entry.path().to_string_lossy().into_owned(),
+                    kind: "file".to_string(),
+                    // 快速打开不展示 git 着色；为它扫描一次全仓状态会让第一次输入明显卡顿。
+                    status: None,
+                    mtime: mtime_millis(&entry),
+                },
+                lower,
+            ));
+            WalkState::Continue
+        })
+    });
+    let mut hits = hits.into_inner().unwrap();
     // 必须在完整候选集上排序后再截断；遍历到 limit 就停会让后面的精确命中“搜不到”。
-    out.sort_by(|a, b| {
-        let an = a.name.to_lowercase();
-        let bn = b.name.to_lowercase();
+    hits.sort_by(|(a, an), (b, bn)| {
         let rank = |name: &str| {
-            if name == q { 0 } else if name.starts_with(&q) { 1 } else { 2 }
+            if name == q {
+                0
+            } else if name.starts_with(&q) {
+                1
+            } else {
+                2
+            }
         };
-        rank(&an)
-            .cmp(&rank(&bn))
+        rank(an)
+            .cmp(&rank(bn))
             .then(an.len().cmp(&bn.len()))
             .then(a.path.cmp(&b.path))
     });
-    out.truncate(limit);
-    Ok(out)
+    hits.truncate(limit);
+    Ok(hits.into_iter().map(|(node, _)| node).collect())
 }
 
 #[tauri::command]
@@ -315,9 +366,14 @@ pub async fn search_files(
     path: String,
     query: String,
     limit: Option<usize>,
+    scope: Option<String>,
+    generation: Option<u64>,
 ) -> Result<Vec<TreeNode>, String> {
+    let cancellation = scope.zip(generation).map(|(scope, generation)| {
+        (grep_generation(&format!("{path}\0{scope}"), generation), generation)
+    });
     tauri::async_runtime::spawn_blocking(move || {
-        search_files_inner(&path, &query, limit.unwrap_or(200))
+        search_files_inner(&path, &query, limit.unwrap_or(200), cancellation)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -567,34 +623,37 @@ fn is_indexable_src(path: &std::path::Path) -> bool {
     )
 }
 
-/// 索引路径中应跳过的目录（产物/依赖，避免污染 TS 解析）
+/// 索引/搜索路径中应跳过的目录（产物/依赖，避免污染 TS 解析与搜索结果）。
+/// watcher 的 IGNORED_DIRS 是另一份名单，两边必须同进同退——漏一个，那个目录下的
+/// 缓存写入就会持续灌进 2048 有界事件通道，把真实修改挤掉。有测试钉住覆盖率。
+pub(crate) const SKIPPED_DIRS: &[&str] = &[
+    "node_modules",
+    ".pnpm-store",
+    ".yarn",
+    ".git",
+    ".idea",
+    ".gradle",
+    ".m2",
+    ".m2repo",
+    ".cache",
+    ".turbo",
+    ".next",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    "target",
+    "out",
+    "vendor",
+    "coverage",
+];
+
 fn is_skipped_dir(name: &str) -> bool {
-    matches!(
-        name,
-        "node_modules"
-            | ".pnpm-store"
-            | ".yarn"
-            | ".git"
-            | ".idea"
-            | ".gradle"
-            | ".m2"
-            | ".m2repo"
-            | ".cache"
-            | ".turbo"
-            | ".next"
-            | ".venv"
-            | "venv"
-            | "__pycache__"
-            | ".pytest_cache"
-            | ".mypy_cache"
-            | ".ruff_cache"
-            | "dist"
-            | "build"
-            | "target"
-            | "out"
-            | "vendor"
-            | "coverage"
-    )
+    SKIPPED_DIRS.contains(&name)
 }
 
 const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
@@ -1072,6 +1131,24 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// 按修改时间排序发生在前端（tree-sort.ts），前提是列表把 mtime 带过来；
+    /// 字段名一旦改掉前端会静默拿到 undefined，排序退化成"全按名"，所以钉死 JSON 形状。
+    #[test]
+    fn list_dir_carries_mtime() {
+        let dir = std::env::temp_dir().join(format!("ark-mtime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+
+        let nodes = list_dir_inner(dir.to_str().unwrap(), false).unwrap();
+        let a = nodes.iter().find(|n| n.name == "a.txt").unwrap();
+        assert!(a.mtime > 0, "刚写的文件 mtime 必须非零");
+
+        let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(a).unwrap()).unwrap();
+        assert_eq!(v["mtime"], a.mtime);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 磁盘版本戳是「标签内容是否过期」的唯一判据，必须满足两条：
     /// 文件没动时戳稳定（否则每次巡检都白读一遍整文件）、文件改了戳必须变。
     /// 戳里带长度是因为部分文件系统的 mtime 只有秒级精度。
@@ -1218,7 +1295,7 @@ mod tests {
         let nodes = list_dir_inner(&sub, true).unwrap();
         assert!(nodes.iter().any(|n| n.name == "git.rs"));
 
-        let found = search_files_inner(root, "git.rs", 50).unwrap();
+        let found = search_files_inner(root, "git.rs", 50, None).unwrap();
         assert!(found
             .iter()
             .any(|n| n.path.ends_with("src-tauri/src/git.rs")));
@@ -1236,10 +1313,10 @@ mod tests {
             "ENTITY_REPLACEMENT needle",
         )
         .unwrap();
-        let filtered = search_files_inner(base.to_str().unwrap(), "Needle", 20).unwrap();
+        let filtered = search_files_inner(base.to_str().unwrap(), "Needle", 20, None).unwrap();
         assert!(filtered.iter().any(|n| n.path.ends_with("src/Needle.java")));
         assert!(!filtered.iter().any(|n| n.path.contains("target/classes")));
-        let best = search_files_inner(base.to_str().unwrap(), "Needle", 1).unwrap();
+        let best = search_files_inner(base.to_str().unwrap(), "Needle", 1, None).unwrap();
         assert_eq!(best[0].name, "Needle");
 
         std::fs::write(

@@ -53,7 +53,7 @@ export const TitleBar = memo(function TitleBar(p: Props) {
         try {
           const trimmed = query.trim();
           const [files, matches] = await Promise.all([
-            searchFiles(p.projectPath!, trimmed, 24),
+            searchFiles(p.projectPath!, trimmed, 24, { scope: "quick-open", generation: seq }),
             grepFiles(p.projectPath!, trimmed, 80, {
               scope: "title-bar",
               generation: seq,

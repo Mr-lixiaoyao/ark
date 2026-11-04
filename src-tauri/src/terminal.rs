@@ -160,12 +160,27 @@ pub async fn terminal_open(
     rows: Option<u16>,
     cols: Option<u16>,
 ) -> Result<u32, String> {
-    let mut next = state.next_id.lock().map_err(|e| e.to_string())?;
-    let id = *next;
-    *next += 1;
-    drop(next);
+    // 显式块：MutexGuard 必须在下面第一个 await 之前就析构干净，
+    // 否则整个 async fn 的 Future 不是 Send（Tauri 命令要求 Send）
+    let id = {
+        let mut next = state.next_id.lock().map_err(|e| e.to_string())?;
+        let id = *next;
+        *next += 1;
+        id
+    };
 
-    let session = spawn_session(&state.handle, id, &path, rows.unwrap_or(24), cols.unwrap_or(80))?;
+    // fork/exec 是阻塞调用：直接放在 async 体里会占着一个 Tokio worker，
+    // 冷启动 shell（加载 profile、跑 zsh 插件）几百毫秒内会拖慢同 worker 上的
+    // 其它 IPC。放进 spawn_blocking 后由阻塞线程池承担。
+    let handle = state.handle.clone();
+    let spawn_path = path.clone();
+    let rows = rows.unwrap_or(24);
+    let cols = cols.unwrap_or(80);
+    let session = tauri::async_runtime::spawn_blocking(move || {
+        spawn_session(&handle, id, &spawn_path, rows, cols)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     state
         .sessions
         .lock()
@@ -190,10 +205,16 @@ pub async fn terminal_input(
     let Some(writer) = writer else {
         return Ok(());
     };
-    let mut w = writer.lock().map_err(|e| e.to_string())?;
-    w.write_all(data.as_bytes())
-        .and_then(|_| w.flush())
-        .map_err(|e| e.to_string())
+    // 子进程不读输入时（暂停的 less、build 中、cat 大文件）PTY 缓冲写满会无限阻塞。
+    // 这是 async 命令，直接在 worker 上写等于把一个 Tokio worker 永久借出去。
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut w = writer.lock().map_err(|e| e.to_string())?;
+        w.write_all(data.as_bytes())
+            .and_then(|_| w.flush())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 调整指定会话的 PTY 尺寸。
@@ -238,10 +259,17 @@ pub async fn terminal_close(
         let mut guard = state.sessions.lock().map_err(|e| e.to_string())?;
         guard.remove(&id)
     };
-    if let Some(mut session) = session {
-        let _ = session.child.kill();
-        // kill 后必须 wait() 回收子进程，否则每次开关终端都会泄漏一个僵尸进程
-        let _ = session.child.wait();
+    if let Some(session) = session {
+        // kill + wait 会阻塞到子进程真的退出（前台跑着 build 时要几十毫秒），
+        // 同样不该占 Tokio worker
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut session = session;
+            let _ = session.child.kill();
+            // kill 后必须 wait() 回收子进程，否则每次开关终端都会泄漏一个僵尸进程
+            let _ = session.child.wait();
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         logger::log(&logger, "info", "terminal", &format!("会话 #{id} 关闭"));
     }
     Ok(())

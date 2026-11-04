@@ -397,8 +397,11 @@ export const GitPanel = memo(function GitPanel({
   ask,
 }: Props) {
   const t = useT();
-  const BUSY_LABEL: Record<string, string> = Object.fromEntries(
-    BUSY_KEYS.map(({ key, label }) => [key, t(label)]),
+  // 别在渲染体里现算：提交框每敲一个字都会重渲染整个面板，
+  // 每渲染一次就重跑一遍 Object.fromEntries + 十几次 t()
+  const BUSY_LABEL: Record<string, string> = useMemo(
+    () => Object.fromEntries(BUSY_KEYS.map(({ key, label }) => [key, t(label)])),
+    [t],
   );
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -592,6 +595,16 @@ export const GitPanel = memo(function GitPanel({
     }
   }, [projectPath, isGit]);
   const commitGraph = useMemo(() => buildCommitGraph(logs ?? []), [logs]);
+  // Intl.DateTimeFormat 不便宜，而提交列表每行要两处时间串（title + 正文）。
+  // 60 条提交就是 120 次格式化，且会在「提交信息每敲一个字」时全部重跑一遍——
+  // 只随 logs 变化算一次即可。
+  const logTimes = useMemo(() => {
+    const fmt = new Map<string, string>();
+    for (const l of logs ?? []) {
+      fmt.set(l.id, new Date(l.time * 1000).toLocaleString());
+    }
+    return fmt;
+  }, [logs]);
 
   // ===== 提交历史展开：点击某条提交 → 懒加载它修改的文件列表 =====
   // 展开的提交（完整 id）；文件列表按提交缓存（"loading"/"error"/数据）
@@ -1554,7 +1567,7 @@ export const GitPanel = memo(function GitPanel({
                     className="git-log-item"
                     role="button"
                     tabIndex={0}
-                    title={`${l.message}\n${l.author} · ${new Date(l.time * 1000).toLocaleString()}\n${t("git.commitExpand")}`}
+                    title={`${l.message}\n${l.author} · ${logTimes.get(l.id) ?? ""}\n${t("git.commitExpand")}`}
                     onClick={() => toggleCommit(l.id)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
@@ -1582,7 +1595,7 @@ export const GitPanel = memo(function GitPanel({
                   <Collapse open={openCommit === l.id} innerStyle={{ marginLeft: graphWidth + 8 }}>
                     <div className="git-commit-detail">
                       <div className="git-commit-identity">
-                        {l.author || t("git.unknownAuthor")} · {new Date(l.time * 1000).toLocaleString()}
+                        {l.author || t("git.unknownAuthor")} · {logTimes.get(l.id) ?? ""}
                       </div>
                       {body && <div className="git-commit-body">{body}</div>}
                       <div className="git-commit-summary">

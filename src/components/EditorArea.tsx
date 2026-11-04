@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Editor, { DiffEditor } from "@monaco-editor/react";
 import * as monaco from "monaco-editor";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -355,6 +355,21 @@ function DiffPane({
   const [initial] = useState(() => cache.get(tab.tabId) ?? tab.worktree);
   // 提交历史 diff（tab.rev）：两侧均为历史版本，只读、无脏标记、无 ⌘S
   const isCommitDiff = tab.rev !== undefined;
+  // options 必须是稳定引用：@monaco-editor/react 按引用判等，每次渲染新对象就会
+  // 对每个已挂载的 diff 编辑器重跑一次 updateOptions（上千项校验）
+  const options = useMemo(
+    () => ({
+      ...EDITOR_OPTIONS,
+      fontSize,
+      lineHeight: Math.round(fontSize * 1.6),
+      minimap: { enabled: minimap },
+      wordWrap: (wordWrap ? "on" : "off") as "on" | "off",
+      renderSideBySide: true,
+      originalEditable: false,
+      readOnly: isCommitDiff,
+    }),
+    [fontSize, minimap, wordWrap, isCommitDiff],
+  );
   return (
     <DiffEditor
       original={tab.head}
@@ -379,16 +394,7 @@ function DiffPane({
           onSaveDiff(tab.tabId, me.getValue());
         });
       }}
-      options={{
-        ...EDITOR_OPTIONS,
-        fontSize,
-        lineHeight: Math.round(fontSize * 1.6),
-        minimap: { enabled: minimap },
-        wordWrap: wordWrap ? "on" : "off",
-        renderSideBySide: true,
-        originalEditable: false,
-        readOnly: isCommitDiff,
-      }}
+      options={options}
     />
   );
 }

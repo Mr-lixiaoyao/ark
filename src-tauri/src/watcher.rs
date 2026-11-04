@@ -21,7 +21,7 @@ pub struct WatcherState {
 /// 这份名单必须覆盖 `files.rs` 的 `is_skipped_dir`——索引会跳过的目录如果仍被
 /// 监听，事件会持续灌进 2048 的有界通道并把真正要刷新的修改挤掉（曾漏掉
 /// `.gradle`/`.m2`/`out`/`vendor`/`coverage`，表现为文件树长时间不更新）。
-const IGNORED_DIRS: [&str; 29] = [
+const IGNORED_DIRS: [&str; 30] = [
     ".git",
     ".svn",
     ".hg",
@@ -51,6 +51,9 @@ const IGNORED_DIRS: [&str; 29] = [
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
+    // is_skipped_dir 里有它、这里漏了：ruff 每次写缓存都会往 2048 有界通道灌事件，
+    // 把真实修改挤掉、还会触发 fs://overflow 的全树刷新
+    ".ruff_cache",
 ];
 
 /// 只匹配「相对监听根」的路径分量。按绝对路径任意分量匹配时，项目本身落在
@@ -137,4 +140,23 @@ pub async fn watch_project(
     }
     logger::log(&logger, "info", "watcher", &format!("开始监听：{path}"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// files::SKIPPED_DIRS 里的目录名必须都在 watcher 名单里。
+    /// 这两份名单是各写各的（watcher 在 std 侧监听、files 在遍历侧过滤），
+    /// 漏一个的后果是那个目录（历史上是 .ruff_cache）里的缓存写入持续触发事件，
+    /// 挤掉真实修改、还会让前端收到 fs://overflow 做整树刷新。
+    #[test]
+    fn ignored_dirs_covers_skipped_dirs() {
+        for name in crate::files::SKIPPED_DIRS {
+            assert!(
+                IGNORED_DIRS.contains(name),
+                "watcher 的 IGNORED_DIRS 漏了 {name}（files::SKIPPED_DIRS 里有）"
+            );
+        }
+    }
 }
