@@ -16,10 +16,12 @@ dist-ssr
 .opencode/
 .workbuddy/
 .zcode/
+.archify/
 
 # ---------- 调试截图与临时产物 ----------
 diagnostics-screenshots/
 ark_shot*.png
+diagnostics-*.png
 
 # ---------- 前端构建缓存 ----------
 .vite/
