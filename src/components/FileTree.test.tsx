@@ -3,7 +3,16 @@ import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LangProvider } from "../i18n";
-import { listDir, listDirs, searchFiles, type TreeNode } from "../api";
+import {
+  clipboardFilePaths,
+  clipboardGetFiles,
+  copyInto,
+  listDir,
+  listDirs,
+  pathType,
+  searchFiles,
+  type TreeNode,
+} from "../api";
 import type { SortKey } from "../tree-sort";
 import { FileTree } from "./FileTree";
 
@@ -109,11 +118,13 @@ const onRename = vi.fn();
 const onTreeSettings = vi.fn();
 const onMoveToMock = vi.fn();
 const NO_EXTERNAL: never[] = [];
+const onCloseAllExternal = vi.fn();
 const PROPS = {
   pasteSignal: 0,
   selectAllSignal: 0,
   externalFiles: NO_EXTERNAL,
   onCloseExternal: noop,
+  onCloseAllExternal,
   onOpenFile: noop,
   onRefresh: noop,
   onRename,
@@ -686,5 +697,59 @@ describe("展开状态记忆", () => {
     root = createRoot(container);
     await render({ seq: 0, paths: null });
     expect(nodeAt("/repo/src/x.ts")).not.toBeNull();
+  });
+});
+
+describe("项目外文件分组", () => {
+  // 稳定引用：FileTree 是 memo，字面量每次渲染都换身份会让 useMemo 里的计算全部作废
+  const EXTERNAL_FILES = [{ name: "demo.md", path: "/tmp/demo.md" }];
+
+  it("标题不带数量，右侧 × 一键全关", async () => {
+    serve({ [PROJECT]: [file("/repo/a.ts")] });
+    await render({ seq: 0, paths: null }, null, { externalFiles: EXTERNAL_FILES });
+
+    // 数量已经从标题上拿掉（之前是「外部文件（1）」，读起来像待办计数）
+    expect(container.querySelector(".tree-external-title")?.textContent?.trim()).toBe("项目外文件");
+
+    const closeAll = container.querySelector(".tree-external-close-all");
+    expect(closeAll).not.toBeNull();
+    await clickEl(closeAll);
+    expect(onCloseAllExternal).toHaveBeenCalledTimes(1);
+  });
+});
+
+// 切项目时 App 用 key={selected.id} 重建 FileTree，而 pasteSignal/selectAllSignal 这类
+// 「一次性命令号」的 state 留在 App 里：旧实现只判 >0，重建时会把上一条命令再跑一遍。
+// 粘贴会拿系统剪贴板里残留的文件真的再复制一份，用户看到的就是
+// 「删掉的文件切个项目又回来了，而且每切一次多一个『xxx 2.md』」。
+describe("一次性命令号在重建后不重放", () => {
+  const SOURCE = "/tmp/from-wechat.md";
+
+  beforeEach(() => {
+    vi.mocked(clipboardGetFiles).mockResolvedValue(null); // 走系统剪贴板分支
+    vi.mocked(clipboardFilePaths).mockResolvedValue([SOURCE]);
+    vi.mocked(pathType).mockResolvedValue("dir");
+    vi.mocked(copyInto).mockResolvedValue([`${PROJECT}/from-wechat 2.md`]);
+    // 整树刷新在测试里也会被触发（refresh 传的是新对象），批量接口必须有实现，
+    // 否则 applyDirListings 收到 undefined 直接抛错——那是测试缺桩，不是产品行为
+    vi.mocked(listDirs).mockImplementation(async (paths: string[]) =>
+      paths.map((path) => ({ path, nodes: path === PROJECT ? [file("/repo/a.md")] : [] })),
+    );
+  });
+
+  it("以非零 pasteSignal 挂载（= 切项目）时不重放上一次 ⌘V", async () => {
+    serve({ [PROJECT]: [file("/repo/a.md")] });
+    await render({ seq: 0, paths: null }, null, { pasteSignal: 1 });
+    expect(copyInto).not.toHaveBeenCalled();
+  });
+
+  it("挂载之后新的 ⌘V 仍然粘贴一次，落点是项目根", async () => {
+    serve({ [PROJECT]: [file("/repo/a.md")] });
+    await render({ seq: 0, paths: null }, null, { pasteSignal: 0 });
+    expect(copyInto).not.toHaveBeenCalled();
+
+    await render({ seq: 0, paths: null }, null, { pasteSignal: 1 });
+    expect(copyInto).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(copyInto).mock.calls[0][0]).toBe(PROJECT);
   });
 });

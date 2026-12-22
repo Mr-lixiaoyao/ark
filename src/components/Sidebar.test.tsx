@@ -35,7 +35,6 @@ function render(props: Partial<Parameters<typeof Sidebar>[0]> = {}) {
           sidebarWidth={300}
           onSidebarWidthChange={onSidebarWidthChange}
           onViewChange={() => {}}
-          onToggleCollapse={() => {}}
           onOpenSettings={() => {}}
           {...props}
         >
@@ -98,5 +97,30 @@ describe("Sidebar 拖拽调宽", () => {
     const b = await dragTo(600, 5000);
     await b.mouseup();
     expect(b.onSidebarWidthChange).toHaveBeenCalledWith(sidebarMaxWidth());
+  });
+});
+
+describe("Sidebar VS Code 式活动栏", () => {
+  it("展开态仍保留图标栏，不再渲染整行的视图导航和设置行", () => {
+    render();
+    expect(container.querySelector(".sidebar-wrap .rail")).not.toBeNull();
+    expect(container.querySelector(".sidebar-content")?.textContent).toBe("content");
+    expect(container.querySelector(".side-nav")).toBeNull();
+    expect(container.querySelector(".sidebar-footer")).toBeNull();
+    expect(container.querySelector(".rail")?.querySelectorAll(".rail-item")).toHaveLength(5);
+    expect(container.querySelector(".rail-item[aria-label='SSH']")).not.toBeNull();
+  });
+
+  it("折叠态只留图标栏；视图与设置仍是图标按钮，重复的展开按钮已移除", () => {
+    const onViewChange = vi.fn();
+    const onOpenSettings = vi.fn();
+    render({ collapsed: true, onViewChange, onOpenSettings });
+    expect(container.querySelector(".sidebar-content")).toBeNull();
+    expect(container.querySelectorAll(".rail-item")).toHaveLength(5);
+    act(() => (container.querySelector(".rail-item[aria-label='文件浏览']") as HTMLButtonElement).click());
+    expect(onViewChange).toHaveBeenCalledWith("explorer");
+    act(() => (container.querySelector(".rail-item[aria-label='设置']") as HTMLButtonElement).click());
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".rail-item[aria-label='展开侧栏（⌘B）']")).toBeNull();
   });
 });

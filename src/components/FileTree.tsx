@@ -477,6 +477,25 @@ const FileNode = memo(function FileNode({
   );
 });
 
+/**
+ * 一次性命令号（⌘V 粘贴、⌘A 全选这类「执行一次」的动作）。
+ * 命令号 state 住在 App，而 FileTree 切项目时会按 `key={selected.id}` 整体重建：
+ * 旧写法只判 `signal > 0`，重挂载时会把上一条命令原样再跑一遍——粘贴拿剪贴板里
+ * 残留的文件真的又复制了一份，表现为「删掉的文件切个项目又回来了，而且每次多一个
+ * 『xxx 2.md』」。所以挂载时记下当前值，只有命令号前进才执行；树不在场时按下的
+ * 命令直接丢弃（没有目标树，不该在下次挂载时补执行）。
+ */
+function useCommandSignal(signal: number, run: () => void) {
+  const seen = useRef(signal);
+  const latest = useRef(run);
+  latest.current = run;
+  useEffect(() => {
+    if (signal === seen.current) return;
+    seen.current = signal;
+    latest.current();
+  }, [signal]);
+}
+
 export const FileTree = memo(function FileTree({
   projectPath,
   refresh,
@@ -484,6 +503,7 @@ export const FileTree = memo(function FileTree({
   revealRequest,
   externalFiles,
   onCloseExternal,
+  onCloseAllExternal,
   pasteSignal,
   selectAllSignal,
   onOpenFile,
@@ -516,10 +536,12 @@ export const FileTree = memo(function FileTree({
   highlightPath: string | null;
   /** 仅编辑器 Tab 点击时产生：展开祖先目录并滚动到目标文件 */
   revealRequest: { path: string; key: number } | null;
-  /** 项目外打开的文件（拖入/外部路径）：在树底部"外部文件"分组展示 */
+  /** 项目外打开的文件（拖入/外部路径）：在树底部「项目外文件」分组展示 */
   externalFiles: { name: string; path: string }[];
   /** 关闭外部文件（= 关闭对应标签）：传入 tabId 即文件路径 */
   onCloseExternal: (tabId: string) => void;
+  /** 一键关闭全部项目外文件（脏标签只弹一次确认，见 App.handleCloseTabs） */
+  onCloseAllExternal: () => void;
   onOpenFile: (node: TreeNode) => void;
   /** 刷新树；带 paths（刚创建的文件）时走增量刷新，不带则整树刷新 */
   onRefresh: (paths?: string[]) => void;
@@ -1466,19 +1488,15 @@ export const FileTree = memo(function FileTree({
   // 避免 onError/onRefresh 身份变化误触发重复粘贴（历史双份 "xxx 2" 的来源之一）
   const pasteIntoRef = useRef(pasteInto);
   pasteIntoRef.current = pasteInto;
-  useEffect(() => {
-    if (pasteSignal > 0) void pasteIntoRef.current();
-  }, [pasteSignal]);
+  useCommandSignal(pasteSignal, () => void pasteIntoRef.current());
 
   // ⌘A 全选（App 按 focus 位置路由过来）：选中当前可见的全部节点。
   // Finder 语义——只选可见项；选区供随后的 ⌘C/⌘X/删除/右键菜单批量操作
-  useEffect(() => {
-    if (selectAllSignal <= 0) return;
+  useCommandSignal(selectAllSignal, () => {
     const next = new Map<string, TreeNode>();
     for (const n of visibleOrder()) next.set(n.path, n as TreeNode);
     setSelection(next);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectAllSignal]);
+  });
 
   // 全局 ⌘C/⌘X/⌘V/Escape（capture 先于页面其它监听）：
   // 焦点在文本输入/Monaco/xterm 或正在选中文本时放行给原生行为；
@@ -1788,15 +1806,28 @@ export const FileTree = memo(function FileTree({
             data-dragging={externalResizing || undefined}
           />
         )}
-        <button
-          type="button"
-          className="tree-external-title"
-          title={externalCollapsed ? t("tree.external.expand") : t("tree.external.collapse")}
-          onClick={toggleExternal}
-        >
-          <Chevron open={!externalCollapsed} size={12} />
-          {t("tree.external")}（{externalFiles.length}）
-        </button>
+        {/* 标题行拆成「折叠 + 一键关闭」两个按钮：按钮里不能再套按钮（HTML 非法，
+            WebKit 会把内层按钮提出去），所以外层是 div，样式挂在 head 上 */}
+        <div className="tree-external-head">
+          <button
+            type="button"
+            className="tree-external-title"
+            title={externalCollapsed ? t("tree.external.expand") : t("tree.external.collapse")}
+            onClick={toggleExternal}
+          >
+            <Chevron open={!externalCollapsed} size={12} />
+            {t("tree.external")}
+          </button>
+          <button
+            type="button"
+            className="tree-external-close-all"
+            title={t("tree.external.closeAll")}
+            aria-label={t("tree.external.closeAll")}
+            onClick={onCloseAllExternal}
+          >
+            <CloseIcon />
+          </button>
+        </div>
         {!externalCollapsed && (
           <div className="tree-external-body">
             {externalFiles.map((f) => (

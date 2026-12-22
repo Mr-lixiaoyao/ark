@@ -11,7 +11,7 @@ import { langForPath } from "../lang";
 import { useT } from "../i18n";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { BinaryFileView, previewKind } from "./BinaryPreview";
-import { isMarkdown, MAX_AUTO_PREVIEW_CHARS, shouldPreviewMarkdown } from "../document-preview";
+import { isMarkdown, MAX_AUTO_PREVIEW_CHARS, shouldPreviewTab } from "../document-preview";
 
 export type Tab =
   | {
@@ -31,6 +31,12 @@ export type Tab =
       diskStamp: string;
       /** 磁盘内容已变、但本标签有未保存改动（只标记不覆盖，等用户选重新加载） */
       externalModified: boolean;
+      /**
+       * 远端文件来源；缺省 = 本地磁盘标签。有值时本地专属功能不参与：
+       * disk-sync、LSP、git gutter、相对链接、Finder reveal 都只对本地路径成立。
+       * tabId 是 `remote:<hostId>:<path>`（不能拿 path 当 id，可能与本地标签撞）。
+       */
+      remote?: { hostId: number; hostLabel: string };
     }
   | {
       kind: "diff";
@@ -194,6 +200,8 @@ const FilePane = memo(function FilePane({
   editors,
   onDirty,
   onSave,
+  remote = false,
+  modelUri,
 }: {
   tabId: string;
   path: string;
@@ -210,6 +218,10 @@ const FilePane = memo(function FilePane({
   editors: Map<string, EditorInstance>;
   onDirty: (tabId: string, dirty: boolean) => void;
   onSave: (tabId: string, content: string) => void;
+  /** 远端文件：跳过 git gutter、LSP、本地路径跳转等本地专属行为 */
+  remote?: boolean;
+  /** 远端 Monaco 的 model URI（用远端 scheme，避免和本地同名路径共用 model） */
+  modelUri?: string;
 }) {
   const [initial] = useState(content);
   // 编辑器实例就绪信号：就绪前 editors map 里还没有实例，拉回 diff 也没处画
@@ -241,7 +253,7 @@ const FilePane = memo(function FilePane({
   // 历史 bug 就是普通文件打开时一条改动标记都没有，保存过一次才冒出来（用户："普通的 git
   // 文件也应该显示有改动的地方"）。因此改为等 onMount 里的 ready 信号。
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || remote) return;
     let cancelled = false;
     (async () => {
       try {
@@ -279,7 +291,7 @@ const FilePane = memo(function FilePane({
   return (
     <Editor
       height="100%"
-      path={monaco.Uri.file(path).toString()}
+      path={modelUri ?? monaco.Uri.file(path).toString()}
       theme={theme === "dark" ? ARK_DARK_THEME : ARK_LIGHT_THEME}
       language={langForPath(path)}
       defaultValue={initial}
@@ -288,8 +300,8 @@ const FilePane = memo(function FilePane({
         editors.set(tabId, editor);
         setReady(true); // 触发首次 git 改动标记（见上面 gutter effect 的注释）
         // 路径跳转：model → 文件路径（相对路径以当前文件目录为首选解析基址）
-        setModelPath(editor.getModel(), path);
-        const lsp = editor.getModel()
+        if (!remote) setModelPath(editor.getModel(), path);
+        const lsp = !remote && editor.getModel()
           ? attachLspModel(editor.getModel()!, projectRoot, langForPath(path))
           : null;
         if (lsp) {
@@ -449,12 +461,10 @@ export const EditorArea = memo(function EditorArea({
   } | null>(null);
   // 源字符数决定「要不要自动进预览」：大文档的 marked+DOMPurify 净化同步跑在主线程，
   // 默认预览等于打开即冻 UI（见 document-preview 的 MAX_AUTO_PREVIEW_CHARS）
-  const previewChars = active?.kind === "file" ? (active.content?.length ?? 0) : 0;
-  const inPreview = active?.kind === "file"
-    ? shouldPreviewMarkdown(active.path, previewMode[active.tabId], previewChars)
-    : false;
-  const previewActive = active && active.kind === "file" && isMarkdown(active.path) && active.content !== null;
-  const parts = active?.kind === "file" && projectRoot ? breadcrumbParts(active.path, projectRoot) : [];
+  const previewChars = active?.kind === "file" && !active.remote ? (active.content?.length ?? 0) : 0;
+  const inPreview = active?.kind === "file" ? shouldPreviewTab(active, previewMode) : false;
+  const previewActive = active && active.kind === "file" && !active.remote && isMarkdown(active.path) && active.content !== null;
+  const parts = active?.kind === "file" && !active.remote && projectRoot ? breadcrumbParts(active.path, projectRoot) : [];
 
   // 路径跳转（IDEA 风格）：注入回调并注册全局 LinkProvider/EditorOpener（幂等）
   useEffect(() => {
@@ -543,7 +553,7 @@ export const EditorArea = memo(function EditorArea({
   // marked.parse + DOMPurify——大文档里逐键输入就是「打一个字母卡一下」。这里合并
   // 到一帧结束后再同步一次，输入法连打/连续粘贴只付出一次解析代价。
   useEffect(() => {
-    if (!active || active.kind !== "file" || !shouldPreviewMarkdown(active.path, previewMode[active.tabId], active.content?.length ?? 0)) return;
+    if (!active || active.kind !== "file" || !shouldPreviewTab(active, previewMode)) return;
     const ed = editors.current.get(active.tabId);
     if (!ed || isDiff(ed)) return;
     const model = ed.getModel();
@@ -741,6 +751,9 @@ export const EditorArea = memo(function EditorArea({
               {tab.kind === "diff" && <DiffIcon />}
               {tab.name}
             </span>
+            {tab.kind === "file" && tab.remote && (
+              <span className="tab-remote-badge" title={`${tab.remote.hostLabel}:${tab.path}`}>{tab.remote.hostLabel}</span>
+            )}
             {tab.kind === "file" && tab.externalModified && (
               // 后台标签也会有这个标记：磁盘上那份已经更新，切过去才看得到提示
               <span className="tab-stale" aria-label={t("ed.externalBar")} title={t("ed.externalBar")}>●</span>
@@ -833,6 +846,7 @@ export const EditorArea = memo(function EditorArea({
             type="button"
             role="menuitem"
             className="ctx-item"
+            disabled={menuTab.kind === "file" && !!menuTab.remote}
             onClick={() => {
               setTabMenu(null);
               void revealItemInDir(menuTab.path);
@@ -961,7 +975,7 @@ export const EditorArea = memo(function EditorArea({
             style={{ display: tab.tabId === activeTabId ? "block" : "none" }}
           >
             {tab.kind === "file" ? (
-              previewKind(tab.path) ? (
+              !tab.remote && previewKind(tab.path) ? (
                 <BinaryFileView path={tab.path} name={tab.name} />
               ) : tab.binary ? (
                 <div className="editor-empty">
@@ -972,7 +986,7 @@ export const EditorArea = memo(function EditorArea({
                 <div className="editor-empty">{t("ed.loading")}</div>
               ) : (
                 <>
-                  <div style={{ display: shouldPreviewMarkdown(tab.path, previewMode[tab.tabId], tab.content.length) ? "none" : "block", height: "100%" }}>
+                  <div style={{ display: shouldPreviewTab(tab, previewMode) ? "none" : "block", height: "100%" }}>
                     <FilePane
                       tabId={tab.tabId}
                       path={tab.path}
@@ -988,9 +1002,11 @@ export const EditorArea = memo(function EditorArea({
                       editors={editors.current}
                       onDirty={onDirty}
                       onSave={onSave}
+                      remote={!!tab.remote}
+                      modelUri={tab.remote ? monaco.Uri.from({ scheme: "ark-remote", authority: String(tab.remote.hostId), path: tab.path }).toString() : undefined}
                     />
                   </div>
-                  {shouldPreviewMarkdown(tab.path, previewMode[tab.tabId], tab.content.length) && (
+                  {shouldPreviewTab(tab, previewMode) && (
                     <MarkdownPreview
                       content={previewSrc[tab.tabId] ?? tab.content}
                       fileDir={dirOf(tab.path)}

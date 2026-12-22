@@ -29,3 +29,18 @@ export function shouldPreviewMarkdown(path: string, explicit?: boolean, sourceCh
   if (sourceChars !== undefined && sourceChars > MAX_AUTO_PREVIEW_CHARS) return false;
   return true;
 }
+
+/** 可预览的 file 标签形状（不依赖 EditorArea 的 Tab 类型）。 */
+export interface PreviewTabLike {
+  kind: string;
+  tabId: string;
+  path: string;
+  content: string | null;
+  remote?: unknown;
+}
+
+/** 远端标签没有本地文件语义，也不参与 Markdown 预览（含显式预览）。 */
+export function shouldPreviewTab(tab: PreviewTabLike, previewMode: Record<string, boolean>): boolean {
+  if (tab.kind !== "file" || tab.remote) return false;
+  return shouldPreviewMarkdown(tab.path, previewMode[tab.tabId], tab.content?.length ?? 0);
+}

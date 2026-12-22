@@ -189,4 +189,21 @@ describe("styles.css", () => {
     expect(rule, "styles.css 缺少 .term-pane.focused::after 规则").not.toBeNull();
     expect(rule![0]).toMatch(/\.term-layout\.multi\s+\.term-pane\.focused::after/);
   });
+
+  // 切到「查看变更」时 GitPanel 重新挂载：status 回来前 gv-meta 是空行，
+  // 回来后出现 ahead/behind 行。不给 meta 预留固定高度，提交框每次都会往下跳。
+  it("Git 面板 meta 行预留高度，列表保留滚动条槽，提交框不会跳", () => {
+    const meta = css.match(/\.gv-meta\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(meta).toMatch(/min-height:\s*20px/);
+    const list = css.match(/\.gv-list\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(list).toMatch(/scrollbar-gutter:\s*stable/);
+  });
+
+  // 右键菜单之前从 scale(0.96) 弹进来，像“弹一下”；而且 hover 是整块亮蓝。
+  it("右键菜单无弹入动画，使用浅 accent-soft hover", () => {
+    const menu = css.match(/\.ctx-menu\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(menu).not.toMatch(/animation\s*:/);
+    expect(menu).toMatch(/background:\s*var\(--bg-elevated\)/);
+    expect(css).toMatch(/\.ctx-item:hover[^{]*\{[^}]*background:\s*var\(--accent-soft\)/);
+  });
 });

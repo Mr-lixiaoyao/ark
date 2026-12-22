@@ -44,5 +44,92 @@ pub fn init(db_path: &Path) -> rusqlite::Result<Connection> {
         );
         "#,
     )?;
+
+    // 起源：Ark 以前只有 CREATE TABLE IF NOT EXISTS，没有版本号。ssh_hosts 是第一张
+    // 已有用户升级时也必须补建的表；用 user_version 做一次性迁移，后续加表沿用这里。
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 1 {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS ssh_hosts (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                label         TEXT NOT NULL,
+                target        TEXT NOT NULL,
+                port          INTEGER,
+                identity_file TEXT,
+                group_name    TEXT,
+                last_used     TEXT,
+                sort_order    INTEGER NOT NULL DEFAULT 0,
+                created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_ssh_hosts_group
+                ON ssh_hosts(group_name, sort_order);
+            "#,
+        )?;
+        conn.pragma_update(None, "user_version", 1)?;
+    }
+
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn path_for(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "ark-storage-test-{}-{}-{}.db",
+            tag,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn init_adds_ssh_hosts_table_and_user_version_once() {
+        let path = path_for("fresh");
+        let conn = init(&path).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
+        let table: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ssh_hosts'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(table, 1);
+        drop(conn);
+        // 第二次打开（已经迁移过）不能再碰 schema 或把表删掉
+        let conn = init(&path).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn init_migrates_a_legacy_db_without_losing_existing_settings() {
+        let path = path_for("legacy");
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy
+                .execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO settings VALUES ('theme', 'dark');")
+                .unwrap();
+        }
+        let conn = init(&path).unwrap();
+        let theme: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'theme'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(theme, "dark");
+        let table: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ssh_hosts'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(table, 1);
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
 }

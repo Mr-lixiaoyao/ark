@@ -12,8 +12,16 @@ import { listen } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { logAdd, terminalClose, terminalInput, terminalOpen, terminalResize } from "../api";
+import { logAdd, terminalClose, terminalInput, terminalOpen, terminalOpenSsh, terminalResize } from "../api";
+import {
+  createCwdOscParser,
+  createShellInputTracker,
+  extractCdFromTerminalLine,
+  type CwdOscParser,
+  type ShellInputTracker,
+} from "../terminal-cwd";
 import { createImeKeyFilter } from "../terminal-ime";
+import { attachSemanticHighlights, type TerminalSemanticHighlighter } from "../terminal-semantic";
 import { fitTerminal } from "../terminal-fit";
 import { useT } from "../i18n";
 import {
@@ -34,7 +42,7 @@ import {
   type SplitDir,
 } from "../terminal-layout";
 
-import { baseName, type SessionInfo, type TermToolbar } from "../terminal-pane-types";
+import { baseName, sessionLabel, type SessionInfo, type TermToolbar } from "../terminal-pane-types";
 
 export type { SessionInfo, TermToolbar } from "../terminal-pane-types";
 export { baseName };
@@ -46,6 +54,21 @@ export { baseName };
  */
 const PENDING_CHUNKS_MAX = 512;
 const PENDING_CHARS_MAX = 256 * 1024;
+
+/** per-pane 会话标签里的小图标：SSH 是机架，本地终端是终端窗口 */
+function SessionKindIcon({ kind }: { kind?: SessionInfo["kind"] }) {
+  return kind === "ssh" ? (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="2.5" y="4.5" width="19" height="15" rx="3" />
+      <path d="m6.8 9.2 3.2 2.8-3.2 2.8M12.4 14.8h4.8" />
+    </svg>
+  ) : (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor" strokeWidth="1.1" />
+      <path d="M4.5 6 7 8.5 4.5 11M8 11h3.5" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
 
 /** 一个「格」：持有一个或多个终端会话，同一时刻只显示活动那个 */
 interface PaneInfo {
@@ -61,12 +84,22 @@ interface Props {
   defaultDir: string | null;
   /** 右键"在终端中打开"信号：每次变化开一个新会话 */
   openSignal: { dir: string; n: number } | null;
+  /** 从主机库连接：每次变化新开一个 SSH 会话（认证仍在终端里走 ssh 自己） */
+  openSshSignal?: { hostId: number; label: string; n: number } | null;
   /** 终端视图当前是否可见（面板未收起且处于终端 tab）；可见且无会话时自动创建 */
   visible: boolean;
   /** 会话/活动变化时向面板栏同步工具条状态 */
   onToolbar?: (tb: TermToolbar) => void;
   /** 最后一个会话被关闭且终端视图可见时触发（App 用它收起底部面板） */
   onLastSessionClosed?: () => void;
+  /** SSH 会话的输出里解析到 OSC 7 / OSC 9;9 的工作目录（终端 → 文件管理器同步） */
+  onHostCwd?: (sessionId: number, hostId: number, path: string) => void;
+  /** 没有 OSC 7 的 shell 的兜底：输入侧识别到纯 cd 命令，由 App 解析成绝对路径 */
+  onHostCdArg?: (sessionId: number, hostId: number, arg: string) => void;
+  /** 首次密码提示时从 App 的内存/已保存密码里取值；返回 null/空串则让用户手动输入 */
+  getSshPassword?: (hostId: number) => string | null;
+  /** 自动发送的密码被拒绝（再次出现密码提示或 Permission denied）→ App 清掉保存的密码并提示 */
+  onSshAuthFailed?: (hostId: number) => void;
 }
 
 interface TermHandle {
@@ -78,6 +111,8 @@ interface TermHandle {
   lastCols: number;
   /** 解绑输入法的 composition 监听（textarea 随 term.dispose 一起销毁，这里只是显式收尾） */
   detachIme: () => void;
+  /** 语义高亮 decoration 清理（必须早于 term.dispose） */
+  semantic: TerminalSemanticHighlighter;
 }
 
 /** 分隔条拖拽：过程只写 DOM，松手才提交 state */
@@ -92,7 +127,7 @@ interface SashDrag {
   slotB: HTMLElement;
 }
 
-export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal, visible, onToolbar, onLastSessionClosed }: Props) {
+export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal, openSshSignal = null, visible, onToolbar, onLastSessionClosed, onHostCwd, onHostCdArg, getSshPassword, onSshAuthFailed }: Props) {
   const t = useT();
   /** 全部会话（创建顺序 = 面板栏 chips 顺序） */
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -151,6 +186,22 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
    * 由 attachHost 建好实例后按序回放。上限防止异常情况下无限增长。
    */
   const pendingOutputRef = useRef<Map<number, { chunks: string[]; chars: number }>>(new Map());
+  /** 进程退出事件可能早于 terminalOpen 返回到达；先记下，挂上会话时再补「已断开」。 */
+  const pendingExitRef = useRef<Set<number>>(new Set());
+  // OSC 目录通知按会话独立解析（输出块可以任意切分）；跨会话输入不能串。
+  const cwdParsersRef = useRef<Map<number, CwdOscParser>>(new Map());
+  const onHostCwdRef = useRef(onHostCwd);
+  onHostCwdRef.current = onHostCwd;
+  const shellInputTrackersRef = useRef<Map<number, ShellInputTracker>>(new Map());
+  const onHostCdArgRef = useRef(onHostCdArg);
+  onHostCdArgRef.current = onHostCdArg;
+  const getSshPasswordRef = useRef(getSshPassword);
+  getSshPasswordRef.current = getSshPassword;
+  const onSshAuthFailedRef = useRef(onSshAuthFailed);
+  onSshAuthFailedRef.current = onSshAuthFailed;
+  const sshPasswordPromptSeenRef = useRef<Set<number>>(new Set());
+  const sshPasswordAutoSentRef = useRef<Set<number>>(new Set());
+  const sshPasswordTailRef = useRef<Map<number, string>>(new Map());
   /**
    * 正在建的会话（按目标格去重）。只挡同一格的重复请求——例如面板展开的自动建
    * 与同帧的 openSignal 撞车；不能做全局互斥，否则一键四格连开 3 个终端会被自己挡住。
@@ -158,6 +209,8 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
   const openingRef = useRef<Set<string>>(new Set());
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  /** 这一轮 visible 是因为「从主机库连接」才变 true：自动建本地 shell 的先让一步 */
+  const sshRequestedRef = useRef(false);
   const sashDrag = useRef<SashDrag | null>(null);
   const sashFrame = useRef<number | null>(null);
 
@@ -180,10 +233,53 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         openingRef.current.delete(slot);
       }
       applySessions((prev) => [...prev, { id, dir }]);
+      if (pendingExitRef.current.delete(id)) {
+        applySessions((prev) => prev.map((s) => (s.id === id ? { ...s, disconnected: true } : s)));
+      }
       const live = (p: string | undefined) => !!p && panesRef.current.some((x) => x.id === p);
       let target = paneId ?? focusedPaneIdRef.current;
       if (!live(target)) {
         // 聚焦格已经不在布局里（会话全关过 / 竞态）：重新起一个空布局
+        target = nextPaneId();
+        applyLayout(() => ({ kind: "leaf", pane: target as string }));
+        applyPanes((prev) => [...prev, { id: target as string, sessionIds: [], activeId: null, placeholder: false }]);
+      }
+      applyPanes((prev) =>
+        prev.map((p) =>
+          p.id === target
+            ? { ...p, sessionIds: [...p.sessionIds, id], activeId: id, placeholder: false }
+            : p,
+        ),
+      );
+      setFocus(target);
+      return id;
+    },
+    [nextPaneId],
+  );
+
+  /// 从主机库新开 SSH 会话。认证提示（密码/2FA/指纹）由 ssh 在 PTY 里输出，
+  /// 与本地会话共用 xterm、布局、IME 与输出管线；只多带 kind/hostId/label。
+  const openSshSession = useCallback(
+    async (hostId: number, label: string, paneId?: string): Promise<number | null> => {
+      const slot = paneId ?? focusedPaneIdRef.current ?? "auto";
+      if (openingRef.current.has(slot)) return null;
+      openingRef.current.add(slot);
+      let id: number;
+      try {
+        id = await terminalOpenSsh(hostId, 24, 80);
+      } catch (e) {
+        void logAdd("error", "ssh", String(e));
+        return null;
+      } finally {
+        openingRef.current.delete(slot);
+      }
+      applySessions((prev) => [...prev, { id, dir: label, kind: "ssh", hostId, label }]);
+      if (pendingExitRef.current.delete(id)) {
+        applySessions((prev) => prev.map((s) => (s.id === id ? { ...s, disconnected: true } : s)));
+      }
+      const live = (p: string | undefined) => !!p && panesRef.current.some((x) => x.id === p);
+      let target = paneId ?? focusedPaneIdRef.current;
+      if (!live(target)) {
         target = nextPaneId();
         applyLayout(() => ({ kind: "leaf", pane: target as string }));
         applyPanes((prev) => [...prev, { id: target as string, sessionIds: [], activeId: null, placeholder: false }]);
@@ -208,11 +304,17 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       const h = handlesRef.current.get(id);
       if (h) {
         h.ro.disconnect();
+        h.semantic.dispose();
         h.term.dispose();
       }
       handlesRef.current.delete(id);
       hostRefs.current.delete(id);
       pendingOutputRef.current.delete(id);
+      cwdParsersRef.current.delete(id);
+      sshPasswordPromptSeenRef.current.delete(id);
+      sshPasswordAutoSentRef.current.delete(id);
+      sshPasswordTailRef.current.delete(id);
+      shellInputTrackersRef.current.delete(id);
       applySessions((prev) => prev.filter((s) => s.id !== id));
 
       const pane = panesRef.current.find((p) => p.sessionIds.includes(id));
@@ -527,10 +629,16 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       if (h) {
         h.ro.disconnect();
         h.detachIme();
+        h.semantic.dispose();
         h.term.dispose();
       }
       handlesRef.current.delete(s.id);
       pendingOutputRef.current.delete(s.id);
+      cwdParsersRef.current.delete(s.id);
+      sshPasswordPromptSeenRef.current.delete(s.id);
+      sshPasswordAutoSentRef.current.delete(s.id);
+      sshPasswordTailRef.current.delete(s.id);
+      shellInputTrackersRef.current.delete(s.id);
     }
     applySessions(() => []);
     const fresh = nextPaneId();
@@ -576,13 +684,26 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     if (openSignal) void openSession(openSignal.dir);
   }, [openSignal, openSession]);
 
+  /// 主机库连接信号：在底部终端里新开 SSH 会话（认证就在 xterm 中，不新弹窗）
+  useEffect(() => {
+    if (!openSshSignal) return;
+    sshRequestedRef.current = true;
+    void openSshSession(openSshSignal.hostId, openSshSignal.label);
+  }, [openSshSignal, openSshSession]);
+
   /// 终端视图可见且没有任何会话时，自动在当前项目根创建一个终端。
   /// 不依赖"隐藏→可见"跳变：启动即展开面板、项目加载完成、收起后再展开等场景都会建；
   /// openSession 内部按格去重，与同一帧的 openSignal 撞车时只会建一个。
   useEffect(() => {
     if (!visible || !defaultDir || sessions.length > 0) return;
+    // SSH 刚给出打开信号的那一轮不能顺手再建本地 shell：两者争同一个聚焦格的
+    // openingRef，本地先一步就会把 SSH 请求当成重复而吞掉（点主机却得到本地终端）。
+    if (sshRequestedRef.current) {
+      sshRequestedRef.current = false;
+      return;
+    }
     void openSession(defaultDir);
-  }, [visible, defaultDir, openSession, sessions.length]);
+  }, [visible, defaultDir, openSession, sessions.length, openSshSignal]);
 
   /// 面板从收起变为可见时，把焦点还给聚焦格的活动终端
   useEffect(() => {
@@ -617,6 +738,45 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
   useEffect(() => {
     const unlisten = listen<{ id: number; data: string }>("terminal://output", (e) => {
       const { id, data } = e.payload;
+      const session = sessionsRef.current.find((s) => s.id === id);
+      if (session?.kind === "ssh" && session.hostId != null) {
+        let parser = cwdParsersRef.current.get(id);
+        if (!parser) {
+          parser = createCwdOscParser();
+          cwdParsersRef.current.set(id, parser);
+        }
+        for (const cwd of parser.feed(data)) onHostCwdRef.current?.(session.id, session.hostId, cwd);
+
+        // 首次 SSH 密码提示：自动送一次内存/保存的密码；密码绝不进日志。
+        const hostId = session.hostId;
+        const tail = ((sshPasswordTailRef.current.get(id) ?? "") + data).slice(-512);
+        // 只认 OpenSSH 的两种密码提示（user@host's password: / 行首 Password:）；
+        // 不能用泛化的 /password:/——SSH key 登录后第一次 sudo 提示会被误当成认证而灌入密码。
+        const passwordPrompt =
+          /@[^\r\n]*'s password:\s*$/i.test(tail) || /(?:^|\r?\n)Password:\s*$/i.test(tail);
+        if (!sshPasswordPromptSeenRef.current.has(id)) {
+          sshPasswordTailRef.current.set(id, tail);
+          if (passwordPrompt) {
+            sshPasswordPromptSeenRef.current.add(id);
+            sshPasswordTailRef.current.delete(id);
+            const password = getSshPasswordRef.current?.(hostId);
+            if (password) {
+              sshPasswordAutoSentRef.current.add(id);
+              void terminalInput(id, `${password}\n`).catch(() => {});
+            }
+          }
+        } else if (sshPasswordAutoSentRef.current.has(id)) {
+          // 自动发送后又出现密码提示，或明确 Permission denied：说明保存的密码不对。
+          // 用户一旦手动输入，onData 会清掉 autoSent，避免把后续 sudo 提示误判成 SSH 认证失败。
+          if (passwordPrompt || /Permission denied|Authentication failed/i.test(tail)) {
+            sshPasswordAutoSentRef.current.delete(id);
+            sshPasswordTailRef.current.delete(id);
+            onSshAuthFailedRef.current?.(hostId);
+          } else {
+            sshPasswordTailRef.current.set(id, tail);
+          }
+        }
+      }
       const h = handlesRef.current.get(id);
       if (h) {
         h.term.write(data);
@@ -635,8 +795,19 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       pendingOutputRef.current.set(id, queue);
     });
 
+    const unlistenExit = listen<{ id: number }>("terminal://exit", (e) => {
+      const { id } = e.payload;
+      if (sessionsRef.current.some((s) => s.id === id)) {
+        applySessions((prev) => prev.map((s) => (s.id === id ? { ...s, disconnected: true } : s)));
+      } else {
+        // exit 可能早于 terminalOpen 返回到达：先记下，open*Session 挂上时会补「已断开」
+        pendingExitRef.current.add(id);
+      }
+    });
+
     return () => {
       void unlisten.then((fn) => fn());
+      void unlistenExit.then((fn) => fn());
       // 卸载时可能正拖着一个会话：不摘监听，松手会落在已经拆掉的组件上
       chipDragTeardown.current?.();
       document.body.style.userSelect = "";
@@ -644,12 +815,18 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       for (const [id, h] of handlesRef.current) {
         h.detachIme();
         h.ro.disconnect();
+        h.semantic.dispose();
         h.term.dispose();
         void terminalClose(id);
       }
       handlesRef.current.clear();
       hostRefs.current.clear();
       pendingOutputRef.current.clear();
+      cwdParsersRef.current.clear();
+      sshPasswordPromptSeenRef.current.clear();
+      sshPasswordAutoSentRef.current.clear();
+      sshPasswordTailRef.current.clear();
+      shellInputTrackersRef.current.clear();
     };
   }, []);
 
@@ -688,6 +865,8 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         lineHeight: 1.18,
         letterSpacing: 0.1,
         cursorBlink: true,
+        // 语义高亮用 xterm registerDecoration（experimental API）；不开启会在调用时抛错
+        allowProposedApi: true,
         // 与 styles.css 的 --panel-bg 同色（原来的 #111216 接近纯黑，整块面板压得发闷），
         // ANSI 八色取 One Dark 一套，让 ls / git 的彩色输出也跟界面同色系
         theme: {
@@ -716,13 +895,40 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.open(node);
+      const semantic = attachSemanticHighlights(term);
       try {
         fitTerminal(term, fit, node);
       } catch {
         /* 容器暂不可见 */
       }
       const textarea = term.textarea;
-      term.onData((d) => void terminalInput(id, d));
+      term.onData((d) => {
+        void terminalInput(id, d);
+        sshPasswordAutoSentRef.current.delete(id);
+        const sess = sessionsRef.current.find((s) => s.id === id);
+        if (sess?.kind === "ssh" && sess.hostId != null) {
+          let tracker = shellInputTrackersRef.current.get(id);
+          if (!tracker) {
+            tracker = createShellInputTracker();
+            shellInputTrackersRef.current.set(id, tracker);
+          }
+          const args = tracker.feed(d);
+          for (const arg of args) onHostCdArgRef.current?.(id, sess.hostId, arg);
+          // Tab 补全 / 方向键历史回放会改掉 shell 行内容，输入侧 tracker 不知道补全后的文字。
+          // 这时读 xterm 当前输入行（含提示符）兜底：只认提示符后的 cd token。
+          if (args.length === 0 && (d.includes("\r") || d.includes("\n"))) {
+            const buf = term.buffer?.active;
+            if (buf) {
+              const line = buf.getLine(buf.baseY + buf.cursorY);
+              if (line) {
+                const screenLine = line.translateToString(true).slice(0, buf.cursorX);
+                const fallback = extractCdFromTerminalLine(screenLine);
+                if (fallback !== null) onHostCdArgRef.current?.(id, sess.hostId, fallback);
+              }
+            }
+          }
+        }
+      });
       // 输入法：合成中的按键与「确认候选词」那次按键的尾巴都不能交给 xterm，
       // 否则会把拼音或空格/回车重复发到 PTY（详见 terminal-ime.ts）
       const ime = createImeKeyFilter();
@@ -759,6 +965,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         ro,
         lastRows: term.rows,
         lastCols: term.cols,
+        semantic,
         detachIme: () => {
           if (pendingFrame !== 0) cancelAnimationFrame(pendingFrame);
           textarea?.removeEventListener("compositionstart", ime.onCompositionStart);
@@ -849,27 +1056,30 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     const pane = panes.find((p) => p.id === paneId);
     const sessionIds = pane?.sessionIds ?? [];
     const paneActive = pane?.activeId ?? null;
+    const activeSession = sessions.find((s) => s.id === paneActive) ?? null;
     const hint = dropHint?.paneId === paneId ? dropHint.edge : null;
     return (
       <div
         className={`term-pane ${paneId === focusedPaneId ? "focused" : ""} ${hint ? `drop-${hint}` : ""}`}
+        data-active-session-id={paneActive ?? undefined}
         ref={(el) => {
           if (el) paneRefs.current.set(paneId, el);
           else paneRefs.current.delete(paneId);
         }}
         onMouseDown={() => focusPane(paneId)}
       >
-        {sessionIds.length > 1 && (
+        {sessionIds.length > 0 && (
           <div className="term-pane-tabs">
             {sessionIds.map((id) => {
-              const dir = sessions.find((s) => s.id === id)?.dir ?? "";
+              const sess = sessions.find((s) => s.id === id);
+              const label = sess ? sessionLabel(sess) : "";
               return (
                 <span
                   key={id}
-                  className={`term-pane-tab ${id === paneActive ? "active" : ""}`}
+                  className={`term-pane-tab ${id === paneActive ? "active" : ""} ${sess?.disconnected ? "disconnected" : ""}`}
                   role="button"
                   tabIndex={0}
-                  title={dir}
+                  title={label}
                   onClick={() => {
                     // 拖拽松手后浏览器还会补一次 click：别把它当成"点一下切终端"
                     if (dragJustEnded()) return;
@@ -886,7 +1096,8 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
                     if (e.button === 0) startChipDrag(e, id);
                   }}
                 >
-                  <span className="term-pane-tab-name">{baseName(dir)}</span>
+                  <SessionKindIcon kind={sess?.kind} />
+                  <span className="term-pane-tab-name">{label}</span>
                   <span
                     className="term-chip-close"
                     role="button"
@@ -924,6 +1135,27 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
             >
               +
             </span>
+          </div>
+        )}
+        {activeSession?.disconnected && (
+          <div className="term-disconnected" role="status">
+            <span className="term-disconnected-text">
+              {activeSession.kind === "ssh"
+                ? t("term.sshDisconnected", { name: sessionLabel(activeSession) })
+                : t("term.localExited")}
+            </span>
+            {activeSession.kind === "ssh" && activeSession.hostId != null && (
+              <button
+                type="button"
+                className="term-disconnected-btn"
+                onClick={() => void openSshSession(activeSession.hostId!, activeSession.label ?? "")}
+              >
+                {t("term.reconnect")}
+              </button>
+            )}
+            <button type="button" className="term-disconnected-btn" onClick={() => closeSession(activeSession.id)}>
+              {t("term.close")}
+            </button>
           </div>
         )}
         <div className="term-pane-body">

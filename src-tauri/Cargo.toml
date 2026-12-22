@@ -40,11 +40,16 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ignore = "0.4"
 notify = "7"
-tokio = { version = "1", features = ["time", "process", "io-util", "sync"] }
+tokio = { version = "1", features = ["time", "process", "io-util", "sync", "fs"] }
 # 关闭 ssh/https（M4 网络操作走系统 git CLI），仅保留本地读操作，避免 openssl 依赖
 git2 = { version = "0.19", default-features = false, features = ["vendored-libgit2"] }
 # 内嵌终端（PTY）
 portable-pty = "0.8"
+# SFTP 协议层（只做协议，不做认证/加密）：跑在系统 ssh 的 sftp 子系统 stdin/stdout 上。
+# 认证仍是 OpenSSH ControlMaster；不用 openssh-sftp-client 的 openssh 特性。
+openssh-sftp-client = { version = "=0.15.12", default-features = false }
+# SFTP 目录是 Stream，需要 StreamExt::next；lock 里已有这个版本的传递依赖。
+futures-util = "0.3"
 # AI 提交信息（OpenAI 兼容接口；锁文件已有同版本，增量小）
 reqwest = { version = "0.13", features = ["json"] }
 # 日志时间戳（锁文件已有同版本，无新增依赖）

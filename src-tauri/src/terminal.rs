@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::json;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::connections::ConnectionRegistry;
 use crate::logger::{self, LoggerState};
+use crate::AppState;
 
 /// 内嵌终端：多会话管理（每个会话一个 id，前端标签页一一对应）
 pub struct TerminalState {
@@ -23,6 +26,26 @@ pub struct Session {
     /// sessions 锁再写。PTY 写入在子进程不读输入时会阻塞（cat 大文件 / 暂停的
     /// less），若在全局锁临界区内写会卡死所有会话的 open/close/resize/input
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// SSH 会话在连接注册表里的 terminal lease；EOF 与 terminal_close 只释放一次。
+    ssh_lease: Option<SshLease>,
+}
+
+#[derive(Clone)]
+struct SshLease {
+    host_id: i64,
+    released: Arc<AtomicBool>,
+}
+
+impl SshLease {
+    fn new(host_id: i64) -> Self {
+        Self { host_id, released: Arc::new(AtomicBool::new(false)) }
+    }
+
+    fn release(&self, connections: &ConnectionRegistry) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            connections.terminal_exited(self.host_id);
+        }
+    }
 }
 
 fn spawn_session(
@@ -31,6 +54,9 @@ fn spawn_session(
     path: &str,
     rows: u16,
     cols: u16,
+    // None = 本地登录 shell；Some(args) = 直接 spawn 系统 ssh 并带这些参数。
+    ssh_args: Option<Vec<String>>,
+    ssh_lease: Option<SshLease>,
 ) -> Result<Session, String> {
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -42,18 +68,43 @@ fn spawn_session(
         })
         .map_err(|e| format!("创建 PTY 失败：{e}"))?;
 
-    // 用登录 shell：GUI 启动的应用没有完整用户环境（PATH 缺少 homebrew 等），
-    // -l 会加载 profile；macOS 兜底 /bin/zsh（Finder 启动时 SHELL 环境变量为空）
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| {
-        if cfg!(target_os = "macos") {
-            "/bin/zsh".to_string()
-        } else {
-            "sh".to_string()
+    // 本地会话用登录 shell：GUI 启动的应用没有完整用户环境（PATH 缺少 homebrew 等），
+    // -l 会加载 profile；macOS 兜底 /bin/zsh（Finder 启动时 SHELL 环境变量为空）。
+    // SSH 会话直接 spawn 系统 ssh（参数由 ssh::terminal_args 构造，目标在 `--` 之后），
+    // 密码/2FA/首次指纹确认全部出现在这个 PTY 里，认证仍归 OpenSSH。
+    let ssh = ssh_args.is_some();
+    let eof_lease = ssh_lease.clone();
+    let mut cmd = if let Some(args) = ssh_args {
+        let mut cmd = CommandBuilder::new(crate::ssh::ssh_binary());
+        for arg in args {
+            cmd.arg(arg);
         }
-    });
-    let mut cmd = CommandBuilder::new(shell);
-    cmd.arg("-l");
-    cmd.cwd(path);
+        // macOS ssh_config 默认 SendEnv LANG LC_*。本机 C.UTF-8 在 CentOS 7 等系统不存在，
+        // 转发过去会让远端 Vim 退回 encoding=latin1（中文变 UTF-8 字节的 mojibake）。
+        // 不能加 `-o SendEnv=`：macOS OpenSSH 把它当缺少参数并直接拒绝连接。
+        // 改为从 ssh 子进程环境中移除这些变量，SendEnv 就没有内容可发；
+        // 远端用自己的 /etc/locale.conf（该主机是 zh_CN.UTF-8）。
+        for (key, _) in std::env::vars_os() {
+            if let Some(name) = key.to_str() {
+                if name == "LANG" || name == "LANGUAGE" || name.starts_with("LC_") {
+                    cmd.env_remove(&key);
+                }
+            }
+        }
+        cmd
+    } else {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".to_string()
+            } else {
+                "sh".to_string()
+            }
+        });
+        let mut cmd = CommandBuilder::new(shell);
+        cmd.arg("-l");
+        cmd.cwd(path);
+        cmd
+    };
 
     // 显式注入终端/语言环境：从访达启动的 .app 没有 TERM/LANG（dev 从终端启动才有）。
     // 缺 TERM 会让 zsh 无法正确初始化 ZLE 行编辑器，导致「输入一个字符回显多个、
@@ -61,17 +112,20 @@ fn spawn_session(
     //（即便 dev 里外层是 tmux/screen，也应以 xterm.js 为准）。
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    if std::env::var_os("LANG").is_none() {
-        cmd.env("LANG", "en_US.UTF-8");
-    }
-    if std::env::var_os("LC_CTYPE").is_none() {
-        cmd.env("LC_CTYPE", "en_US.UTF-8");
+    // 只给本地 shell 补默认 locale；SSH 会话由远端 locale 决定，补回来又会被 SendEnv 发走。
+    if !ssh {
+        if std::env::var_os("LANG").is_none() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+        if std::env::var_os("LC_CTYPE").is_none() {
+            cmd.env("LC_CTYPE", "en_US.UTF-8");
+        }
     }
 
     let child = pair
         .slave
         .spawn_command(cmd)
-        .map_err(|e| format!("启动 shell 失败：{e}"))?;
+        .map_err(|e| format!("启动终端进程失败：{e}"))?;
     drop(pair.slave);
 
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
@@ -142,12 +196,21 @@ fn spawn_session(
             }
             let _ = handle.emit("terminal://output", json!({ "id": id, "data": batch }));
         }
+        // PTY 读到 EOF（ssh/shell 退出）时通知前端：会话还在、屏幕不动，显示「已断开」。
+        // 正常 close 时前端已把会话从列表删掉，收到忽略即可。
+        let _ = handle.emit("terminal://exit", json!({ "id": id }));
+        if let Some(lease) = eof_lease {
+            if let Some(app_state) = handle.try_state::<AppState>() {
+                lease.release(&app_state.connections);
+            }
+        }
     });
 
     Ok(Session {
         master: Arc::new(Mutex::new(pair.master)),
         child,
         writer: Arc::new(Mutex::new(writer)),
+        ssh_lease,
     })
 }
 
@@ -177,7 +240,7 @@ pub async fn terminal_open(
     let rows = rows.unwrap_or(24);
     let cols = cols.unwrap_or(80);
     let session = tauri::async_runtime::spawn_blocking(move || {
-        spawn_session(&handle, id, &spawn_path, rows, cols)
+        spawn_session(&handle, id, &spawn_path, rows, cols, None, None)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -187,6 +250,67 @@ pub async fn terminal_open(
         .map_err(|e| e.to_string())?
         .insert(id, session);
     logger::log(&logger, "info", "terminal", &format!("会话 #{id} 打开：{path}"));
+    Ok(id)
+}
+
+/// 通过系统 ssh 新开一个 SSH 终端会话：认证、2FA、首次指纹确认都在这个 PTY 里走
+/// OpenSSH（不额外做密码弹窗）。会话与本地终端共用同一套 PTY/布局/输出管线。
+#[tauri::command]
+pub async fn terminal_open_ssh(
+    state: State<'_, TerminalState>,
+    app_state: State<'_, AppState>,
+    logger: State<'_, LoggerState>,
+    host_id: i64,
+    rows: Option<u16>,
+    cols: Option<u16>,
+) -> Result<u32, String> {
+    let db = app_state.db.clone();
+    let host = tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        crate::ssh::get_host(&conn, host_id)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let connections = app_state.connections.clone();
+    let lease = SshLease::new(host_id);
+    connections.terminal_opened(&host);
+    if let Err(e) = crate::ssh::ensure_control_dir() {
+        lease.release(&connections);
+        return Err(e);
+    }
+    let ssh_args = crate::ssh::terminal_args(&host);
+
+    let id = {
+        let mut next = state.next_id.lock().map_err(|e| e.to_string())?;
+        let id = *next;
+        *next += 1;
+        id
+    };
+    let handle = state.handle.clone();
+    let rows = rows.unwrap_or(24);
+    let cols = cols.unwrap_or(80);
+    let lease_for_spawn = lease.clone();
+    let spawned = tauri::async_runtime::spawn_blocking(move || {
+        spawn_session(&handle, id, "", rows, cols, Some(ssh_args), Some(lease_for_spawn))
+    })
+    .await;
+    let session = match spawned {
+        Ok(Ok(session)) => session,
+        Ok(Err(e)) => {
+            lease.release(&connections);
+            return Err(e);
+        }
+        Err(e) => {
+            lease.release(&connections);
+            return Err(e.to_string());
+        }
+    };
+    state
+        .sessions
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id, session);
+    logger::log(&logger, "info", "ssh", &format!("SSH 会话 #{id} 打开：{} ({})", host.label, host.target));
     Ok(id)
 }
 
@@ -251,6 +375,7 @@ pub async fn terminal_resize(
 pub async fn terminal_close(
     state: State<'_, TerminalState>,
     logger: State<'_, LoggerState>,
+    app_state: State<'_, AppState>,
     id: u32,
 ) -> Result<(), String> {
     // 锁内只摘出会话：kill + wait 会阻塞到子进程真的退出（zsh 正在跑 build 时
@@ -260,16 +385,20 @@ pub async fn terminal_close(
         guard.remove(&id)
     };
     if let Some(session) = session {
+        let lease = session.ssh_lease.clone();
         // kill + wait 会阻塞到子进程真的退出（前台跑着 build 时要几十毫秒），
         // 同样不该占 Tokio worker
-        tauri::async_runtime::spawn_blocking(move || {
+        let killed = tauri::async_runtime::spawn_blocking(move || {
             let mut session = session;
             let _ = session.child.kill();
             // kill 后必须 wait() 回收子进程，否则每次开关终端都会泄漏一个僵尸进程
             let _ = session.child.wait();
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        if let Some(lease) = lease {
+            lease.release(&app_state.connections);
+        }
+        killed.map_err(|e| e.to_string())?;
         logger::log(&logger, "info", "terminal", &format!("会话 #{id} 关闭"));
     }
     Ok(())

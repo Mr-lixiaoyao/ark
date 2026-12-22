@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -32,12 +32,31 @@ import {
   secretGet,
   secretSet,
   setSetting,
+  sftpCreateFile,
+  sftpDelete,
+  sftpDownload,
+  sftpHold,
+  sftpMkdir,
+  sftpReadText,
+  sftpRelease,
+  sftpRename,
+  sftpUpload,
+  sftpWriteText,
+  sshHostRemove,
+  sshHostSave,
+  sshHostsList,
+  sshHostsReorder,
+  sshImportWindterm,
+  sshHostTouch,
+  terminalInput,
   touchProject,
+  transferCancel,
   uiReady,
   watchProject,
   writeFile,
   type ProjectInfo,
   type RepoInfo,
+  type SshHost,
   type TreeNode,
   type GitInfo,
 } from "./api";
@@ -71,9 +90,17 @@ import { GitPanel } from "./components/GitPanel";
 import { LogView } from "./components/LogView";
 import { SettingsModal, DEFAULT_SETTINGS, type AppSettings } from "./components/SettingsModal";
 import { StatusBar } from "./components/StatusBar";
-import { CheckIcon } from "./components/Chevron";
-import { baseName, type TermToolbar } from "./terminal-pane-types";
+import { activeSshHostId, type TermToolbar } from "./terminal-pane-types";
 import { TitleBar } from "./components/TitleBar";
+import { HostList } from "./components/HostList";
+import { RemoteFilesPane } from "./components/RemoteFilesPane";
+import { RemoteTransferDock } from "./components/RemoteTransferDock";
+import type { TransferItem } from "./transfer-types";
+import { remoteBaseName, remoteJoin, remoteParent, remoteTabId } from "./remote-path";
+import { remoteCdCommand, remoteEmitCwdCommand, resolveCdPath } from "./terminal-cwd";
+import { clampRemotePaneWidth, clampRemoteTransferHeight, remotePaneHasRoom } from "./remote-layout";
+import { resolveDropUploadTarget, type DropUploadTarget } from "./drop-upload-target";
+import { joinSshTarget, splitSshTarget } from "./ssh-target";
 import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput";
 import { SearchPane } from "./components/SearchPane";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
@@ -117,6 +144,8 @@ const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: 
   sidebarCollapsed: { key: "sidebar_collapsed", ser: (v) => (v ? "1" : "0") },
   sidebarWidth: { key: "sidebar_width", ser: (v) => String(v) },
   panelHeight: { key: "panel_height", ser: (v) => String(v) },
+  remotePaneWidth: { key: "remote_pane_width", ser: (v) => String(v) },
+  remoteTransferHeight: { key: "remote_transfer_height", ser: (v) => String(v) },
   treeSort: { key: "tree_sort", ser: (v) => String(v) },
   treeShowHidden: { key: "tree_show_hidden", ser: (v) => (v ? "1" : "0") },
   aiBaseUrl: { key: "ai_base_url", ser: (v) => v },
@@ -128,6 +157,15 @@ const PANEL_MIN_H = 80;
 const PANEL_MAX_H = 900;
 
 const WORKSPACE_SESSION_KEY = "ark.workspace.v1";
+const sshPasswordSecretKey = (hostId: number) => `ssh_password_${hostId}`;
+
+function sameDropTarget(a: DropUploadTarget | null, b: DropUploadTarget | null): boolean {
+  return a === b || (
+    a !== null && b !== null && a.kind === b.kind && a.hostId === b.hostId &&
+    a.path === b.path && a.sessionId === b.sessionId
+  );
+}
+
 type WorkspaceSession = {
   projectPath: string | null;
   inspectedProjectPath?: string | null;
@@ -199,7 +237,68 @@ export default function App() {
   const [panelResizing, setPanelResizing] = useState(false);
   // 拖放打开：Finder 拖文件/文件夹进窗口时的全屏提示
   const [dropActive, setDropActive] = useState(false);
+  const [dropTarget, setDropTarget] = useState<DropUploadTarget | null>(null);
   const [terminalSignal, setTerminalSignal] = useState<{ dir: string; n: number } | null>(null);
+  // SSH：主机库与右侧远程文件栏。remote pane 是独立于左侧 view 的状态（不是第五个 View），
+  // 本地文件浏览留在左栏，连接成功后右栏自动打开。
+  const [hosts, setHosts] = useState<SshHost[]>([]);
+  const hostsRef = useRef<SshHost[]>([]);
+  hostsRef.current = hosts;
+  const [hostsLoaded, setHostsLoaded] = useState(false);
+  const [sshSignal, setSshSignal] = useState<{ hostId: number; label: string; n: number } | null>(null);
+  const [remotePaneOpen, setRemotePaneOpen] = useState(false);
+  const [remoteHostId, setRemoteHostId] = useState<number | null>(null);
+  const remoteRootRef = useRef<{ hostId: number; path: string } | null>(null);
+  // 本次运行已输入的 SSH 密码（不永久保存的也在内存里复用到退出）；永久保存走 ~/.ark/config.json
+  const sshPasswordsRef = useRef<Map<number, string>>(new Map());
+  const connectingHostsRef = useRef<Set<number>>(new Set());
+  // 传输中心状态：条目在 App 里（不只在可见的 transfer tab 里），切走/收起都不会丢进度。
+  const [transfers, setTransfers] = useState<TransferItem[]>([]);
+  const transfersRef = useRef<TransferItem[]>([]);
+  transfersRef.current = transfers;
+  const transferIdRef = useRef(0);
+  const openingRemoteRef = useRef<Set<string>>(new Set());
+  // 远端写操作（上传、新建、重命名、删除）完成后让右侧树重读根目录。
+  const [remoteRefreshSignal, setRemoteRefreshSignal] = useState(0);
+  const [remoteSyncRequest, setRemoteSyncRequest] = useState<{ hostId: number; path: string; n: number } | null>(null);
+  const syncSeqRef = useRef(0);
+  // 终端会话 id → 它自己最近的 cwd（目录同步按会话隔离；切会话时右栏显示当前会话目录）
+  const sessionCwdsRef = useRef<Map<number, string>>(new Map());
+  const hostHomesRef = useRef<Record<number, string>>({});
+  // 远端标签存在期间向 Rust 连接注册表持有 lease：终端关掉后 mux 仍由 keepalive 保住。
+  const remoteHoldRef = useRef<Set<number>>(new Set());
+  const remoteTabHostsKey = useMemo(
+    () => {
+      const ids = new Set<number>();
+      for (const tab of tabs) {
+        if (tab.kind === "file" && tab.remote) ids.add(tab.remote.hostId);
+      }
+      return [...ids].sort((a, b) => a - b).join(",");
+    },
+    [tabs],
+  );
+  useEffect(() => {
+    const wanted = new Set(remoteTabHostsKey ? remoteTabHostsKey.split(",").map(Number) : []);
+    for (const id of [...remoteHoldRef.current]) {
+      if (!wanted.has(id)) {
+        remoteHoldRef.current.delete(id);
+        void sftpRelease(id).catch(() => {});
+      }
+    }
+    for (const id of wanted) {
+      if (!remoteHoldRef.current.has(id)) {
+        remoteHoldRef.current.add(id);
+        void sftpHold(id).catch(() => {});
+      }
+    }
+  }, [remoteTabHostsKey]);
+  useEffect(
+    () => () => {
+      for (const id of remoteHoldRef.current) void sftpRelease(id).catch(() => {});
+      remoteHoldRef.current.clear();
+    },
+    [],
+  );
   // 终端面板什么时候真正挂载：xterm 是懒加载 chunk（~90KB gzip），首屏挂着它
   // 等于白拉。一旦用户展开过终端就常驻（切 tab/收起面板都不卸载），
   // 否则收起面板会把 PTY 会话连同屏幕内容一起丢掉
@@ -271,12 +370,13 @@ export default function App() {
 
   // 当前激活文件只用于文件树高亮，不触发自动展开或滚动定位。
   const treeHighlightPath =
-    activeTab && (activeTab.kind === "file" || activeTab.kind === "diff") ? activeTab.path : null;
+    activeTab && ((activeTab.kind === "file" && !activeTab.remote) || activeTab.kind === "diff") ? activeTab.path : null;
   // activateEditorLocation 已经为这次切换发过 revealRequest 时，这里不再补发：
   // 一次点击发两个请求（key 各 +1）会让祖先目录被重读两遍，
   // 那是点文件树时整树闪一下的放大器。判据见 tree-reveal 的 needsRevealFallback。
   useEffect(() => {
     if (!activeTab || (activeTab.kind !== "file" && activeTab.kind !== "diff")) return;
+    if (activeTab.kind === "file" && activeTab.remote) return;
     if (!needsRevealFallback(treeRevealRequest, treeRevealSeq.current, activeTab.path)) return;
     setTreeRevealRequest({ path: activeTab.path, key: ++treeRevealSeq.current });
   }, [activeTabId, activeTab?.path]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -288,6 +388,7 @@ export default function App() {
             .filter(
               (t) =>
                 t.kind === "file" &&
+                !t.remote &&
                 t.path !== selected.path &&
                 !t.path.startsWith(selected.path + "/"),
             )
@@ -351,6 +452,541 @@ export default function App() {
       setListLoading(false);
     }
   }, [showError]);
+
+  // ===== SSH 主机库 ===== 这里只读 SQLite（ssh_hosts）；认证/私钥/2FA 都交给系统 ssh。
+  const refreshHosts = useCallback(async (): Promise<void> => {
+    try {
+      setHosts(await sshHostsList());
+    } catch (e) {
+      showError(String(e));
+    } finally {
+      setHostsLoaded(true);
+    }
+  }, [showError]);
+
+  useEffect(() => {
+    void refreshHosts();
+  }, [refreshHosts]);
+
+  /// 新建/编辑主机都复用 QuickInput 的多字段表单；端口留空 = 交给 ~/.ssh/config。
+  const openHostForm = useCallback(
+    async (host?: SshHost) => {
+      const groupOptions = [...new Set(hosts.map((h) => h.group_name?.trim() ?? "").filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh"));
+      const targetParts = splitSshTarget(host?.target ?? "");
+      const vals = await ask({
+        title: host ? tr("hosts.editTitle") : tr("hosts.addTitle"),
+        subtitle: host ? tr("hosts.formSubtitleEdit") : tr("hosts.formSubtitleNew"),
+        okText: tr("hosts.save"),
+        fields: [
+          { label: tr("hosts.fieldLabel"), initial: host?.label ?? "" },
+          { label: tr("hosts.fieldHost"), initial: targetParts.host, placeholder: tr("hosts.hostPlaceholder") },
+          {
+            label: tr("hosts.fieldPort"),
+            initial: host?.port?.toString() ?? "",
+            placeholder: tr("hosts.portPlaceholder"),
+          },
+          { label: tr("hosts.fieldUser"), initial: targetParts.user, placeholder: tr("hosts.userPlaceholder") },
+          {
+            label: tr("hosts.fieldIdentity"),
+            initial: host?.identity_file ?? "",
+            placeholder: tr("hosts.identityPlaceholder"),
+          },
+          { label: tr("hosts.fieldGroup"), initial: host?.group_name ?? "", suggestions: groupOptions },
+        ],
+      });
+      if (!vals) return;
+      const [label, hostname, portText, user, identity, group] = vals.map((v) => v.trim());
+      if (user && /[\s@]/.test(user)) {
+        showError(tr("hosts.invalidUser"));
+        return;
+      }
+      if (!hostname || /[\s@]/.test(hostname)) {
+        showError(tr("hosts.invalidHost"));
+        return;
+      }
+      const target = joinSshTarget(user, hostname);
+      const port = portText ? Number(portText) : null;
+      if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+        showError(tr("hosts.invalidPort"));
+        return;
+      }
+      try {
+        const saved = await sshHostSave({
+          id: host?.id ?? null,
+          label,
+          target,
+          port,
+          identity_file: identity || null,
+          group_name: group || null,
+        });
+        await refreshHosts();
+        showToast(tr(host ? "hosts.saved" : "hosts.added", { label: saved.label }), "success");
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [ask, tr, refreshHosts, showError, showToast, hosts],
+  );
+
+  const handleImportWindterm = useCallback(async () => {
+    showToast(tr("hosts.importing"), "info", 2500);
+    try {
+      const res = await sshImportWindterm();
+      await refreshHosts();
+      if (res.imported === 0) {
+        showToast(tr("hosts.importNone", { skipped: res.skipped }), "info", 5000);
+      } else if (res.proxy > 0) {
+        showToast(tr("hosts.importedWithProxy", { n: res.imported, skipped: res.skipped, proxy: res.proxy }), "warning", 8000);
+      } else {
+        showToast(tr("hosts.imported", { n: res.imported, skipped: res.skipped }), "success", 5000);
+      }
+    } catch (e) {
+      showError(String(e));
+    }
+  }, [refreshHosts, showError, showToast, tr]);
+
+  const handleDeleteHost = useCallback(
+    async (host: SshHost) => {
+      const active = (termTbRef.current?.sessions ?? []).some(
+        (session) => session.kind === "ssh" && session.hostId === host.id && !session.disconnected,
+      );
+      if (active) {
+        showError(tr("hosts.removeBusy"));
+        return;
+      }
+      if (!(await askConfirm(tr("hosts.removeConfirm", { name: host.label })))) return;
+      try {
+        await sshHostRemove(host.id);
+        sshPasswordsRef.current.delete(host.id);
+        delete hostHomesRef.current[host.id];
+        if (remoteHostId === host.id) setRemoteHostId(null);
+        setRemoteSyncRequest((prev) => (prev?.hostId === host.id ? null : prev));
+        try {
+          await secretDelete(sshPasswordSecretKey(host.id));
+        } catch (e) {
+          showError(String(e));
+        }
+        await refreshHosts();
+        showToast(tr("hosts.removed", { label: host.label }), "success");
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [askConfirm, tr, refreshHosts, showError, showToast, remoteHostId],
+  );
+
+  const handleReorderHosts = useCallback(
+    async (ids: number[]) => {
+      try {
+        await sshHostsReorder(ids);
+        await refreshHosts();
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [refreshHosts, showError],
+  );
+
+  /// 连接 = 打开底部终端 + 新开 SSH 会话 + 自动打开右侧远程文件栏。
+  /// 左侧保持主机库，不切走本地「文件浏览」（想对照本地文件就点左侧那个入口）。
+  /// 第一次连接没有已存密码时先弹一次 QuickInput；可勾选永久保存，否则只留在本次运行内存里。
+  const handleConnectHost = useCallback(async (host: SshHost) => {
+    if (connectingHostsRef.current.has(host.id)) return;
+    connectingHostsRef.current.add(host.id);
+    try {
+      const passwordKey = sshPasswordSecretKey(host.id);
+      let password = sshPasswordsRef.current.get(host.id);
+      if (password === undefined) {
+        try {
+          const saved = await secretGet(passwordKey);
+          if (saved) password = saved;
+        } catch (e) {
+          showError(String(e));
+        }
+      }
+      if (password === undefined) {
+        const vals = await ask({
+          title: tr("hosts.passwordTitle", { label: host.label, target: host.target }),
+          subtitle: tr("hosts.passwordSubtitle"),
+          okText: tr("hosts.connect"),
+          fields: [
+            { label: tr("hosts.passwordField"), placeholder: tr("hosts.passwordPlaceholder"), password: true, initial: "" },
+            { label: tr("hosts.savePassword"), checkbox: { initial: true } },
+          ],
+        });
+        if (!vals) return;
+        password = vals[0] ?? "";
+        if (password && vals[1] === "1") {
+          try {
+            await secretSet(passwordKey, password);
+          } catch (e) {
+            showError(String(e));
+          }
+        }
+      }
+      sshPasswordsRef.current.set(host.id, password);
+      setRemoteHostId(host.id);
+      setRemotePaneOpen(true);
+      setPanelCollapsed(false);
+      setPanelTab("terminal");
+      setSshSignal((prev) => ({ hostId: host.id, label: host.label, n: (prev?.n ?? 0) + 1 }));
+      void sshHostTouch(host.id).catch(() => {});
+    } finally {
+      connectingHostsRef.current.delete(host.id);
+    }
+  }, [ask, tr, showError]);
+
+  const handleGetSshPassword = useCallback((hostId: number) => sshPasswordsRef.current.get(hostId) ?? null, []);
+  const handleSshAuthFailed = useCallback((hostId: number) => {
+    sshPasswordsRef.current.delete(hostId);
+    void secretDelete(sshPasswordSecretKey(hostId)).catch(() => {});
+    showToast(tr("hosts.passwordFailed"), "warning", 6000);
+  }, [showToast, tr]);
+
+  // ===== 传输：上传/下载（后端按 chunk 发 sftp://progress，完成后 sftp://done） =====
+  const startTransfer = useCallback(
+    (direction: "upload" | "download", hostId: number, hostLabel: string, remotePath: string, localPath: string, name: string) => {
+      const id = ++transferIdRef.current;
+      setTransfers((prev) => [
+        ...prev,
+        { id, direction, hostId, hostLabel, name, localPath, remotePath, done: 0, total: 0, status: "running", startedAt: Date.now() },
+      ]);
+      // 传输区现在在右侧远程栏里：开始任务时把它展开并切到目标主机，不抢底部终端面板。
+      setRemoteHostId(hostId);
+      setRemotePaneOpen(true);
+      showToast(tr("transfer.started", { name }), "info", 2500);
+      const request = direction === "download"
+        ? sftpDownload(id, hostId, remotePath, localPath)
+        : sftpUpload(id, hostId, localPath, remotePath);
+      void request.catch((e) => {
+        setTransfers((prev) => prev.map((t) => (t.id === id ? { ...t, status: "failed", reason: String(e) } : t)));
+        showError(String(e));
+      });
+    },
+    [showError, showToast, tr],
+  );
+
+  const handleDownloadRemote = useCallback(
+    async (host: SshHost, remotePath: string) => {
+      const name = remoteBaseName(remotePath);
+      try {
+        const localPath = await save({ title: tr("transfer.saveTitle"), defaultPath: name });
+        if (typeof localPath !== "string" || !localPath) return;
+        startTransfer("download", host.id, host.label, remotePath, localPath, name);
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [startTransfer, showError, tr],
+  );
+
+  /// 文件选择器与拖入上传共用的入口：只上传普通文件；文件夹递归上传还没做，明确提示而不是静默失败。
+  const handleUploadPaths = useCallback(
+    async (host: SshHost, dirPath: string, paths: string[]) => {
+      const files: string[] = [];
+      for (const p of paths) {
+        try {
+          const kind = await pathType(p);
+          if (kind === "file") {
+            files.push(p);
+          } else if (kind === "dir") {
+            showToast(tr("transfer.dropFolderSkipped", { name: p.split("/").pop() || p }), "warning", 3500);
+          }
+        } catch (e) {
+          showError(String(e));
+        }
+      }
+      for (const localPath of files) {
+        const name = localPath.split("/").pop() || localPath;
+        startTransfer("upload", host.id, host.label, remoteJoin(dirPath, name), localPath, name);
+      }
+    },
+    [pathType, startTransfer, showError, showToast, tr],
+  );
+
+  const handleUploadRemote = useCallback(
+    async (host: SshHost, dirPath: string) => {
+      try {
+        const picked = await open({ multiple: true, title: tr("transfer.uploadTitle") });
+        const paths: string[] = Array.isArray(picked) ? picked : picked ? [picked] : [];
+        await handleUploadPaths(host, dirPath, paths);
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [handleUploadPaths, showError, tr],
+  );
+
+  const handleCancelTransfer = useCallback((id: number) => {
+    void transferCancel(id).catch((e) => showError(String(e)));
+  }, [showError]);
+
+  const handleRetryTransfer = useCallback((item: TransferItem) => {
+    startTransfer(item.direction, item.hostId, item.hostLabel, item.remotePath, item.localPath, item.name);
+  }, [startTransfer]);
+
+  const handleClearFinishedTransfers = useCallback(() => {
+    setTransfers((prev) => prev.filter((t) => t.status !== "done" && t.status !== "cancelled"));
+  }, []);
+
+  // 传输事件 → 更新列表与 tab 数量。事件先于命令 resolve 也可能到达，所以按前端分配的 id 匹配。
+  useEffect(() => {
+    const offProgress = subscribeEvent(() => listen<{ transferId: number; done: number; total: number }>("sftp://progress", (event) => {
+      const { transferId, done, total } = event.payload;
+      setTransfers((prev) =>
+        prev.map((t) => (t.id === transferId && t.status === "running" ? { ...t, done, total: total || t.total } : t)),
+      );
+    }));
+    const offDone = subscribeEvent(() => listen<{ transferId: number; ok: boolean; cancelled?: boolean; reason?: string | null }>("sftp://done", (event) => {
+      const { transferId, ok, cancelled, reason } = event.payload;
+      const item = transfersRef.current.find((t) => t.id === transferId);
+      const name = item?.name ?? "";
+      setTransfers((prev) =>
+        prev.map((t) => {
+          if (t.id !== transferId) return t;
+          if (ok) return { ...t, status: "done", done: t.total || t.done, reason: undefined };
+          if (cancelled) return { ...t, status: "cancelled", reason: undefined };
+          return { ...t, status: "failed", reason: reason ?? undefined };
+        }),
+      );
+      if (ok) {
+        if (item?.direction === "upload") setRemoteRefreshSignal((n) => n + 1);
+        showToast(tr("transfer.finished", { name }), "success");
+      } else if (cancelled) {
+        showToast(tr("transfer.cancelledToast", { name }), "info");
+      } else {
+        showError(`${tr("transfer.failedToast", { name })}${reason ? `：${reason}` : ""}`);
+      }
+    }));
+    return () => {
+      offProgress();
+      offDone();
+    };
+  }, [showToast, showError, tr]);
+
+  // ===== 远端编辑：打开/新建/重命名/删除走 SFTP；本地文件浏览逻辑不参与 =====
+  const handleOpenRemoteFile = useCallback(
+    async (host: SshHost, remotePath: string) => {
+      const tabId = remoteTabId(host.id, remotePath);
+      const existing = tabsRef.current.find((t) => t.tabId === tabId);
+      if (existing) {
+        setActiveTabId(tabId);
+        if (viewRef.current === "projects") {
+          setView("hosts");
+          setSidebarOpen(true);
+        }
+        return;
+      }
+      if (openingRemoteRef.current.has(tabId)) return;
+      openingRemoteRef.current.add(tabId);
+      try {
+        const text = await sftpReadText(host.id, remotePath);
+        const name = remoteBaseName(remotePath);
+        setTabs((prev) =>
+          prev.some((t) => t.tabId === tabId)
+            ? prev
+            : [
+                ...prev,
+                {
+                  kind: "file",
+                  tabId,
+                  name,
+                  path: remotePath,
+                  content: text.content,
+                  binary: false,
+                  dirty: false,
+                  reloadToken: 0,
+                  gitVersion: 0,
+                  diskStamp: text.stamp,
+                  externalModified: false,
+                  remote: { hostId: host.id, hostLabel: host.label },
+                },
+              ],
+        );
+        setActiveTabId(tabId);
+        if (viewRef.current === "projects") {
+          setView("hosts");
+          setSidebarOpen(true);
+        }
+      } catch (e) {
+        showError(String(e));
+      } finally {
+        openingRemoteRef.current.delete(tabId);
+      }
+    },
+    [showError],
+  );
+
+  const handleNewRemoteFile = useCallback(
+    async (host: SshHost, dirPath: string) => {
+      const vals = await ask({ title: tr("remote.newFilePrompt"), fields: [{}] });
+      if (!vals) return;
+      const name = vals[0]?.trim() ?? "";
+      if (!name || name.includes("/") || name === "." || name === "..") {
+        showError(tr("remote.invalidName"));
+        return;
+      }
+      const path = remoteJoin(dirPath, name);
+      try {
+        await sftpCreateFile(host.id, path);
+        setRemoteRefreshSignal((n) => n + 1);
+        void handleOpenRemoteFile(host, path);
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [ask, tr, showError, handleOpenRemoteFile],
+  );
+
+  const handleNewRemoteFolder = useCallback(
+    async (host: SshHost, dirPath: string) => {
+      const vals = await ask({ title: tr("remote.newFolderPrompt"), fields: [{}] });
+      if (!vals) return;
+      const name = vals[0]?.trim() ?? "";
+      if (!name || name.includes("/") || name === "." || name === "..") {
+        showError(tr("remote.invalidName"));
+        return;
+      }
+      try {
+        await sftpMkdir(host.id, remoteJoin(dirPath, name));
+        setRemoteRefreshSignal((n) => n + 1);
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [ask, tr, showError],
+  );
+
+  const handleRenameRemote = useCallback(
+    async (host: SshHost, path: string, oldName: string) => {
+      const vals = await ask({ title: tr("remote.renamePrompt"), fields: [{ initial: oldName }] });
+      if (!vals) return;
+      const name = vals[0]?.trim() ?? "";
+      if (!name || name.includes("/") || name === "." || name === "..") {
+        showError(tr("remote.invalidName"));
+        return;
+      }
+      const parent = remoteParent(path) ?? "/";
+      try {
+        await sftpRename(host.id, path, remoteJoin(parent, name));
+        setRemoteRefreshSignal((n) => n + 1);
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [ask, tr, showError],
+  );
+
+  const handleDeleteRemote = useCallback(
+    async (host: SshHost, path: string, name: string) => {
+      if (!(await askConfirm(tr("remote.deleteConfirm", { name })))) return;
+      try {
+        await sftpDelete(host.id, path);
+        setRemoteRefreshSignal((n) => n + 1);
+      } catch (e) {
+        showError(String(e));
+      }
+    },
+    [askConfirm, tr, showError],
+  );
+
+  const handleSendCwd = useCallback((hostId: number, path: string) => {
+    const session = (termTbRef.current?.sessions ?? []).find(
+      (s) => s.kind === "ssh" && s.hostId === hostId && !s.disconnected,
+    );
+    if (!session) {
+      showError(tr("remote.noTerminalForHost"));
+      return;
+    }
+    void terminalInput(session.id, remoteCdCommand(path)).catch((e) => showError(String(e)));
+    setPanelCollapsed(false);
+    setPanelTab("terminal");
+  }, [showError, tr]);
+
+  /// 只有「当前聚焦的终端会话」的 cwd 才驱动右侧栏：切会话 → 右栏跟着显示该会话的目录。
+  const focusRemoteOnSessionCwd = useCallback((sessionId: number, hostId: number, path: string, fromUserInput = false) => {
+    const active = termTbRef.current?.activeId ?? null;
+    // 键盘输入只可能进入聚焦的终端会话：来自输入侧的 cd 不需要等 onToolbar 的 activeId 再同步
+    // （onToolbar 是 effect 异步回来的，刚切会话/刚建会话时它可能还停在旧值或 null）。
+    if (!fromUserInput && active !== null && active !== sessionId) return;
+    setRemoteHostId(hostId);
+    // 每次都递增 n：终端再报同一个目录也要能让用户手动浏览后的右栏回到该目录；
+    // 真正已在同一目录时由 RemoteFilesPane 的 path === rootPath 短路，不会重复 sftp_list。
+    setRemoteSyncRequest({ hostId, path, n: ++syncSeqRef.current });
+  }, []);
+
+  /// OSC 7/9;9 是权威 cwd：记录在会话 id 上（同一主机多个会话各自独立）。
+  const handleTerminalCwd = useCallback((sessionId: number, hostId: number, path: string) => {
+    sessionCwdsRef.current.set(sessionId, path);
+    focusRemoteOnSessionCwd(sessionId, hostId, path);
+  }, [focusRemoteOnSessionCwd]);
+
+  /// 无 shell integration 的兜底：把输入的纯 `cd` 参数按该会话的当前 cwd 解析成绝对路径。
+  /// 拿不准的（cd -、变量、管道）返回 null → 不动，等真实的 OSC 7 或用户手动同步。
+  const handleHostCdArg = useCallback((sessionId: number, hostId: number, arg: string) => {
+    const current = sessionCwdsRef.current.get(sessionId) ?? hostHomesRef.current[hostId] ?? null;
+    const next = resolveCdPath(current, arg, hostHomesRef.current[hostId] ?? null);
+    if (!next) return;
+    void logAdd("info", "ssh", `cwd（cd 输入）：${arg || "~"} → ${next}（会话 #${sessionId}）`);
+    sessionCwdsRef.current.set(sessionId, next);
+    focusRemoteOnSessionCwd(sessionId, hostId, next, true);
+  }, [focusRemoteOnSessionCwd]);
+
+  /// 右侧栏首次读到 home 时记下来：新会话起点的默认 cwd（登录 shell 默认在 home）。
+  const handleHostHome = useCallback((hostId: number, home: string) => {
+    hostHomesRef.current[hostId] = home;
+    for (const session of termTbRef.current?.sessions ?? []) {
+      if (session.kind === "ssh" && session.hostId === hostId && !sessionCwdsRef.current.has(session.id)) {
+        sessionCwdsRef.current.set(session.id, home);
+      }
+    }
+    // 不在这里重发 focusRemoteOnSessionCwd：sftpHome 可能在用户手动导航后才返回，
+    // 再发一次同步会把右栏拉回 home。新会话的 cwd 由 activeSshHost effect 负责。
+  }, []);
+
+  /// 右栏根目录同步给 App：拖入文件时按它决定上传目标。
+  const handleRemoteRootChange = useCallback((hostId: number | null, path: string | null) => {
+    remoteRootRef.current = hostId != null && path ? { hostId, path } : null;
+  }, []);
+
+  // 切换终端会话（chip / 聚焦格 / SSH 新会话）：右栏切到同一主机、同一会话的 cwd。
+  // 当前聚焦的不是可用 SSH 会话（本地终端 / 已断开 / 没有会话）时清空 remoteHostId，
+  // 让右栏退出旧主机并停止继续发 SFTP 请求——关闭 SSH 会话后不能还挂着旧远程文件。
+  const activeSshHost = termTb ? activeSshHostId(termTb.sessions, termTb.activeId) : null;
+  useEffect(() => {
+    if (activeSshHost == null) {
+      setRemoteHostId(null);
+      setRemoteSyncRequest(null);
+      return;
+    }
+    const active = termTb?.sessions.find((s) => s.id === termTb.activeId);
+    if (!active) return;
+    setRemoteHostId(activeSshHost);
+    const cwd = sessionCwdsRef.current.get(active.id) ?? hostHomesRef.current[activeSshHost];
+    if (!cwd) return;
+    if (!sessionCwdsRef.current.has(active.id)) sessionCwdsRef.current.set(active.id, cwd);
+    setRemoteSyncRequest({ hostId: activeSshHost, path: cwd, n: ++syncSeqRef.current });
+  }, [termTb?.activeId, activeSshHost]);
+
+  // 关掉的终端会话别把 cwd 映射留在内存里。
+  useEffect(() => {
+    const ids = new Set((termTb?.sessions ?? []).map((s) => s.id));
+    for (const id of sessionCwdsRef.current.keys()) {
+      if (!ids.has(id)) sessionCwdsRef.current.delete(id);
+    }
+  }, [termTb?.sessions]);
+
+  /// 手动同步：shell 没配置 OSC 7 时，向同一台主机的 SSH 终端发一条 printf 让它报一次当前目录。
+  const handleSyncFromTerminal = useCallback((hostId: number) => {
+    const session = (termTbRef.current?.sessions ?? []).find(
+      (s) => s.kind === "ssh" && s.hostId === hostId && !s.disconnected,
+    );
+    if (!session) {
+      showError(tr("remote.noTerminalForHost"));
+      return;
+    }
+    void terminalInput(session.id, remoteEmitCwdCommand()).catch((e) => showError(String(e)));
+  }, [showError, tr]);
 
   /// 把一个项目的 git 信息合并进项目列表：字段无变化时保留原对象身份，
   /// GitPanel/StatusBar 等 memo 子组件才能跳过重渲染。refreshBadge 与
@@ -531,8 +1167,16 @@ export default function App() {
     [bumpTree, refreshBadge, ensureRepos],
   );
 
-  /// 侧栏导航：切换视图（侧栏折叠时自动展开）
-  const handleViewChange = useCallback((v: View) => navigateTo(v), [navigateTo]);
+  /// 侧栏导航：点当前视图的图标收起内容面板（VS Code 行为）；切别的视图/折叠时自动展开。
+  const handleViewChange = useCallback((v: View) => {
+    if (v === view && sidebarOpen) {
+      sidebarOpenRef.current = false;
+      setSidebarOpen(false);
+      void setSetting("sidebar_collapsed", "1");
+      return;
+    }
+    navigateTo(v);
+  }, [view, sidebarOpen, navigateTo]);
 
   /// 更新设置：合并状态 + 逐项持久化（AI Key 走 ~/.ark/config.json，其余走 settings 表）。
   /// 文本输入类设置（AI Key/URL/模型）防抖 400ms 再落盘：避免逐击键写库/写文件
@@ -693,7 +1337,7 @@ export default function App() {
     const proj = selectedRef.current;
     if (!proj || sources.length === 0) return;
     const hit = (path: string) => sources.some((src) => isUnder(path, src));
-    const dirty = tabsRef.current.find((t) => t.kind === "file" && t.dirty && hit(t.path));
+    const dirty = tabsRef.current.find((t) => t.kind === "file" && !t.remote && t.dirty && hit(t.path));
     if (dirty) {
       showToast(tr("tree.dragDirty", { name: dirty.name }), "warning", 5000);
       return;
@@ -753,7 +1397,7 @@ export default function App() {
    */
   const renameTo = useCallback(async (node: TreeNode, name: string) => {
     if (name === node.name) return;
-    const dirty = tabsRef.current.find((t) => t.kind === "file" && t.dirty && isUnder(t.path, node.path));
+    const dirty = tabsRef.current.find((t) => t.kind === "file" && !t.remote && t.dirty && isUnder(t.path, node.path));
     if (dirty) {
       showToast(tr("tree.dragDirty", { name: dirty.name }), "warning", 5000);
       throw new Error(tr("tree.dragDirty", { name: dirty.name }));
@@ -863,7 +1507,7 @@ export default function App() {
       try {
         const [
           list, theme, lang, poll, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed,
-          sidebarWidth, panelHeight, aiBaseUrl, aiModel, treeSortRaw, treeHiddenRaw, keyFromFile, keyFromDb,
+          sidebarWidth, panelHeight, remotePaneWidth, remoteTransferHeight, aiBaseUrl, aiModel, treeSortRaw, treeHiddenRaw, keyFromFile, keyFromDb,
         ] = await Promise.all([
             listProjects(),
             getSetting("theme"),
@@ -877,6 +1521,8 @@ export default function App() {
             getSetting("sidebar_collapsed"),
             getSetting("sidebar_width"),
             getSetting("panel_height"),
+            getSetting("remote_pane_width"),
+            getSetting("remote_transfer_height"),
             getSetting("ai_base_url"),
             getSetting("ai_model"),
             getSetting("tree_sort"),
@@ -918,6 +1564,11 @@ export default function App() {
         if (Number.isFinite(sw) && sw >= SIDEBAR_MIN) next.sidebarWidth = clampSidebarWidth(sw);
         const ph = Number(panelHeight);
         if (Number.isFinite(ph) && ph >= PANEL_MIN_H && ph <= PANEL_MAX_H) next.panelHeight = ph;
+        // 写+读成对：只写不读会让下次启动悄悄回默认宽度；越界值统一夹回合法范围
+        const rpw = Number(remotePaneWidth);
+        if (Number.isFinite(rpw) && rpw > 0) next.remotePaneWidth = clampRemotePaneWidth(rpw, window.innerWidth, next.sidebarWidth);
+        const rth = Number(remoteTransferHeight);
+        if (Number.isFinite(rth) && rth > 0) next.remoteTransferHeight = clampRemoteTransferHeight(rth, window.innerHeight);
         if (typeof aiBaseUrl === "string" && aiBaseUrl.trim()) next.aiBaseUrl = aiBaseUrl;
         if (typeof aiApiKey === "string") next.aiApiKey = aiApiKey;
         if (typeof aiModel === "string" && aiModel.trim()) next.aiModel = aiModel;
@@ -939,11 +1590,15 @@ export default function App() {
         const initialInspectedProject = inspectedProject ?? savedProject ?? list[0] ?? null;
         setSelectedId(initialInspectedProject?.id ?? null);
         setActiveProjectId(savedProject?.id ?? null);
-        const restoredView = savedProject && saved && ["projects", "explorer", "git"].includes(saved.view)
+        const restoredView = saved && (saved.view === "hosts" || (savedProject && ["projects", "explorer", "git"].includes(saved.view)))
           ? saved.view
           : "projects";
         setView(restoredView);
-        if (saved?.panelTab === "terminal" || saved?.panelTab === "log" || saved?.panelTab === "search") {
+        if (
+          saved?.panelTab === "terminal" ||
+          saved?.panelTab === "log" ||
+          saved?.panelTab === "search"
+        ) {
           setPanelTab(saved.panelTab);
         }
         if (typeof saved?.panelCollapsed === "boolean") setPanelCollapsed(saved.panelCollapsed);
@@ -983,7 +1638,7 @@ export default function App() {
           ? savedActive ?? null
           : restoredTabs.length > 0 ? restoredTabs[restoredTabs.length - 1].tabId : null);
 
-        if (savedProject && restoredView !== "projects") {
+        if (savedProject && restoredView !== "projects" && restoredView !== "hosts") {
           void watchProject(savedProject.path);
           void ensureRepos(savedProject.path);
           if (restoredView === "explorer") void import("./tsProject").then((m) => m.indexProject(savedProject.path));
@@ -1005,8 +1660,9 @@ export default function App() {
         projectPath: selected?.path ?? null,
         inspectedProjectPath: inspectedProject?.path ?? null,
         view,
-        filePaths: tabs.filter((tab) => tab.kind === "file").map((tab) => tab.path).slice(-20),
-        activeFilePath: activeTab?.kind === "file" ? activeTab.path : null,
+        // 远端标签不恢复：下次启动没有连接，恢复成本地路径会误开本地同名文件。
+        filePaths: tabs.filter((tab) => tab.kind === "file" && !tab.remote).map((tab) => tab.path).slice(-20),
+        activeFilePath: activeTab?.kind === "file" && !activeTab.remote ? activeTab.path : null,
         panelTab,
         panelCollapsed,
       };
@@ -1068,9 +1724,12 @@ export default function App() {
   const disk = useMemo(
     () =>
       createDiskRevalidator<Tab, FileTab>({
-        getTabs: () => tabsRef.current,
+        // 过滤掉 remote：disk-sync 的 findTab 按 path 取第一个 file 标签，远端同名路径
+        // 若排在本地标签前面会让本地巡检拿不到可同步标签而静默跳过。
+        getTabs: () => tabsRef.current.filter((t) => t.kind !== "file" || !t.remote),
         updateTabs: (updater) => setTabs((prev) => updater(prev)),
-        asFile: (tab) => (tab.kind === "file" ? tab : null),
+        // 远端标签不归本地 disk-sync 管（否则会拿远程路径去 fileStamp/readFile 本地磁盘）
+        asFile: (tab) => (tab.kind === "file" && !tab.remote ? tab : null),
         readStamp: fileStamp,
         readContent: readFile,
         isPreview: previewKind,
@@ -1081,7 +1740,7 @@ export default function App() {
 
   // 标签激活即巡检：切到一个放了很久的后台标签时必须看到磁盘上的最新内容
   useEffect(() => {
-    if (!activeTab || activeTab.kind !== "file") return;
+    if (!activeTab || activeTab.kind !== "file" || activeTab.remote) return;
     void disk.revalidate(activeTab.path);
   }, [activeTabId, activeTab?.path, disk]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1090,7 +1749,7 @@ export default function App() {
     const un = getCurrentWindow().onFocusChanged(({ payload }) => {
       if (!payload) return;
       const tab = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
-      if (tab && tab.kind === "file") void disk.revalidate(tab.path);
+      if (tab && tab.kind === "file" && !tab.remote) void disk.revalidate(tab.path);
     });
     return () => {
       void un.then((f) => f());
@@ -1265,7 +1924,7 @@ export default function App() {
     // 默认文件编辑器行为：项目总览视图下打开外部文件（拖放/搜索等）时
     // 切到文件浏览视图，让编辑器可见；无需先进入项目
     if (viewRef.current === "projects") navigateTo("explorer");
-    const existing = tabsRef.current.find((t) => t.kind === "file" && t.path === node.path);
+    const existing = tabsRef.current.find((t) => t.kind === "file" && !t.remote && t.path === node.path);
     if (existing) {
       const saved = cursorByTab.current.get(existing.tabId) ?? { line: 1, col: 1 };
       activateEditorLocation({
@@ -1363,6 +2022,34 @@ export default function App() {
     [pathType, addProject, refreshProjects, openProject, handleOpenFile, showError],
   );
 
+  /// 用窗口内 CSS 坐标命中「远程文件区」或「终端格」：OS 拖入的文件按落点决定上传目标，而不是一律打开到编辑器。
+  const resolveDropTargetAt = useCallback((x: number, y: number): DropUploadTarget | null => {
+    return resolveDropUploadTarget(document.elementFromPoint(x, y), {
+      remoteRoot: remoteRootRef.current,
+      terminalCwd: (sessionId) => {
+        const session = termTbRef.current?.sessions.find((item) => item.id === sessionId);
+        if (session?.kind !== "ssh" || session.hostId == null) return null;
+        const path = sessionCwdsRef.current.get(sessionId) ?? hostHomesRef.current[session.hostId];
+        return path ? { hostId: session.hostId, path } : null;
+      },
+    });
+  }, []);
+
+  const handleRemoteDrop = useCallback(async (paths: string[], target: DropUploadTarget) => {
+    const host = hostsRef.current.find((item) => item.id === target.hostId);
+    if (!host) {
+      showError(tr("transfer.uploadHostMissing"));
+      return;
+    }
+    setRemoteHostId(target.hostId);
+    setRemotePaneOpen(true);
+    if (target.kind === "terminal") {
+      // 右侧栏跟到终端当前目录；上传完成后也能看到落点目录。
+      setRemoteSyncRequest({ hostId: target.hostId, path: target.path, n: ++syncSeqRef.current });
+    }
+    await handleUploadPaths(host, target.path, paths);
+  }, [handleUploadPaths, showError, tr]);
+
   // 编辑器里点路径（import/相对链接）时打开它。包成 useCallback 而不是内联箭头：
   // EditorArea 收的是 props 引用，每次 App 重渲染都换新函数会让它的 memo 失效
   const handleOpenPathInline = useCallback(
@@ -1373,22 +2060,32 @@ export default function App() {
     [handleOpenFile],
   );
 
-  // 监听从 Finder 拖入文件/文件夹：enter 显示提示层，drop 触发打开
+  // 监听从 Finder 拖入文件/文件夹：enter 显示提示层，drop 时按落点决定——
+  // 落在远程文件区/SSH 终端 = 上传到当前目录；其余位置仍是原来的「打开/加项目」。
   useEffect(() => {
     return subscribeEvent(() =>
       getCurrentWebview().onDragDropEvent((event) => {
         const p = event.payload;
-        if (p.type === "enter") {
-          setDropActive(true);
-        } else if (p.type === "drop") {
+        if (p.type === "leave") {
           setDropActive(false);
-          void handleDrop(p.paths);
-        } else if (p.type === "leave") {
-          setDropActive(false);
+          setDropTarget(null);
+          return;
         }
+        // Tauri 的拖放坐标是物理像素；elementFromPoint 用 CSS 像素。
+        const scale = window.devicePixelRatio || 1;
+        const target = resolveDropTargetAt(p.position.x / scale, p.position.y / scale);
+        if (p.type === "enter" || p.type === "over") {
+          setDropActive(true);
+          setDropTarget((prev) => (sameDropTarget(prev, target) ? prev : target));
+          return;
+        }
+        setDropActive(false);
+        setDropTarget(null);
+        if (target) void handleRemoteDrop(p.paths, target);
+        else void handleDrop(p.paths);
       }),
     );
-  }, [handleDrop]);
+  }, [handleDrop, handleRemoteDrop, resolveDropTargetAt]);
 
   // Finder「打开方式」/ Dock 图标打开：后端 RunEvent::Opened 转发（冷启动排队补发），
   // 行为与拖放一致（文件开 tab / 文件夹加为项目并进入）。
@@ -1416,6 +2113,11 @@ export default function App() {
   /** 用户点击编辑器顶部 Tab：切换编辑器，并明确请求文件树定位到对应文件。 */
   const handleSelectEditorTab = useCallback((tabId: string) => {
     const tab = tabsRef.current.find((item) => item.tabId === tabId);
+    // 远端标签不存在本地文件树里：只切标签，不触发 reveal（否则拿远程路径展开本地树）
+    if (tab && tab.kind === "file" && tab.remote) {
+      setActiveTabId(tabId);
+      return;
+    }
     if (tab && (tab.kind === "file" || tab.kind === "diff")) {
       const saved = cursorByTab.current.get(tab.tabId) ?? { line: 1, col: 1 };
       activateEditorLocation({ tabId: tab.tabId, path: tab.path, line: saved.line, column: saved.col });
@@ -1489,6 +2191,14 @@ export default function App() {
     if (editable) return; // 文本粘贴已由原生 paste: 处理
     setPasteSignal((s) => s + 1);
   }, []);
+
+  // 侧栏「项目外文件」分组的一键全关。tabId 就是文件路径（见 handleOpenPathInline
+  // 里的 `tabId: path`），所以直接拿 path 当 id 交给批量关闭；脏标签由
+  // handleCloseTabs 只问一次，不会连弹 N 个确认
+  const handleCloseAllExternal = useCallback(
+    () => void handleCloseTabs(externalFiles.map((f) => f.path)),
+    [handleCloseTabs, externalFiles],
+  );
 
   // ⌘A 不能依赖 WKWebView 的原生 selectAll: 转发：Monaco/xterm 都使用
   // 隐藏 textarea，AppKit 会“命中菜单但没有选中模型”。按焦点显式分发。
@@ -1733,7 +2443,7 @@ export default function App() {
       // .gitignore 本身也是个文件：同步已打开标签，避免它显示成旧内容
       setTabs((prev) =>
         prev.map((t) =>
-          t.kind === "file" && t.path === ignorePath ? { ...t, content: next, diskStamp: stamp.stamp } : t,
+          t.kind === "file" && !t.remote && t.path === ignorePath ? { ...t, content: next, diskStamp: stamp.stamp } : t,
         ),
       );
       await afterFsChange();
@@ -1747,6 +2457,23 @@ export default function App() {
   const handleSave = useCallback(async (tabId: string, content: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
     if (!tab || !tab.dirty || tab.kind !== "file") return;
+    if (tab.remote) {
+      // 远端标签：绝不能落到 writeFile(local path)。带 stamp 防覆盖远程刚被别的程序改掉的文件。
+      try {
+        const stamp = await sftpWriteText(tab.remote.hostId, tab.path, content, tab.diskStamp || null);
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.kind === "file" && t.tabId === tabId
+              ? { ...t, dirty: false, content, diskStamp: stamp, externalModified: false }
+              : t,
+          ),
+        );
+        showToast(tr("ed.saved", { name: tab.name }), "success");
+      } catch (e) {
+        showError(String(e));
+      }
+      return;
+    }
     // 保存期间挂上"勿巡检"标记：写盘同样会触发 watcher，否则回读到的可能是写前内容
     disk.beginSave(tab.path);
     try {
@@ -1808,7 +2535,7 @@ export default function App() {
   /// 外部修改横幅的「重新加载」：放弃标签里的未保存改动，读回磁盘版本
   const handleReloadExternal = useCallback(async () => {
     const tab = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
-    if (!tab || tab.kind !== "file") return;
+    if (!tab || tab.kind !== "file" || tab.remote) return;
     try {
       const fc = await readFile(tab.path);
       if (fc.binary) {
@@ -1841,7 +2568,7 @@ export default function App() {
   /// 会因为戳仍然对不上而再次重读并重新挂上标记，看起来像提示清不掉。
   const handleKeepExternal = useCallback(async () => {
     const tab = tabsRef.current.find((t) => t.tabId === activeTabIdRef.current);
-    if (!tab || tab.kind !== "file") return;
+    if (!tab || tab.kind !== "file" || tab.remote) return;
     try {
       const st = await fileStamp(tab.path);
       setTabs((prev) =>
@@ -1919,6 +2646,7 @@ export default function App() {
         run: () => navigateTo("git"),
       },
       { id: "view-projects", title: tr("cmd.viewProjects"), run: () => navigateTo("projects") },
+      { id: "view-hosts", title: tr("cmd.viewHosts"), run: () => navigateTo("hosts") },
       { id: "check-remotes", title: tr("cmd.checkRemotes"), run: () => void handleCheckRemotes() },
       {
         id: "close-all-tabs",
@@ -2006,7 +2734,11 @@ export default function App() {
   const togglePanel = useCallback(() => setPanelCollapsed((c) => !c), []);
   const openSettings = useCallback(() => setSettingsOpen(true), []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
-  const handleLastSessionClosed = useCallback(() => setPanelCollapsed(true), []);
+  const handleLastSessionClosed = useCallback(() => {
+    // 还有传输在跑时不要把底部面板收掉：传输 tab 的进度/失败信息就在里面，收掉会看起来像任务丢了
+    if (transfersRef.current.some((t) => t.status === "running")) return;
+    setPanelCollapsed(true);
+  }, []);
 
   // ===== 底部面板高度拖拽（顶部手柄）=====
   // 与侧栏同理：拖拽过程只写 DOM，松手才 updateSettings —— 每帧走 state 会重渲染整棵树 + 写库
@@ -2084,6 +2816,22 @@ export default function App() {
     };
   }, [selected, activeRepo, activeRepoGit]);
 
+  // ===== SSH 派生状态（只读现有 state，不写回、不触碰本地 FileTree） =====
+  const hostTerminalCounts = useMemo(() => {
+    const counts: Record<number, number> = {};
+    for (const session of termTb?.sessions ?? []) {
+      if (session.kind === "ssh" && session.hostId != null && !session.disconnected) {
+        counts[session.hostId] = (counts[session.hostId] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [termTb?.sessions]);
+
+  const remoteHost = useMemo(() => hosts.find((h) => h.id === remoteHostId) ?? null, [hosts, remoteHostId]);
+  const remotePaneShown = remotePaneOpen && remotePaneHasRoom(window.innerWidth, settings.sidebarWidth);
+  const remotePaneWidthNow = clampRemotePaneWidth(settings.remotePaneWidth, window.innerWidth, settings.sidebarWidth);
+  const remoteTransferHeightNow = clampRemoteTransferHeight(settings.remoteTransferHeight, window.innerHeight);
+
   return (
     <LangProvider lang={settings.language}>
     <div className="app">
@@ -2100,6 +2848,8 @@ export default function App() {
         onOpenFileAt={handleOpenFileAtLine}
         panelOpen={!panelCollapsed}
         onTogglePanel={togglePanel}
+        remoteOpen={remotePaneShown}
+        onToggleRemote={() => setRemotePaneOpen((open) => !open)}
       />
       <div className="main-row">
         <Sidebar
@@ -2109,10 +2859,21 @@ export default function App() {
           sidebarWidth={settings.sidebarWidth}
           onSidebarWidthChange={handleSidebarWidthChange}
           onViewChange={handleViewChange}
-          onToggleCollapse={toggleSidebar}
           onOpenSettings={openSettings}
         >
-          {view === "projects" || !selected ? (
+          {view === "hosts" ? (
+            <HostList
+              hosts={hosts}
+              loaded={hostsLoaded}
+              terminalCounts={hostTerminalCounts}
+              onConnect={handleConnectHost}
+              onAdd={() => void openHostForm()}
+              onImport={() => void handleImportWindterm()}
+              onEdit={(host) => void openHostForm(host)}
+              onDelete={(host) => void handleDeleteHost(host)}
+              onReorderHosts={handleReorderHosts}
+            />
+          ) : view === "projects" || !selected ? (
             <ProjectList
               projects={projects}
               selectedId={selectedId}
@@ -2124,21 +2885,7 @@ export default function App() {
               onAdd={handleAdd}
               onRemove={handleRemove}
             />
-          ) : view === "git" ? (
-            <GitPanel
-              project={gitProject}
-              repos={repos}
-              activeRepo={activeRepo?.root ?? ""}
-              onSwitchRepo={switchRepo}
-              onToast={showToast}
-              onGitChanged={handleGitChanged}
-              onOpenDiff={handleOpenDiff}
-              onOpenCommitFile={handleOpenCommitDiff}
-              fileActions={gitFileActions}
-              refreshSignal={gitPanelRefresh}
-              ask={ask}
-            />
-          ) : (
+          ) : view === "git" ? null : (
             <FileTree
               key={selected.id}
               refresh={treeRefresh}
@@ -2149,6 +2896,7 @@ export default function App() {
               revealRequest={treeRevealRequest}
               externalFiles={externalFiles}
               onCloseExternal={handleCloseTab}
+              onCloseAllExternal={handleCloseAllExternal}
               onOpenFile={handleOpenFile}
               onRefresh={afterFsChange}
               onMove={handleMove}
@@ -2165,10 +2913,29 @@ export default function App() {
               onToast={showToast}
             />
           )}
+          {/* GitPanel 始终挂载（只在切到 git 视图时显示）：切侧栏不重新加载、不丢提交草稿，
+              也避免 status 回来后 meta 行把提交框顶得跳一下。 */}
+          {selected && (
+            <div className="sidebar-pane" style={{ display: view === "git" ? undefined : "none" }}>
+              <GitPanel
+                project={gitProject}
+                repos={repos}
+                activeRepo={activeRepo?.root ?? ""}
+                onSwitchRepo={switchRepo}
+                onToast={showToast}
+                onGitChanged={handleGitChanged}
+                onOpenDiff={handleOpenDiff}
+                onOpenCommitFile={handleOpenCommitDiff}
+                fileActions={gitFileActions}
+                refreshSignal={gitPanelRefresh}
+                ask={ask}
+              />
+            </div>
+          )}
         </Sidebar>
         <div className={`main-col ${panelMaximized && !panelCollapsed ? "panel-max" : ""}`}>
           <div className="main-area">
-            {view === "projects" || (!selected && tabs.length === 0) ? (
+            {view === "projects" || (view !== "hosts" && !selected && tabs.length === 0) ? (
               <ProjectOverview
                 project={inspectedProject}
                 isActive={inspectedProject?.id === activeProjectId}
@@ -2185,7 +2952,7 @@ export default function App() {
                 <EditorArea
                   tabs={tabs}
                   activeTabId={activeTabId}
-                  externalModified={activeTab?.kind === "file" && activeTab.externalModified}
+                  externalModified={activeTab?.kind === "file" && !activeTab.remote && activeTab.externalModified}
                   onKeepExternal={keepExternalNoop}
                   theme={effectiveTheme}
                   fontSize={settings.fontSize}
@@ -2270,57 +3037,6 @@ export default function App() {
                         <path d="M4 6.5 8 10.5 12 6.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
                       </svg>
                     </button>
-                    {termTb.sessions.length > 0 && (
-                      <div className="term-chips">
-                        {termTb.sessions.map((s) => (
-                          <span
-                            key={s.id}
-                            className={`term-chip ${s.id === termTb.activeId ? "active" : ""}`}
-                            role="button"
-                            tabIndex={0}
-                            aria-pressed={s.id === termTb.activeId}
-                            title={s.dir}
-                            /* 拖到某个格子上：中间=移入该格，边缘=在那侧拆出新格。
-                               走 pointer 拖拽（HTML5 拖放在 macOS 的 Tauri 壳里到不了 DOM，
-                               还会触发原生「松开以打开」蒙层，见 terminal-drag.ts 顶部说明） */
-                            onMouseDown={(e) => {
-                              if (e.button === 0) termTb.startChipDrag(e, s.id);
-                            }}
-                            onClick={() => {
-                              if (termTb.dragJustEnded()) return;
-                              termTb.select(s.id);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                termTb.select(s.id);
-                              }
-                            }}
-                          >
-                            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                              <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor" strokeWidth="1.1" />
-                              <path d="M4.5 6 7 8.5 4.5 11M8 11h3.5" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round" />
-                            </svg>
-                            <span className="term-chip-name">{baseName(s.dir)}</span>
-                            <span
-                              className="term-chip-close"
-                              role="button"
-                              tabIndex={0}
-                              aria-label={tr("term.close")}
-                              title={tr("term.close")}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                termTb.kill(s.id);
-                              }}
-                            >
-                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-                                <path d="M6 6l12 12M18 6 6 18" />
-                              </svg>
-                            </span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
                     <button
                       className="panel-icon-btn"
                       title={tr("term.layout")}
@@ -2404,20 +3120,6 @@ export default function App() {
                       >
                         {tr("term.newInDir")}
                       </button>
-                      {termTb.sessions.length > 0 && <div className="gv-menu-sep" />}
-                      {termTb.sessions.map((s) => (
-                        <button
-                          key={s.id}
-                          className="gv-menu-item"
-                          onClick={() => {
-                            setTermMenu(null);
-                            termTb.select(s.id);
-                          }}
-                        >
-                          {s.id === termTb.activeId ? <CheckIcon /> : null}
-                          {baseName(s.dir)}
-                        </button>
-                      ))}
                     </div>
                   ) : termMenu === "layout" ? (
                     <div className="gv-menu panel-menu">
@@ -2504,6 +3206,11 @@ export default function App() {
                     <TerminalPane
                       defaultDir={selected?.path ?? null}
                       openSignal={terminalSignal}
+                      openSshSignal={sshSignal}
+                      onHostCwd={handleTerminalCwd}
+                      onHostCdArg={handleHostCdArg}
+                      getSshPassword={handleGetSshPassword}
+                      onSshAuthFailed={handleSshAuthFailed}
                       visible={panelTab === "terminal" && !panelCollapsed}
                       onToolbar={handleTermToolbar}
                       onLastSessionClosed={handleLastSessionClosed}
@@ -2525,6 +3232,39 @@ export default function App() {
             </div>
           </div>
         </div>
+        {remotePaneShown && (
+          <RemoteFilesPane
+            host={remoteHost}
+            width={remotePaneWidthNow}
+            sidebarWidth={settings.sidebarWidth}
+            onWidthChange={(width) => updateSettings({ remotePaneWidth: width })}
+            onManageHosts={() => navigateTo("hosts")}
+            onHide={() => setRemotePaneOpen(false)}
+            refreshSignal={remoteRefreshSignal}
+            onOpenRemote={handleOpenRemoteFile}
+            onDownload={handleDownloadRemote}
+            onUpload={handleUploadRemote}
+            onNewFile={handleNewRemoteFile}
+            onNewFolder={handleNewRemoteFolder}
+            onRename={handleRenameRemote}
+            onDelete={handleDeleteRemote}
+            onSendCd={handleSendCwd}
+            onSyncFromTerminal={handleSyncFromTerminal}
+            syncRequest={remoteSyncRequest}
+            onHomeKnown={handleHostHome}
+            onRootPathChange={handleRemoteRootChange}
+            transferPane={
+              <RemoteTransferDock
+                items={transfers}
+                height={remoteTransferHeightNow}
+                onHeightChange={(height) => updateSettings({ remoteTransferHeight: height })}
+                onCancel={handleCancelTransfer}
+                onRetry={handleRetryTransfer}
+                onClearFinished={handleClearFinishedTransfers}
+              />
+            }
+          />
+        )}
       </div>
       <StatusBar
         project={gitProject}
@@ -2548,8 +3288,12 @@ export default function App() {
             <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z" />
             </svg>
-            <div className="drop-overlay-title">{tr("drop.title")}</div>
-            <div className="drop-overlay-sub">{tr("drop.sub")}</div>
+            <div className="drop-overlay-title">
+              {dropTarget ? tr("drop.uploadTitle", { path: dropTarget.path }) : tr("drop.title")}
+            </div>
+            <div className="drop-overlay-sub">
+              {dropTarget ? tr("drop.uploadSub") : tr("drop.sub")}
+            </div>
           </div>
         </div>
       )}

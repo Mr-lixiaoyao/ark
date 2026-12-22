@@ -1,5 +1,6 @@
 mod ai;
 mod clipboard;
+mod connections;
 mod files;
 mod git;
 mod logger;
@@ -10,6 +11,8 @@ mod poller;
 mod projects;
 mod secrets;
 mod settings;
+mod sftp;
+mod ssh;
 mod storage;
 mod terminal;
 mod watcher;
@@ -37,6 +40,7 @@ static PENDING_OPEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub handle: AppHandle,
+    pub connections: connections::ConnectionRegistry,
     /// 已就绪（前端挂载完成）的窗口 label 集合。
     /// 按窗口跟踪而非全局布尔：否则新窗口前端未挂载时关窗会被
     /// prevent_close 卡死（全局标志已被主窗口置位，事件却无人监听）
@@ -76,9 +80,11 @@ pub fn run() {
             let conn = storage::init(&data_dir.join("ark.db"))?;
             let db = Arc::new(Mutex::new(conn));
             let handle = app.handle().clone();
+            let connections = connections::ConnectionRegistry::new(handle.clone());
             app.manage(AppState {
                 db: db.clone(),
                 handle: handle.clone(),
+                connections,
                 ui_ready: Mutex::new(std::collections::HashSet::new()),
                 clipboard: Mutex::new(None),
             });
@@ -362,7 +368,29 @@ pub fn run() {
             git::git_push_upstream_cmd,
             git::git_rename_branch_cmd,
             watcher::watch_project,
+            ssh::ssh_hosts_list,
+            ssh::ssh_host_save,
+            ssh::ssh_host_remove,
+            ssh::ssh_hosts_reorder,
+            ssh::ssh_host_touch,
+            ssh::ssh_resolve,
+            ssh::ssh_import_windterm,
+            connections::ssh_wait_online,
+            connections::sftp_hold,
+            connections::sftp_release,
+            sftp::sftp_home,
+            sftp::sftp_list,
+            sftp::sftp_read_text,
+            sftp::sftp_write_text,
+            sftp::sftp_mkdir,
+            sftp::sftp_create_file,
+            sftp::sftp_rename,
+            sftp::sftp_delete,
+            sftp::sftp_download,
+            sftp::sftp_upload,
+            sftp::transfer_cancel,
             terminal::terminal_open,
+            terminal::terminal_open_ssh,
             terminal::terminal_input,
             terminal::terminal_resize,
             terminal::terminal_close,
@@ -705,6 +733,10 @@ fn app_close(window: tauri::WebviewWindow) {
         if let Some(lsp) = app.try_state::<lsp::LspState>() {
             lsp::kill_all(&lsp);
         }
+        if let Some(app_state) = app.try_state::<AppState>() {
+            app_state.connections.shutdown_all();
+        }
+        crate::ssh::cleanup_control_dir();
     }
     let _ = window.destroy();
 }

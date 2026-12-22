@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useT } from "../i18n";
 
-export type View = "projects" | "explorer" | "git";
+export type View = "projects" | "explorer" | "git" | "hosts";
 
 const stroke = {
   fill: "none",
@@ -11,13 +11,7 @@ const stroke = {
   strokeLinejoin: "round" as const,
 };
 
-export function FolderIcon({ size = 16 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" {...stroke} aria-hidden="true">
-      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-    </svg>
-  );
-}
+export { FolderIcon } from "./FolderIcon";
 
 function HomeIcon() {
   return (
@@ -52,6 +46,15 @@ function GitIcon() {
   );
 }
 
+function HostsIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+      <rect x="2.5" y="4.5" width="19" height="15" rx="3" />
+      <path d="m6.8 9.2 3.2 2.8-3.2 2.8M12.4 14.8h4.8" />
+    </svg>
+  );
+}
+
 function SettingsIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
@@ -79,7 +82,6 @@ interface Props {
   sidebarWidth: number;
   onSidebarWidthChange: (w: number) => void;
   onViewChange: (v: View) => void;
-  onToggleCollapse: () => void;
   onOpenSettings: () => void;
   /** 侧栏主体内容（项目列表 / 文件树 / 变更视图） */
   children: ReactNode;
@@ -105,7 +107,6 @@ export function Sidebar({
   sidebarWidth,
   onSidebarWidthChange,
   onViewChange,
-  onToggleCollapse,
   onOpenSettings,
   children,
 }: Props) {
@@ -177,100 +178,73 @@ export function Sidebar({
     };
   }, [dragging, onResizeMove, onResizeEnd]);
 
-  if (collapsed) {
-    // 折叠态：VSCode 式图标栏
-    return (
-      <div className="sidebar-wrap collapsed">
-        <aside className="rail">
-          <div className="rail-top">
-            <button className="icon-btn" title={t("nav.expand")} onClick={onToggleCollapse}>
-              <CollapseIcon collapsed />
-            </button>
-          </div>
-          <nav className="rail-nav">
-            <button
-              className={`rail-item ${view === "projects" ? "active" : ""}`}
-              title={t("nav.projects")}
-              onClick={() => onViewChange("projects")}
-            >
-              <HomeIcon />
-            </button>
-            <button
-              className={`rail-item ${view === "explorer" ? "active" : ""}`}
-              title={t("nav.explorer")}
-              disabled={!hasProject}
-              onClick={() => onViewChange("explorer")}
-            >
-              <FilesIcon />
-            </button>
-            <button
-              className={`rail-item ${view === "git" ? "active" : ""}`}
-              title={t("nav.git")}
-              disabled={!hasProject}
-              onClick={() => onViewChange("git")}
-            >
-              <GitIcon />
-            </button>
-          </nav>
-          <div className="rail-bottom">
-            <button className="rail-item" title={t("nav.settings")} onClick={onOpenSettings}>
-              <SettingsIcon />
-            </button>
-          </div>
-        </aside>
-      </div>
-    );
-  }
-
+  // 始终保留 VS Code 式图标栏：展开只是让右侧内容面板出现，切换视图/设置不用占整行文字按钮。
   return (
     <div
       ref={wrapRef}
-      className={`sidebar-wrap ${dragging ? "dragging" : ""}`}
-      style={{ width: sidebarWidth }}
+      className={`sidebar-wrap ${collapsed ? "collapsed" : ""} ${dragging ? "dragging" : ""}`}
+      style={collapsed ? undefined : { width: sidebarWidth }}
     >
-      <aside className="sidebar">
-        {/* 折叠侧栏用 ⌘B 或标题栏布局开关，顶部不再占独立品牌/按钮行 */}
-        <nav className="side-nav">
+      <aside className="rail" aria-label={t("nav.views")}>
+        <nav className="rail-nav">
           <button
-            className={`side-nav-item ${view === "projects" ? "active" : ""}`}
+            className={`rail-item ${view === "projects" ? "active" : ""}`}
+            data-view="projects"
+            title={t("nav.projects")}
+            aria-label={t("nav.projects")}
+            aria-current={view === "projects" ? "page" : undefined}
             onClick={() => onViewChange("projects")}
           >
             <HomeIcon />
-            {t("nav.projects")}
           </button>
           <button
-            className={`side-nav-item ${view === "explorer" ? "active" : ""}`}
-            onClick={() => onViewChange("explorer")}
-            disabled={!hasProject}
-            style={!hasProject ? { opacity: 0.4, cursor: "default" } : undefined}
+            className={`rail-item ${view === "explorer" ? "active" : ""}`}
+            data-view="explorer"
             title={hasProject ? t("nav.explorerHint") : t("nav.needProject")}
+            aria-label={t("nav.explorer")}
+            aria-current={view === "explorer" ? "page" : undefined}
+            disabled={!hasProject}
+            onClick={() => onViewChange("explorer")}
           >
             <FilesIcon />
-            {t("nav.explorer")}
           </button>
           <button
-            className={`side-nav-item ${view === "git" ? "active" : ""}`}
-            onClick={() => onViewChange("git")}
-            disabled={!hasProject}
-            style={!hasProject ? { opacity: 0.4, cursor: "default" } : undefined}
+            className={`rail-item ${view === "git" ? "active" : ""}`}
+            data-view="git"
             title={hasProject ? t("nav.gitHint") : t("nav.needProject")}
+            aria-label={t("nav.git")}
+            aria-current={view === "git" ? "page" : undefined}
+            disabled={!hasProject}
+            onClick={() => onViewChange("git")}
           >
             <GitIcon />
-            {t("nav.git")}
+          </button>
+          <button
+            className={`rail-item ${view === "hosts" ? "active" : ""}`}
+            data-view="hosts"
+            title={t("nav.hostsHint")}
+            aria-label={t("nav.hosts")}
+            aria-current={view === "hosts" ? "page" : undefined}
+            onClick={() => onViewChange("hosts")}
+          >
+            <HostsIcon />
           </button>
         </nav>
-
-        <div className="sidebar-content">{children}</div>
-
-        <div className="sidebar-footer">
-          <button className="sidebar-footer-btn" onClick={onOpenSettings}>
+        <div className="rail-bottom">
+          <button className="rail-item" title={t("nav.settings")} aria-label={t("nav.settings")} onClick={onOpenSettings}>
             <SettingsIcon />
-            {t("nav.settings")}
           </button>
         </div>
       </aside>
-      {/* 右侧拖拽手柄：拉宽侧栏让深层目录显示完整文件名 */}
-      <span className="drag-handle" onMouseDown={onResizeStart} data-dragging={dragging || undefined} />
+      {!collapsed && (
+        <>
+          <aside className="sidebar">
+            <div className="sidebar-content">{children}</div>
+          </aside>
+          {/* 右侧拖拽手柄：拉宽侧栏让深层目录显示完整文件名 */}
+          <span className="drag-handle" onMouseDown={onResizeStart} data-dragging={dragging || undefined} />
+        </>
+      )}
     </div>
   );
 }

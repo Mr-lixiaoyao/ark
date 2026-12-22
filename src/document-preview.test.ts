@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isMarkdown, MAX_AUTO_PREVIEW_CHARS, shouldPreviewMarkdown } from "./document-preview";
+import { isMarkdown, MAX_AUTO_PREVIEW_CHARS, shouldPreviewMarkdown, shouldPreviewTab } from "./document-preview";
 
 describe("document preview mode", () => {
   it("opens markdown documents in preview by default", () => {
@@ -26,5 +26,18 @@ describe("document preview mode", () => {
     expect(shouldPreviewMarkdown("/repo/big.md", true, MAX_AUTO_PREVIEW_CHARS * 4)).toBe(true);
     // 非 markdown 就算显式要求也不进预览
     expect(shouldPreviewMarkdown("/repo/main.ts", true, 10)).toBe(false);
+  });
+
+  it("remote file tabs never enter markdown preview, even when explicit", () => {
+    const remote = {
+      kind: "file" as const,
+      tabId: "remote:1:/srv/README.md",
+      path: "/srv/README.md",
+      content: "# remote",
+      remote: { hostId: 1, hostLabel: "web-01" },
+    };
+    expect(shouldPreviewTab(remote, {})).toBe(false);
+    expect(shouldPreviewTab(remote, { [remote.tabId]: true })).toBe(false);
+    expect(shouldPreviewTab({ ...remote, remote: undefined }, {})).toBe(true);
   });
 });

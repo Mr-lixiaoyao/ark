@@ -22,6 +22,10 @@ export interface AppSettings {
   sidebarWidth: number;
   /** 底部面板高度 px（可拖拽调整，持久化） */
   panelHeight: number;
+  /** 右侧「远程文件」栏宽度 px（可拖拽调整，持久化；开关状态不跨启动） */
+  remotePaneWidth: number;
+  /** 右侧远程栏下方传输区高度 px（可拖拽调整，持久化） */
+  remoteTransferHeight: number;
   /** 文件树排序方式（名称 / 修改时间 / 类型） */
   treeSort: SortKey;
   /** 文件树是否显示隐藏文件（点开头） */
@@ -44,6 +48,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sidebarCollapsed: false,
   sidebarWidth: 300, // 与 VS Code 默认一致（原来 264 偏窄，长文件名老是被截断）
   panelHeight: 300,
+  remotePaneWidth: 280,
+  remoteTransferHeight: 220,
   treeSort: "name",
   treeShowHidden: false,
   aiBaseUrl: "https://api.openai.com/v1",

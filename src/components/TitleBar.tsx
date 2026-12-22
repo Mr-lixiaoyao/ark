@@ -22,6 +22,9 @@ interface Props {
   onOpenFileAt: (path: string, line: number) => void;
   panelOpen: boolean;
   onTogglePanel: () => void;
+  /** 右侧「远程文件」栏是否显示（它独立于左侧 view 与底部面板） */
+  remoteOpen: boolean;
+  onToggleRemote: () => void;
 }
 
 /** VS Code 式顶部标题栏：前进/后退 + 居中文件搜索框 + 右上角侧栏/面板开关 */
@@ -214,6 +217,17 @@ export const TitleBar = memo(function TitleBar(p: Props) {
             <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" stroke="currentColor" strokeWidth="1.1" />
             <path d="M1.75 9.25h12.5" stroke="currentColor" strokeWidth="1.1" />
             <rect x="2.6" y="10.1" width="10.8" height="2.3" rx="0.8" fill="currentColor" opacity={p.panelOpen ? 0.55 : 0.15} />
+          </svg>
+        </button>
+        <button
+          className={`tb-btn ${p.remoteOpen ? "on" : ""}`}
+          onClick={p.onToggleRemote}
+          title={t("tb.toggleRemote")}
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" stroke="currentColor" strokeWidth="1.1" />
+            <path d="M10.5 2.75v10.5" stroke="currentColor" strokeWidth="1.1" />
+            <rect x="11.2" y="10.1" width="1.9" height="2.3" rx="0.45" fill="currentColor" opacity={p.remoteOpen ? 0.55 : 0.15} />
           </svg>
         </button>
       </div>

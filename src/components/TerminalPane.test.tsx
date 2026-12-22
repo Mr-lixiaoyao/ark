@@ -3,11 +3,12 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LangProvider } from "../i18n";
-import { terminalOpen } from "../api";
+import { terminalInput, terminalOpen, terminalOpenSsh } from "../api";
 import { TerminalPane, type TermToolbar } from "./TerminalPane";
 
 vi.mock("../api", () => ({
   terminalOpen: vi.fn(),
+  terminalOpenSsh: vi.fn(),
   terminalInput: vi.fn(),
   terminalResize: vi.fn(),
   terminalClose: vi.fn(),
@@ -37,8 +38,21 @@ const { FakeTerminal, outputHandlers } = vi.hoisted(() => {
     open(parent: HTMLElement) {
       parent.appendChild(this.element);
     }
-    onData() {}
+    dataHandler: ((data: string) => void) | null = null;
+    buffer: unknown = null;
+    onData(cb: (data: string) => void) {
+      this.dataHandler = cb;
+    }
     attachCustomKeyEventHandler() {}
+    onWriteParsed() {
+      return { dispose() {} };
+    }
+    onScroll() {
+      return { dispose() {} };
+    }
+    onResize() {
+      return { dispose() {} };
+    }
     selectAll() {}
     focus() {
       this.focused = true;
@@ -67,6 +81,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 function emitOutput(id: number, data: string) {
   outputHandlers.get("terminal://output")?.({ payload: { id, data } });
 }
+function emitExit(id: number) {
+  outputHandlers.get("terminal://exit")?.({ payload: { id } });
+}
 vi.mock("@xterm/xterm", () => ({ Terminal: FakeTerminal }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
 
@@ -92,6 +109,10 @@ beforeEach(() => {
   FakeTerminal.instances = [];
   vi.mocked(terminalOpen).mockReset();
   vi.mocked(terminalOpen).mockImplementation(async () => ++nextId);
+  vi.mocked(terminalOpenSsh).mockReset();
+  vi.mocked(terminalOpenSsh).mockImplementation(async () => ++nextId);
+  vi.mocked(terminalInput).mockReset();
+  vi.mocked(terminalInput).mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -133,6 +154,13 @@ describe("TerminalPane 多格布局", () => {
     expect(tb.current!.sessions).toHaveLength(1);
     expect(panes()).toHaveLength(1);
     expect(document.querySelectorAll(".term-host.active")).toHaveLength(1);
+  });
+
+  it("单会话格也有唯一的 per-pane 标签栏，不再需要顶部重复的会话 chips", async () => {
+    await mount();
+    expect(document.querySelectorAll(".term-pane-tabs")).toHaveLength(1);
+    expect(document.querySelectorAll(".term-pane-tab")).toHaveLength(2); // 会话标签 + 加号
+    expect(document.querySelector(".term-pane-tab svg")).not.toBeNull();
   });
 
   it("单格不画聚焦描边，拆出第二格才画（单格时那圈框是噪声）", async () => {
@@ -465,5 +493,144 @@ describe("TerminalPane 多格布局", () => {
     await flush();
     const inst = FakeTerminal.instances[FakeTerminal.instances.length - 1];
     expect(inst.writes).toEqual([]);
+  });
+});
+
+describe("TerminalPane SSH 会话", () => {
+  it("从主机连接时直接开 SSH 会话，不会被自动本地终端抢走", async () => {
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 } });
+    expect(tb.current!.sessions).toHaveLength(1);
+    expect(tb.current!.sessions[0]).toMatchObject({ kind: "ssh", hostId: 7, label: "web-01" });
+    expect(vi.mocked(terminalOpenSsh)).toHaveBeenCalledWith(7, 24, 80);
+    expect(vi.mocked(terminalOpen)).not.toHaveBeenCalled();
+    expect(tb.current!.activeId).toBe(tb.current!.sessions[0].id);
+  });
+
+  it("terminal://exit 保留屏幕并显示重连；重连另开一个 SSH 会话", async () => {
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 } });
+    const first = tb.current!.sessions[0];
+    await act(async () => {
+      emitExit(first.id);
+    });
+    await flush();
+    expect(tb.current!.sessions[0].disconnected).toBe(true);
+    const bar = container.querySelector(".term-disconnected");
+    expect(bar?.textContent).toContain("web-01");
+    const reconnect = [...container.querySelectorAll(".term-disconnected-btn")].find((b) =>
+      b.textContent?.includes("重连"),
+    ) as HTMLButtonElement | undefined;
+    expect(reconnect).toBeTruthy();
+    await act(async () => {
+      reconnect!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(vi.mocked(terminalOpenSsh)).toHaveBeenCalledTimes(2);
+    expect(tb.current!.sessions).toHaveLength(2);
+  });
+});
+
+describe("TerminalPane SSH 目录同步", () => {
+  it("SSH 输出里的 OSC 7 以 hostId 上报（可跨输出块），本地会话不触发", async () => {
+    const onHostCwd = vi.fn();
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 }, onHostCwd });
+    const id = tb.current!.sessions[0].id;
+    await act(async () => {
+      emitOutput(id, "\x1b]7;file://web-01/home/de");
+      emitOutput(id, "ploy\x07 $");
+    });
+    expect(onHostCwd).toHaveBeenCalledWith(id, 7, "/home/deploy");
+    expect(onHostCwd).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("TerminalPane cd 输入跟踪", () => {
+  it("SSH 会话输入的纯 cd 命令会带 sessionId/hostId/参数上报（随后由 App 解析成绝对路径）", async () => {
+    const onHostCdArg = vi.fn();
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 }, onHostCdArg });
+    const id = tb.current!.sessions[0].id;
+    await act(async () => {
+      FakeTerminal.instances[0].dataHandler?.("cd /var/log\r");
+    });
+    expect(onHostCdArg).toHaveBeenCalledWith(id, 7, "/var/log");
+  });
+});
+
+describe("TerminalPane Tab 补全后的 cd 兜底", () => {
+  it("输入 tracker 被 Tab 清掉时，读取 xterm 当前行识别 cd", async () => {
+    const onHostCdArg = vi.fn();
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 }, onHostCdArg });
+    const id = tb.current!.sessions[0].id;
+    const line = "[root@Centos02 ~]# cd /var/log";
+    FakeTerminal.instances[0].buffer = {
+      active: {
+        baseY: 0,
+        cursorY: 0,
+        cursorX: line.length,
+        getLine: () => ({ translateToString: () => line }),
+      },
+    };
+    await act(async () => {
+      FakeTerminal.instances[0].dataHandler?.("cd /var\t\r");
+    });
+    expect(onHostCdArg).toHaveBeenCalledWith(id, 7, "/var/log");
+  });
+});
+
+describe("TerminalPane 拖入上传落点", () => {
+  it("活动终端格带 data-active-session-id，供 App 按落点找到该 SSH 会话 cwd", async () => {
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 } });
+    const id = tb.current!.sessions[0].id;
+    const pane = container.querySelector(".term-pane")!;
+    expect(pane.getAttribute("data-active-session-id")).toBe(String(id));
+  });
+});
+
+describe("TerminalPane SSH 密码自动填充", () => {
+  it("首次密码提示自动发送一次；用户输入后不再把 sudo 提示当认证失败", async () => {
+    const getSshPassword = vi.fn(() => "s3cret");
+    const onSshAuthFailed = vi.fn();
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 }, getSshPassword, onSshAuthFailed });
+    const id = tb.current!.sessions[0].id;
+    vi.mocked(terminalInput).mockClear();
+    await act(async () => { emitOutput(id, "root@10.0.0.7's password: "); });
+    expect(terminalInput).toHaveBeenCalledWith(id, "s3cret\n");
+    expect(onSshAuthFailed).not.toHaveBeenCalled();
+    await act(async () => { emitOutput(id, "\r\nLast login: now\r\n# "); });
+    await act(async () => { FakeTerminal.instances[0].dataHandler?.("ls\r"); });
+    vi.mocked(terminalInput).mockClear();
+    await act(async () => { emitOutput(id, "[sudo] password for root: "); });
+    expect(vi.mocked(terminalInput)).not.toHaveBeenCalledWith(id, "s3cret\n");
+    expect(onSshAuthFailed).not.toHaveBeenCalled();
+  });
+
+  it("SSH key 登录后第一次 sudo 提示不会被当成认证提示自动灌密码", async () => {
+    const getSshPassword = vi.fn(() => "s3cret");
+    const onSshAuthFailed = vi.fn();
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 }, getSshPassword, onSshAuthFailed });
+    const id = tb.current!.sessions[0].id;
+    vi.mocked(terminalInput).mockClear();
+    await act(async () => { emitOutput(id, "Last login: now\r\n# "); });
+    await act(async () => { emitOutput(id, "[sudo] password for root: "); });
+    expect(vi.mocked(terminalInput)).not.toHaveBeenCalledWith(id, "s3cret\n");
+    expect(onSshAuthFailed).not.toHaveBeenCalled();
+  });
+
+  it("自动发送后被拒绝并再次出现密码提示，会通知 App 清掉保存的密码且不重试", async () => {
+    const onSshAuthFailed = vi.fn();
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 }, getSshPassword: () => "wrong", onSshAuthFailed });
+    const id = tb.current!.sessions[0].id;
+    vi.mocked(terminalInput).mockClear();
+    await act(async () => { emitOutput(id, "root@host's password: "); });
+    expect(terminalInput).toHaveBeenCalledWith(id, "wrong\n");
+    await act(async () => { emitOutput(id, "Permission denied, please try again.\r\nroot@host's password: "); });
+    expect(onSshAuthFailed).toHaveBeenCalledWith(7);
+    expect(vi.mocked(terminalInput).mock.calls.filter(([, data]) => data === "wrong\n")).toHaveLength(1);
+  });
+});
+
+describe("TerminalPane 语义高亮选项", () => {
+  it("xterm 开启 allowProposedApi 以允许 foreground decoration", async () => {
+    await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 } });
+    expect(FakeTerminal.instances[0].options).toMatchObject({ allowProposedApi: true });
   });
 });

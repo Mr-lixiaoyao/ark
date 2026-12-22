@@ -46,7 +46,13 @@ interface PathLink extends monaco.languages.ILink {
   model: monaco.editor.ITextModel;
 }
 
-function provideLinks(model: monaco.editor.ITextModel): monaco.languages.ILinksList {
+/** 只有本地 file model 能走本地路径解析；远端 model 的 scheme 是 ark-remote。 */
+export function isLocalEditorModel(model: { uri: { scheme: string } }): boolean {
+  return model.uri.scheme === "file";
+}
+
+export function provideLinks(model: monaco.editor.ITextModel): monaco.languages.ILinksList {
+  if (!isLocalEditorModel(model)) return { links: [] };
   const out: PathLink[] = [];
   const lines = model.getLinesContent();
   for (let i = 0; i < lines.length && out.length < MAX_LINKS; i++) {
@@ -90,6 +96,7 @@ async function fileExists(p: string): Promise<boolean> {
 /** 点击时解析：相对路径依次尝试「当前文件目录」「项目根」，绝对/~/ 直接用；都不存在则报缺 */
 async function resolveLink(link: monaco.languages.ILink): Promise<monaco.languages.ILink | null> {
   const raw = link as PathLink;
+  if (!isLocalEditorModel(raw.model)) return null;
   let candidates: string[] = [];
   if (raw.path.startsWith("/")) {
     candidates = [raw.path];

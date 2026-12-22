@@ -140,6 +140,58 @@ export interface RepoInfo {
   name: string;
 }
 
+export interface SshHost {
+  id: number;
+  label: string;
+  target: string;
+  port: number | null;
+  identity_file: string | null;
+  group_name: string | null;
+  last_used: string | null;
+  sort_order: number;
+  created_at: string;
+}
+
+export interface SshHostInput {
+  id?: number | null;
+  label: string;
+  target: string;
+  port?: number | null;
+  identity_file?: string | null;
+  group_name?: string | null;
+  sort_order?: number;
+}
+
+export interface SshResolved {
+  user: string;
+  hostname: string;
+  port: number;
+  identity_files: string[];
+  proxyjump: string | null;
+}
+
+export interface WindtermImportSummary {
+  total: number;
+  imported: number;
+  skipped: number;
+  proxy: number;
+}
+
+export interface SftpText {
+  content: string;
+  stamp: string;
+}
+
+export interface SftpEntry {
+  name: string;
+  /** 远程 POSIX 绝对路径（由后端 join 好的） */
+  path: string;
+  kind: "dir" | "file" | "symlink" | "other" | string;
+  size: number;
+  /** Unix 秒，无则为 null */
+  mtime: number | null;
+}
+
 export interface RemoteUpdate {
   project_id: number;
   name: string;
@@ -334,6 +386,48 @@ export const terminalInput = (id: number, data: string) => invoke<void>("termina
 export const terminalResize = (id: number, rows: number, cols: number) =>
   invoke<void>("terminal_resize", { id, rows, cols });
 export const terminalClose = (id: number) => invoke<void>("terminal_close", { id });
+
+// SSH 主机库（配置只存目标与显示信息；密码不落盘，认证都由 OpenSSH 处理）
+export const sshHostsList = () => invoke<SshHost[]>("ssh_hosts_list");
+export const sshHostSave = (host: SshHostInput) => invoke<SshHost>("ssh_host_save", { host });
+export const sshHostRemove = (id: number) => invoke<void>("ssh_host_remove", { id });
+export const sshHostsReorder = (ids: number[]) => invoke<void>("ssh_hosts_reorder", { ids });
+export const sshHostTouch = (id: number) => invoke<void>("ssh_host_touch", { id });
+export const sshResolve = (host: SshHostInput) => invoke<SshResolved>("ssh_resolve", { host });
+export const sshImportWindterm = () => invoke<WindtermImportSummary>("ssh_import_windterm");
+
+// 新开一个走系统 ssh 的终端会话；rows/cols 是初始 PTY 尺寸
+export const terminalOpenSsh = (hostId: number, rows?: number, cols?: number) =>
+  invoke<number>("terminal_open_ssh", { hostId, rows, cols });
+
+// 等终端的 SSH ControlPath 就绪（后端阻塞等待，替代前端 80×800ms 轮询）。
+export const sshWaitOnline = (hostId: number) => invoke<void>("ssh_wait_online", { hostId });
+// 远端标签打开期间持有连接 lease；终端关掉后由 Rust keepalive 保住 mux。
+export const sftpHold = (hostId: number) => invoke<void>("sftp_hold", { hostId });
+export const sftpRelease = (hostId: number) => invoke<void>("sftp_release", { hostId });
+
+// SFTP 文件浏览：经终端建立的 SSH ControlMaster socket 跑 sftp 子系统。
+export const sftpHome = (hostId: number) => invoke<string>("sftp_home", { hostId });
+export const sftpList = (hostId: number, path: string) =>
+  invoke<SftpEntry[]>("sftp_list", { hostId, path });
+export const sftpReadText = (hostId: number, path: string) =>
+  invoke<SftpText>("sftp_read_text", { hostId, path });
+export const sftpWriteText = (hostId: number, path: string, content: string, expectedStamp: string | null) =>
+  invoke<string>("sftp_write_text", { hostId, path, content, expectedStamp });
+export const sftpMkdir = (hostId: number, path: string) => invoke<void>("sftp_mkdir", { hostId, path });
+export const sftpCreateFile = (hostId: number, path: string) =>
+  invoke<void>("sftp_create_file", { hostId, path });
+export const sftpRename = (hostId: number, from: string, to: string) =>
+  invoke<void>("sftp_rename", { hostId, from, to });
+export const sftpDelete = (hostId: number, path: string) =>
+  invoke<void>("sftp_delete", { hostId, path });
+
+// 上传/下载：立即返回，进度和结束走 sftp://progress / sftp://done 事件（transferId 由前端分配）。
+export const sftpDownload = (transferId: number, hostId: number, remotePath: string, localPath: string) =>
+  invoke<void>("sftp_download", { transferId, hostId, remotePath, localPath });
+export const sftpUpload = (transferId: number, hostId: number, localPath: string, remotePath: string) =>
+  invoke<void>("sftp_upload", { transferId, hostId, localPath, remotePath });
+export const transferCancel = (transferId: number) => invoke<void>("transfer_cancel", { transferId });
 
 export const generateCommitMessage = (path: string) =>
   invoke<string>("generate_commit_message", { path });
