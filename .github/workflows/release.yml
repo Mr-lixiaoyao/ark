@@ -5,30 +5,17 @@ on:
     tags:
       - "v*"
 
-jobs:
-  create-release:
-    runs-on: ubuntu-latest
-    outputs:
-      release_id: ${{ steps.create-release.outputs.id }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Create release
-        id: create-release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Ark ${{ github.ref_name }}"
-          body: |
-            下载对应平台的安装包（macOS 为 .dmg）。
-            If Gatekeeper blocks it: right-click the app → Open.
-          draft: true
-          prerelease: false
+permissions:
+  contents: read
 
-  publish-tauri:
-    needs: create-release
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,14 +23,98 @@ jobs:
           node-version: 20
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+      - run: npm ci
+      - name: Verify tag matches app version
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          const tauri = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')).version;
+          const cargo = fs.readFileSync('src-tauri/Cargo.toml', 'utf8').match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+          const tag = process.env.GITHUB_REF_NAME.replace(/^v/, '');
+          if (pkg !== tauri || pkg !== cargo || tag !== pkg) {
+            console.error(`version mismatch: tag=${process.env.GITHUB_REF_NAME} package.json=${pkg} tauri.conf.json=${tauri} Cargo.toml=${cargo}`);
+            process.exit(1);
+          }
+          NODE
+      - run: npm run check
+
+  publish:
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            label: Apple-Silicon
+          - target: x86_64-apple-darwin
+            label: Intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
       - name: Install frontend dependencies
         run: npm ci
-      - name: Build and upload
-        uses: tauri-apps/tauri-action@v0
+      - name: Configure optional Apple signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "No Apple certificate configured; using ad-hoc signing."
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          {
+            echo "APPLE_CERTIFICATE<<EOF"
+            echo "$APPLE_CERTIFICATE"
+            echo "EOF"
+            echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+          } >> "$GITHUB_ENV"
+          for name in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            value="${!name}"
+            if [ -n "$value" ]; then
+              echo "$name=$value" >> "$GITHUB_ENV"
+            fi
+          done
+      - name: Build and upload release assets
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ github.ref_name }}
+          releaseName: "Ark ${{ github.ref_name }}"
+          releaseBody: |
+            安装包见下方 Assets（Apple Silicon 与 Intel 各一份）。
+
+            - 下载对应架构的 `.dmg`，打开后把 Ark 拖进 Applications。
+            - 首次打开如被 Gatekeeper 拦截：右键 Ark.app → 打开。没有配置 Apple 签名证书的构建是 ad-hoc 签名，未经过 Apple 公证。
+
+            该版本正文由 GitHub 自动生成，详见 CHANGELOG.md。
+          releaseDraft: true
+          prerelease: ${{ secrets.APPLE_CERTIFICATE == '' }}
+          generateReleaseNotes: true
+          args: --target ${{ matrix.target }} --bundles app,dmg

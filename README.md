@@ -156,6 +156,8 @@ npm run tauri build      # 产出 src-tauri/target/release/bundle/
 
 要让 Finder 的「打开方式」认到 Ark，必须走 `scripts/install-app.sh`（它会跑 `lsregister`）；手动拷贝 `.app` 会污染 LaunchServices 记录。
 
+版本号规则、Apple 签名 secrets 与 GitHub Actions 自动发版步骤见 [docs/releasing.md](docs/releasing.md)。
+
 ## 技术栈
 
 | 层 | 选型 |

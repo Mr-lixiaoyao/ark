@@ -1,6 +1,6 @@
 [package]
 name = "ark"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ark — 本地多项目 Git 管理"
 authors = ["mortal"]
 edition = "2021"
