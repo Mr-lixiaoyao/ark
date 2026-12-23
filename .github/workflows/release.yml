@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  NODE_OPTIONS: --max-old-space-size=4096
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
