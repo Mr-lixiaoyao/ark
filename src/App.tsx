@@ -33,6 +33,7 @@ import {
   secretDelete,
   secretGet,
   secretSet,
+  setAppIcon,
   setSetting,
   sftpCreateFile,
   sftpDelete,
@@ -243,7 +244,7 @@ export default function App() {
     const cached = cachedEffectiveTheme();
     return cached ? { ...DEFAULT_SETTINGS, theme: cached } : DEFAULT_SETTINGS;
   });
-  const [effectiveTheme, setEffectiveTheme] = useState<"light" | "dark">("light");
+  const [effectiveTheme, setEffectiveTheme] = useState<"light" | "dark">(() => cachedEffectiveTheme() ?? "light");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<"terminal" | "log" | "search">("terminal");
   const [panelCollapsed, setPanelCollapsed] = useState(true);
@@ -1735,6 +1736,12 @@ export default function App() {
       return () => media.removeEventListener("change", apply);
     }
   }, [settings.theme]);
+
+  // Dock 图标跟随当前生效主题（「跟随系统」时系统明暗一变就跟着变）：
+  // 深色「折光帆」/ 浅色「浅色纸帆」。失败（非 macOS / 窗口未就绪）静默。
+  useEffect(() => {
+    void setAppIcon(effectiveTheme).catch(() => {});
+  }, [effectiveTheme]);
 
   // 徽标由 watcher 事件驱动刷新（`fs://changed` → 节流 → refreshBadge），
   // 所以这里不再有"定时重查"的开关：分支名与改动数属于正确性，不该交给

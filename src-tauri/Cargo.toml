@@ -64,11 +64,12 @@ libc = "0.2"
 keyring = { version = "3", features = ["apple-native"] }
 # 读系统剪贴板文件路径（NSPasteboard，与 tauri 锁文件同版本，无新增依赖）
 objc2 = "0.6.4"
-objc2-foundation = "0.3.2"
+objc2-foundation = { version = "0.3.2", features = ["NSData"] }
 # AppKit 类型安全 API：NSEvent 本地监视器（菜单快捷键优先于 WKWebView）、
 # 标记 NSWindowMenu、⌥⌃方向键移动窗口（已在锁文件中，tao 传递依赖）
 objc2-app-kit = { version = "0.3.2", features = [
     "NSApplication",
+    "NSImage",
     "NSEvent",
     "NSGraphicsContext",
     "NSMenu",

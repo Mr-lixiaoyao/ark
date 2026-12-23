@@ -1,4 +1,5 @@
 mod ai;
+mod app_icon;
 mod clipboard;
 mod connections;
 mod files;
@@ -413,6 +414,7 @@ pub fn run() {
             logger::log_add,
             logger::log_get,
             logger::log_clear,
+            app_icon::set_app_icon,
             hot_exit::hot_exit_save,
             hot_exit::hot_exit_load,
             hot_exit::hot_exit_clear,
