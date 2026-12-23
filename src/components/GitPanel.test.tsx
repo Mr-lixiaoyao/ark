@@ -4,7 +4,15 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LangProvider } from "../i18n";
 import { GitPanel } from "./GitPanel";
-import { gitCommit, gitPull, gitPush, gitStatus } from "../api";
+import {
+  gitCommit,
+  gitPull,
+  gitPush,
+  gitStatus,
+  gitMergeContinue,
+  gitRebaseAbort,
+} from "../api";
+import type { AskFn } from "./QuickInput";
 
 vi.mock("../api", () => ({
   gitStatus: vi.fn(),
@@ -29,6 +37,10 @@ vi.mock("../api", () => ({
   gitRenameBranch: vi.fn(),
   gitMerge: vi.fn(),
   gitRebase: vi.fn(),
+  gitMergeContinue: vi.fn(),
+  gitMergeAbort: vi.fn(),
+  gitRebaseContinue: vi.fn(),
+  gitRebaseAbort: vi.fn(),
   gitUndoCommit: vi.fn(),
   generateCommitMessage: vi.fn(),
 }));
@@ -75,7 +87,7 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-async function renderPanel() {
+async function renderPanel(opts: { ask?: AskFn } = {}) {
   container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -105,7 +117,7 @@ async function renderPanel() {
           onOpenDiff={(file, kind) => opened.push({ file, kind })}
           onOpenCommitFile={() => {}}
           fileActions={fileActions}
-          ask={async () => null}
+          ask={opts.ask ?? (async () => null)}
         />
       </LangProvider>,
     );
@@ -233,9 +245,10 @@ describe("GitPanel commit menu", () => {
     expect(container.querySelector(".ctx-menu")).toBeNull();
   });
 
-  it("refreshSignal 变化时重读状态（右键菜单改动工作区后的列表刷新）", async () => {
+  it("refreshSignal 变化时重读状态，但不回调 onGitChanged（防止刷新回环）", async () => {
     const { root } = await renderPanel();
     const before = vi.mocked(gitStatus).mock.calls.length;
+    const onGitChanged = vi.fn();
     await act(async () => {
       root.render(
         <LangProvider lang="zh">
@@ -245,7 +258,7 @@ describe("GitPanel commit menu", () => {
             activeRepo="/tmp/repo"
             onSwitchRepo={() => {}}
             onToast={() => {}}
-            onGitChanged={() => {}}
+            onGitChanged={onGitChanged}
             onOpenDiff={() => {}}
             onOpenCommitFile={() => {}}
             refreshSignal={1}
@@ -266,6 +279,9 @@ describe("GitPanel commit menu", () => {
       await Promise.resolve();
     });
     expect(vi.mocked(gitStatus).mock.calls.length).toBeGreaterThan(before);
+    // 调用方（保存 / 文件树操作 / 切分支）已经刷新过树和徽标；这里再调 onGitChanged
+    // 会 bump refreshSignal → 再次进入本 effect，刷新回环
+    expect(onGitChanged).not.toHaveBeenCalled();
   });
 
   it("⋯ 菜单照常工作：点击「同步」执行拉取+推送", async () => {
@@ -324,5 +340,46 @@ describe("GitPanel 手动刷新按钮", () => {
     });
     expect(refreshBtn().className).not.toContain("spinning");
     expect(refreshBtn().disabled).toBe(false);
+  });
+});
+
+describe("GitPanel 冲突收尾", () => {
+  it("merge 冲突时显示横幅；未解决冲突时继续按钮禁用", async () => {
+    vi.mocked(gitStatus).mockResolvedValue({ ...status, operation: "merge", conflicts: 1 });
+    await renderPanel();
+    const banner = container.querySelector(".gv-operation")!;
+    expect(banner.textContent).toContain("正在合并");
+    const cont = [...banner.querySelectorAll("button")].find((b) => b.textContent === "继续")! as HTMLButtonElement;
+    expect(cont.disabled).toBe(true);
+  });
+
+  it("冲突解决后点继续调用 gitMergeContinue", async () => {
+    vi.mocked(gitStatus).mockResolvedValue({ ...status, operation: "merge", conflicts: 0 });
+    vi.mocked(gitMergeContinue).mockResolvedValue("ok");
+    await renderPanel();
+    const cont = [...container.querySelectorAll(".gv-op-btn")].find((b) => b.textContent === "继续")! as HTMLButtonElement;
+    await act(async () => {
+      cont.click();
+      await Promise.resolve();
+    });
+    expect(gitMergeContinue).toHaveBeenCalledWith("/tmp/repo");
+  });
+
+  it("rebase 冲突：取消中止确认时不调用 gitRebaseAbort；确认后才调用", async () => {
+    vi.mocked(gitStatus).mockResolvedValue({ ...status, operation: "rebase", conflicts: 0 });
+    let answer: string[] | null = null;
+    await renderPanel({ ask: async () => answer });
+    const abortBtn = () => [...container.querySelectorAll(".gv-op-btn")].find((b) => b.textContent === "中止")! as HTMLButtonElement;
+    await act(async () => {
+      abortBtn().click();
+      await Promise.resolve();
+    });
+    expect(gitRebaseAbort).not.toHaveBeenCalled();
+    answer = [];
+    await act(async () => {
+      abortBtn().click();
+      await Promise.resolve();
+    });
+    expect(gitRebaseAbort).toHaveBeenCalledWith("/tmp/repo");
   });
 });

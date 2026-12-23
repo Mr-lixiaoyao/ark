@@ -11,7 +11,11 @@ import {
   gitFetch,
   gitLog,
   gitMerge,
+  gitMergeContinue,
+  gitMergeAbort,
   gitRebase,
+  gitRebaseContinue,
+  gitRebaseAbort,
   gitBranches,
   gitPull,
   gitPush,
@@ -144,6 +148,7 @@ const BUSY_KEYS: { key: string; label: string }[] = [
   { key: "undo", label: "git.busyUndo" },
   { key: "ai", label: "git.busyAi" },
   { key: "remote", label: "git.busyRemote" },
+  { key: "operation", label: "git.busyOperation" },
 ];
 
 /**
@@ -675,8 +680,10 @@ export const GitPanel = memo(function GitPanel({
   useEffect(() => {
     if (refreshSignalRef.current === refreshSignal) return;
     refreshSignalRef.current = refreshSignal;
-    if (isGit) void refreshAll();
-  }, [refreshSignal, isGit, refreshAll]);
+    // 只重读面板自己的数据：调用方（保存 / 文件树操作 / 切分支）已经刷新过树和徽标。
+    // 走 refreshAll 会再调 onGitChanged → 外部又 bump refreshSignal → 刷新回环。
+    if (isGit) void Promise.all([loadStatus(), loadLogs()]);
+  }, [refreshSignal, isGit, loadStatus, loadLogs]);
 
   /// 认证 / 提交身份引导上下文（网络操作失败时弹引导框录入并自动重试）
   const authCtx = useMemo(
@@ -1156,6 +1163,28 @@ export const GitPanel = memo(function GitPanel({
     }
   };
 
+  /// merge / rebase 冲突后的收尾：解决冲突并暂存 → 继续；或中止本次操作
+  const doOperation = async (kind: "continue" | "abort") => {
+    if (!project || !status?.operation) return;
+    const op = status.operation === "rebase" ? "rebase" : "merge";
+    const label = t(op === "rebase" ? "git.opRebaseShort" : "git.opMergeShort");
+    if (kind === "abort") {
+      if ((await ask({ title: t("git.opAbortConfirm", { kind: label }) })) === null) return;
+    }
+    setBusyBoth("operation");
+    try {
+      const out = kind === "continue"
+        ? op === "rebase" ? await gitRebaseContinue(project.path) : await gitMergeContinue(project.path)
+        : op === "rebase" ? await gitRebaseAbort(project.path) : await gitMergeAbort(project.path);
+      onToast(out || t(kind === "continue" ? "git.opContinued" : "git.opAborted", { kind: label }));
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      await refreshAll();
+      setBusyBoth(null);
+    }
+  };
+
   const staged = status?.files.filter((f) => f.staged) ?? [];
   const unstaged = status?.files.filter((f) => !f.staged) ?? [];
   // 有任意变更即可点击提交（无暂存时走自动暂存确认），完全无变更才禁用
@@ -1303,6 +1332,36 @@ export const GitPanel = memo(function GitPanel({
           </>
         )}
       </div>
+
+      {status?.operation && (
+        <div className="gv-operation" role="status">
+          <span className="gv-operation-title">
+            {t(status.operation === "rebase" ? "git.opRebase" : "git.opMerge")}
+          </span>
+          {status.conflicts > 0 && (
+            <span className="gv-operation-hint">{t("git.opResolveHint", { n: status.conflicts })}</span>
+          )}
+          <div className="gv-operation-actions">
+            <button
+              type="button"
+              className="gv-op-btn"
+              disabled={busy !== null || status.conflicts > 0}
+              title={status.conflicts > 0 ? t("git.opResolveHint", { n: status.conflicts }) : undefined}
+              onClick={() => void doOperation("continue")}
+            >
+              {t("git.opContinue")}
+            </button>
+            <button
+              type="button"
+              className="gv-op-btn danger"
+              disabled={busy !== null}
+              onClick={() => void doOperation("abort")}
+            >
+              {t("git.opAbort")}
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="gv-commit">
         <div className="gv-commit-box">

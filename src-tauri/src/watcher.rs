@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +15,23 @@ pub struct WatcherState {
     /// 因通道满被丢弃的事件数：消费端发现它涨了就通知前端整树刷新兜底
     pub dropped: Arc<AtomicUsize>,
     pub watcher: Mutex<Option<RecommendedWatcher>>,
+    /// 每次 watch_project 领一个递增序号；异步创建完成时只有当前代的结果才能落位
+    pub generation: WatchGeneration,
+}
+
+/// watcher 的「代数」：watch_project 先领号再在 spawn_blocking 里创建，完成后对号入座。
+/// 旧代码认为「最后调用的一定最后完成」——错。A 项目目录大、创建慢，B 快，
+/// 结果 A 后完成把 B 的监听覆盖掉（同时开始尾巴上还是旧监听器）；必须丢弃过期结果。
+#[derive(Default)]
+pub struct WatchGeneration(AtomicU64);
+
+impl WatchGeneration {
+    pub fn next(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.0.load(Ordering::SeqCst) == generation
+    }
 }
 
 /// 构建产物/依赖/系统目录：监听它们只会制造无意义刷新。
@@ -78,6 +95,7 @@ pub async fn watch_project(
 ) -> Result<(), String> {
     // 仅在锁内 drop 旧监听器并取所需句柄：创建 watcher 与递归 watch 对大目录
     // 可能耗时数百毫秒，不能在临界区内做（阻塞其他 watch_project 调用与 async 线程）
+    let generation = state.generation.next();
     let (tx, dropped) = {
         let mut guard = state.watcher.lock().map_err(|e| e.to_string())?;
         *guard = None; // drop 旧监听器
@@ -132,10 +150,12 @@ pub async fn watch_project(
     .map_err(|e| e.to_string())??;
 
     {
-        // 创建完成后短暂加锁存入。期间若用户极速切换项目，后一次 watch_project
-        // 会先 drop 掉这里还没来得及存入的旧 watcher？不会——drop 发生在前一段
-        // 临界区，本段存入的是本次新建的 watcher，顺序仍然正确（最后一次调用胜出）
         let mut guard = state.watcher.lock().map_err(|e| e.to_string())?;
+        // 创建期间已经又切了项目：本次结果已过期，丢弃（watcher 变量 drop 即停止监听），
+        // 不覆盖更新一代的监听器。
+        if !state.generation.is_current(generation) {
+            return Ok(());
+        }
         *guard = Some(watcher);
     }
     logger::log(&logger, "info", "watcher", &format!("开始监听：{path}"));
@@ -158,5 +178,15 @@ mod tests {
                 "watcher 的 IGNORED_DIRS 漏了 {name}（files::SKIPPED_DIRS 里有）"
             );
         }
+    }
+
+    /// 快速切项目：先领号的 watcher 如果后完成，必须被丢弃（不能覆盖新一代的监听）。
+    #[test]
+    fn watch_generation_only_accepts_the_latest() {
+        let generation = WatchGeneration::default();
+        let slow = generation.next();
+        let fast = generation.next();
+        assert!(!generation.is_current(slow), "旧一代的异步结果必须作废");
+        assert!(generation.is_current(fast), "最新一代才允许落位");
     }
 }

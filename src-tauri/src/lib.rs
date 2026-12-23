@@ -156,6 +156,7 @@ pub fn run() {
                 tx: fs_tx,
                 dropped: fs_dropped.clone(),
                 watcher: std::sync::Mutex::new(None),
+                generation: Default::default(),
             });
             // recv_timeout 是同步阻塞调用：跑在 async 任务里会永久占用一个 Tokio
             // worker 线程，必须放 spawn_blocking
@@ -346,6 +347,10 @@ pub fn run() {
             git::git_file_at_rev_cmd,
             git::git_merge_cmd,
             git::git_rebase_cmd,
+            git::git_merge_continue_cmd,
+            git::git_merge_abort_cmd,
+            git::git_rebase_continue_cmd,
+            git::git_rebase_abort_cmd,
             git::git_branches_cmd,
             git::git_stage_cmd,
             git::git_unstage_cmd,

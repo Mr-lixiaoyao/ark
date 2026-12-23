@@ -71,6 +71,9 @@ import { setCursorStore } from "./cursor-store";
 import { subscribeEvent } from "./event-subscribe";
 import { isLspClientLoaded, setLspMode } from "./lsp-status";
 import { parentDirOf } from "./tree-refresh";
+import { createEditEpochs, type EditEpochs } from "./edit-epoch";
+import { canRefreshDiff } from "./diff-refresh";
+import { blockingDirtyTab } from "./tab-guards";
 import type { SortKey } from "./tree-sort";
 import { movePairs, remapTabsAfterMove, type MovePair } from "./tab-move";
 import type { DropMode } from "./tree-drag";
@@ -208,6 +211,9 @@ export default function App() {
   // 存在外部 store 里，由状态栏自己订阅（见 src/cursor-store.ts）
 
   const cursorByTab = useRef(new Map<string, { line: number; col: number }>());
+  // 编辑世代：diff 保存落盘期间若又编辑过，回来时不能关标签（会丢掉新输入）
+  const editEpochsRef = useRef<EditEpochs | null>(null);
+  if (!editEpochsRef.current) editEpochsRef.current = createEditEpochs();
   // 命令面板（⌘⇧P）
   const [commandOpen, setCommandOpen] = useState(false);
   // 全局搜索跳行（搜索结果点击 → 打开文件后定位到行）
@@ -1434,6 +1440,13 @@ export default function App() {
     // 不弹确认框：删除只是移入废纸篓，可 ⌘Z 撤销。多选区并行删除，
     // 单项失败不中断其余（最后统一报错）；撤销栈逐项压入，⌘Z 一次撤一个
     if (nodes.length === 0) return;
+    // 删除目录会连带关掉子树里的标签；有未保存改动的先拦住（与 rename / move 同款保护）。
+    // ⌘Z 只能把文件从废纸篓搬回来，编辑器里没保存的内容回不来。
+    const dirtyTab = blockingDirtyTab(tabsRef.current, nodes.map((n) => n.path));
+    if (dirtyTab) {
+      showToast(tr("tree.deleteDirty", { name: dirtyTab.name }), "warning", 5000);
+      return;
+    }
     const errors: string[] = [];
     // 并行删除：串行时 N 个文件就是 N 趟 IPC 往返（每个还要等主线程处理），
     // 框选一批文件后按 Delete 会有明显的「一个个消失」停顿。结果按原顺序回收，
@@ -1777,6 +1790,10 @@ export default function App() {
       // force：事件已经证明磁盘变了，不再靠版本戳精度判断
       for (const path of staleCandidatePaths(tabsRef.current, paths, previewKind)) {
         void disk.revalidate(path, true);
+      }
+      // 工作区文件变了：干净的工作区 diff 标签也重读（脏的跳过，别覆盖正在编辑的内容）
+      for (const t of tabsRef.current) {
+        if (t.kind === "diff" && paths.includes(t.path)) void refreshDiffTab(t.tabId);
       }
       // 徽标（分支名 + 脏文件数）：在终端 git checkout / stash、外部工具改文件时
       // 只有 watcher 能发现。节流 3s 是因为一次保存会连发多个事件，每个都全仓
@@ -2286,10 +2303,37 @@ export default function App() {
     });
   }, []);
 
+  /// 重读一个「HEAD vs 工作区」diff 标签：内容变了才自增 refreshVersion 让 DiffPane 重新灌值。
+  /// 只刷新干净标签——脏标签的编辑不能被覆盖（判据见 diff-refresh.ts）。
+  const refreshDiffTab = useCallback(async (tabId: string) => {
+    const tab = tabsRef.current.find((t) => t.tabId === tabId);
+    if (!tab || tab.kind !== "diff" || !canRefreshDiff(tab) || !tab.repoRoot || !tab.relPath) return;
+    try {
+      const [head, current] = await Promise.all([
+        gitFileAtHead(tab.repoRoot, tab.relPath),
+        readFile(tab.path),
+      ]);
+      if (current.binary) return;
+      setTabs((prev) =>
+        prev.map((t) => {
+          if (t.tabId !== tabId || t.kind !== "diff" || t.dirty || t.rev !== undefined) return t;
+          const nextHead = head ?? "";
+          if (t.head === nextHead && t.worktree === current.content) return t;
+          return { ...t, head: nextHead, worktree: current.content, refreshVersion: (t.refreshVersion ?? 0) + 1 };
+        }),
+      );
+    } catch {
+      // 文件/仓库已不在等场景保留旧内容，等下一次触发再试
+    }
+  }, []);
   const handleGitChanged = useCallback(() => {
     const proj = selectedRef.current;
     if (!proj) return;
     bumpTree();
+    // Git 操作后 HEAD / 工作区会变：干净的工作区 diff 重读（脏的跳过）
+    for (const t of tabsRef.current) {
+      if (t.kind === "diff") void refreshDiffTab(t.tabId);
+    }
     // 当前仓库的 git 信息同步刷新（分支/脏文件数随操作变化）。单仓库项目里
     // 项目根就是仓库根：原来这里 refreshBadge + getGitInfo 各扫一遍 status，
     // 现在只留一趟，把结果同时喂给项目徽标与仓库头。
@@ -2306,7 +2350,19 @@ export default function App() {
         }
       })
       .catch(() => {});
-  }, [refreshBadge, bumpTree, applyGitInfo]);
+  }, [refreshBadge, bumpTree, applyGitInfo, refreshDiffTab]);
+
+  /// 状态栏切分支成功后：树、徽标之外，常驻的 Git 面板也要重读（变更列表/历史都变了）
+  const handleBranchSwitched = useCallback(() => {
+    handleGitChanged();
+    setGitPanelRefresh((n) => n + 1);
+  }, [handleGitChanged]);
+
+  // 标签激活即巡检 diff：切回一个放了很久的干净 diff 时读到最新 HEAD / 工作区
+  useEffect(() => {
+    const tab = tabsRef.current.find((t) => t.tabId === activeTabId);
+    if (tab && tab.kind === "diff" && canRefreshDiff(tab)) void refreshDiffTab(tab.tabId);
+  }, [activeTabId, refreshDiffTab]);
 
   /// 点击 Git 面板变更文件：新增文件直接打开工作区（无 HEAD 对照，不进 diff）；
   /// 其余打开 diff tab（左侧 HEAD 只读，右侧工作区可编辑）
@@ -2330,6 +2386,9 @@ export default function App() {
     const absPath = joinPath(base, file);
     const existing = tabsRef.current.find((t) => t.kind === "diff" && t.path === absPath);
     if (existing) {
+      // 重新点了同一个变更文件：内容可能早已变了（保存 / 外部改动 / HEAD 变了），
+      // 干净的 diff 要重读，不能只把旧标签切出来
+      if (existing.kind === "diff") await refreshDiffTab(existing.tabId);
       const pos = cursorByTab.current.get(existing.tabId) ?? { line: 1, col: 1 };
       activateEditorLocation({ tabId: existing.tabId, path: existing.path, line: pos.line, column: pos.col });
       return;
@@ -2350,7 +2409,17 @@ export default function App() {
       const tabId = `${absPath}@@diff`;
       setTabs((prev) => [
         ...prev.filter((t) => !(t.kind === "diff" && t.path === absPath)),
-        { kind: "diff", tabId, name, path: absPath, head: head ?? "", worktree: current.content, dirty: false },
+        {
+          kind: "diff",
+          tabId,
+          name,
+          path: absPath,
+          head: head ?? "",
+          worktree: current.content,
+          dirty: false,
+          repoRoot: base,
+          relPath: file,
+        },
       ]);
       activateEditorLocation({ tabId, path: absPath, line: 1, column: 1 });
     } catch (e) {
@@ -2358,7 +2427,7 @@ export default function App() {
     } finally {
       openingDiffRef.current.delete(absPath);
     }
-  }, [showError, showToast, tr, handleOpenFile, activateEditorLocation]);
+  }, [showError, showToast, tr, handleOpenFile, activateEditorLocation, refreshDiffTab]);
 
   /// 点击提交历史里的文件：打开该提交与其父提交的只读 diff
   /// （左 = 父版本，右 = 提交版本；新增文件左空、删除文件右空）
@@ -2443,7 +2512,9 @@ export default function App() {
       // .gitignore 本身也是个文件：同步已打开标签，避免它显示成旧内容
       setTabs((prev) =>
         prev.map((t) =>
-          t.kind === "file" && !t.remote && t.path === ignorePath ? { ...t, content: next, diskStamp: stamp.stamp } : t,
+          t.kind === "file" && !t.remote && t.path === ignorePath
+            ? { ...t, content: next, diskStamp: stamp.stamp, reloadToken: t.reloadToken + 1 }
+            : t,
         ),
       );
       await afterFsChange();
@@ -2490,32 +2561,50 @@ export default function App() {
       );
       showToast(tr("ed.saved", { name: tab.name }), "success");
       if (selectedRef.current) void refreshBadge(selectedRef.current.path);
+      // 保存改变了工作区：Git 面板的变更列表要重读。不走 handleGitChanged——
+      // 那份是 GitPanel 自己操作完的回调，从这里再触发会形成刷新回环。
+      setGitPanelRefresh((n) => n + 1);
+      // 同一文件若开着「HEAD vs 工作区」diff，也重读（HEAD 侧可能刚被提交/暂存变动）
+      for (const t of tabsRef.current) {
+        if (t.kind === "diff" && t.path === tab.path) void refreshDiffTab(t.tabId);
+      }
     } catch (e) {
       showError(String(e));
     } finally {
       disk.endSave(tab.path);
     }
-  }, [tr, showError, showToast, refreshBadge]);
+  }, [tr, showError, showToast, refreshBadge, refreshDiffTab]);
 
   /// diff tab 保存：内容来自编辑器实例，写回文件后关闭 tab
   const handleSaveDiff = useCallback(async (tabId: string, content: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId && t.kind === "diff");
     if (!tab || !tab.dirty) return;
+    // 写盘是异步的：回来时若这个标签又编辑过，不能关标签、也不能把新输入当已保存
+    const epoch = editEpochsRef.current!.snapshot(tabId);
     disk.beginSave(tab.path);
     let saved = false;
     try {
       await writeFile(tab.path, content);
       saved = true;
-      const remaining = tabsRef.current.filter((t) => t.tabId !== tabId);
-      setTabs(remaining);
-      if (activeTabIdRef.current === tabId) {
-        setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
+      if (editEpochsRef.current!.unchanged(tabId, epoch)) {
+        const remaining = tabsRef.current.filter((t) => t.tabId !== tabId);
+        setTabs(remaining);
+        if (activeTabIdRef.current === tabId) {
+          setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
+        }
+      } else {
+        // 写盘期间又编辑了：不关标签。把基准推进到刚写盘的内容，DiffPane 会按
+        // 编辑器实时内容重判 dirty；下一次保存成功再关。
+        setTabs((prev) =>
+          prev.map((t) => (t.tabId === tabId && t.kind === "diff" ? { ...t, worktree: content } : t)),
+        );
       }
       showToast(tr("ed.saved", { name: tab.name }), "success");
       if (selectedRef.current) {
         void refreshBadge(selectedRef.current.path);
         void handleGitChanged();
       }
+      setGitPanelRefresh((n) => n + 1);
     } catch (e) {
       showError(String(e));
     } finally {
@@ -2527,9 +2616,13 @@ export default function App() {
 
   /// diff tab 编辑：同步 dirty 状态（内容非受控，保存时从编辑器读取）
   const handleDiffDirtyChange = useCallback((tabId: string, dirty: boolean) => {
-    setTabs((prev) =>
-      prev.map((t) => (t.tabId === tabId && t.kind === "diff" ? { ...t, dirty } : t)),
-    );
+    editEpochsRef.current!.bump(tabId);
+    setTabs((prev) => {
+      // 每键都会调：状态没变必须返回 prev 本身，否则 tabs 引用每键变化会让 App 整棵树重渲染
+      const target = prev.find((t) => t.tabId === tabId);
+      if (!target || target.kind !== "diff" || target.dirty === dirty) return prev;
+      return prev.map((t) => (t.tabId === tabId && t.kind === "diff" ? { ...t, dirty } : t));
+    });
   }, []);
 
   /// 外部修改横幅的「重新加载」：放弃标签里的未保存改动，读回磁盘版本
@@ -3272,7 +3365,7 @@ export default function App() {
         lspRoot={selected?.path ?? null}
         indent={`${settings.tabSize}`}
         onToast={showToast}
-        onGitChanged={handleGitChanged}
+        onGitChanged={handleBranchSwitched}
       />
       <SettingsModal
         open={settingsOpen}

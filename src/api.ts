@@ -92,6 +92,8 @@ export interface GitStatus {
   ahead: number;
   behind: number;
   conflicts: number;
+  /** 进行中的集成操作：merge / rebase（冲突后等待收尾）；null 表示没有 */
+  operation?: string | null;
   files: GitFileStatus[];
 }
 
@@ -359,6 +361,11 @@ export const gitMerge = (path: string, branch: string) =>
 /** 将当前分支变基到目标分支之上（工作区须干净） */
 export const gitRebase = (path: string, branch: string) =>
   invoke<string>("git_rebase_cmd", { path, branch });
+/** 冲突解决并暂存后继续 merge / rebase，或放弃本次操作 */
+export const gitMergeContinue = (path: string) => invoke<string>("git_merge_continue_cmd", { path });
+export const gitMergeAbort = (path: string) => invoke<string>("git_merge_abort_cmd", { path });
+export const gitRebaseContinue = (path: string) => invoke<string>("git_rebase_continue_cmd", { path });
+export const gitRebaseAbort = (path: string) => invoke<string>("git_rebase_abort_cmd", { path });
 export const gitUndoCommit = (path: string) => invoke<string>("git_undo_commit_cmd", { path });
 export const gitFetch = (path: string) => invoke<string>("git_fetch_cmd", { path });
 /** 克隆仓库：dest 为父目录，仓库子目录按地址自动命名；返回克隆出的仓库路径 */

@@ -187,18 +187,14 @@ pub fn git_info(path: &str) -> GitInfo {
         .ok()
         .and_then(|head| head.shorthand().map(|s| s.to_string()));
 
-    // 缓存键按仓库根（discover 到的那层）。`status_map` 只对"传入路径即 workdir"
-    // 的仓库出图，子仓库/裸仓库会得到空 map——那时回退到直接扫描，否则徽标的
-    // 脏文件数会跟着着色图一起退化成 0。
-    //
-    // 比较必须用 `same_dir` 而不是字符串相等：macOS 上 `/var/...` 实际是
-    // `/private/var/...` 的符号链接，`repo.workdir()` 给的是后者、且带尾斜杠，
-    // 前端传来的则是前者。字符串比会恒不相等 → 永远吃不到缓存、每帧重扫全仓。
+    // 缓存键按仓库根（discover 到的那层）。项目根可能是仓库的子目录（monorepo
+    // 子项目），以前只在 same_dir(workdir, path) 时用缓存，其它情况每次 git_info
+    // 都直接 repo_statuses 全仓扫——watcher 驱动的徽标刷新又把保存放大成幻灯片。
+    // 现在一律用 discover 出的 workdir 调 status_map_cached（它只接受 workdir 本身）；
+    // 没有 workdir 的裸仓库才退回直接扫描。
     let dirty_count = match repo.workdir() {
-        Some(workdir) if same_dir(workdir, Path::new(path)) => {
-            status_map_cached(workdir, false).len()
-        }
-        _ => repo_statuses(&repo).map(|s| s.len()).unwrap_or(0),
+        Some(workdir) => status_map_cached(workdir, false).len(),
+        None => repo_statuses(&repo).map(|s| s.len()).unwrap_or(0),
     };
 
     GitInfo {
@@ -345,6 +341,8 @@ pub struct GitStatus {
     pub ahead: usize,
     pub behind: usize,
     pub conflicts: usize,
+    /// 进行中的集成操作：merge / rebase（冲突后等待收尾）；null 表示没有
+    pub operation: Option<String>,
     pub files: Vec<GitFileStatus>,
 }
 
@@ -369,6 +367,19 @@ fn upstream_of(repo: &Repository, branch_name: &str) -> Option<(String, git2::Oi
         }
     }
     None
+}
+
+/// 仓库是否停在进行中的 merge / rebase（冲突后等待用户收尾）。
+/// repo.path() 是 gitdir（linked worktree 下也对），rebase 两种后端都要认。
+fn operation_in_progress(repo: &Repository) -> Option<&'static str> {
+    let gitdir = repo.path();
+    if gitdir.join("rebase-merge").exists() || gitdir.join("rebase-apply").exists() {
+        Some("rebase")
+    } else if gitdir.join("MERGE_HEAD").exists() {
+        Some("merge")
+    } else {
+        None
+    }
 }
 
 pub fn git_status(path: &str) -> Result<GitStatus, String> {
@@ -456,6 +467,7 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
         ahead,
         behind,
         conflicts,
+        operation: operation_in_progress(&repo).map(|s| s.to_string()),
         files,
     })
 }
@@ -941,7 +953,11 @@ fn git_cmd(path: &str, args: &[&str]) -> Command {
         .arg(path)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat");
+        .env("GIT_PAGER", "cat")
+        // `--` 只结束选项，不关 pathspec magic：仓库里若有一个叫 `:(glob)**` 的文件，
+        // 对它的单文件 `git add` / `git restore` / `git clean` 会被展开成整个仓库。
+        // 文件路径全部来自我们逐项传入的具体名字，应该一律按字面量解释。
+        .env("GIT_LITERAL_PATHSPECS", "1");
     // 清理可能劫持仓库定位/配置的环境变量（direnv、git worktree 等工具会设置），
     // 确保 git -C <path> 一定操作目标仓库
     for k in [
@@ -1478,6 +1494,25 @@ pub fn git_rebase(path: &str, branch: &str) -> Result<String, String> {
     git_cli(path, &["rebase", branch])
 }
 
+/// merge 冲突收尾：解决冲突并暂存（git add）之后，continue 完成合并提交。
+/// `-c core.editor=true`：GUI 里没有终端，git commit 若拉起编辑器会卡到 60s 超时。
+pub fn git_merge_continue(path: &str) -> Result<String, String> {
+    git_cli(path, &["-c", "core.editor=true", "merge", "--continue"])
+}
+
+pub fn git_merge_abort(path: &str) -> Result<String, String> {
+    git_cli(path, &["merge", "--abort"])
+}
+
+/// rebase 冲突收尾：每解决一个提交的冲突并暂存后 continue；同样禁止拉起编辑器。
+pub fn git_rebase_continue(path: &str) -> Result<String, String> {
+    git_cli(path, &["-c", "core.editor=true", "rebase", "--continue"])
+}
+
+pub fn git_rebase_abort(path: &str) -> Result<String, String> {
+    git_cli(path, &["rebase", "--abort"])
+}
+
 /// AI 提交信息素材：(完整变更文件清单, 暂存 diff)。
 /// 文件清单走 --name-status 且不截断——diff 超长被裁时模型仍能知道全部改动范围
 pub fn git_commit_material(path: &str) -> Result<(String, String), String> {
@@ -1760,6 +1795,33 @@ pub async fn git_merge_cmd(path: String, branch: String) -> Result<String, Strin
 #[tauri::command]
 pub async fn git_rebase_cmd(path: String, branch: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || git_rebase(&path, &branch))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn git_merge_continue_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_merge_continue(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_merge_abort_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_merge_abort(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_rebase_continue_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_rebase_continue(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_rebase_abort_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_rebase_abort(&path))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2331,6 +2393,147 @@ mod tests {
         let info = git_info(dir.to_str().unwrap());
         assert!(!info.is_git);
         assert_eq!(info.dirty_count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文件名里带 pathspec magic（`: (glob)**`）时，单文件暂存只能碰它自己。
+    /// `--` 只结束选项、不关闭 pathspec magic；不设 GIT_LITERAL_PATHSPECS 的
+    /// `git add -- ':(glob)**'` 会把全仓改动都暂存进来。
+    #[test]
+    fn pathspec_magic_in_file_name_is_literal() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "keep.txt", "one\n", "init");
+        std::fs::write(std::path::Path::new(&dir).join(":(glob)**"), "magic").unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("other.txt"), "other").unwrap();
+        git_stage(&dir, &[":(glob)**".to_string()]).unwrap();
+        let staged = git_cli(&dir, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged.trim(), ":(glob)**", "只应暂存这个文件，不能展开到全仓");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 项目根是仓库子目录（monorepo）时也要走仓库根的状态缓存：
+    /// 旧实现只在 same_dir(workdir, path) 时用缓存，否则每次 git_info 都全仓扫，
+    /// watcher 驱动的徽标刷新会把编辑放大成一串全仓 status。
+    #[test]
+    fn git_info_subdir_project_uses_status_cache() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "one\n", "init");
+        let sub = std::path::Path::new(&dir).join("pkg");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_str = sub.to_str().unwrap().to_string();
+
+        let first = git_info(&sub_str);
+        assert!(first.is_git);
+        assert_eq!(first.dirty_count, 0);
+
+        // TTL 内新增未跟踪文件：命中缓存时仍读 0；旧实现每次重扫会立刻变成 1
+        std::fs::write(sub.join("new.txt"), "x").unwrap();
+        let cached = git_info(&sub_str);
+        assert_eq!(cached.dirty_count, 0, "子目录项目应共享仓库根的状态缓存");
+
+        let fresh = status_map_cached(repo.workdir().unwrap(), true);
+        assert_eq!(fresh.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// merge 冲突后：状态里能看出「正在 merge」，解决并暂存后能 continue 收尾。
+    #[test]
+    fn merge_conflict_reports_operation_and_continues() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "conflict.txt", "base\n", "base");
+        let main = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("feature", &repo.head().unwrap().peel_to_commit().unwrap(), false).unwrap();
+        git_switch(&dir, "feature").unwrap();
+        commit_file(&repo, "conflict.txt", "feature\n", "feature change");
+        git_switch(&dir, &main).unwrap();
+        commit_file(&repo, "conflict.txt", "main\n", "main change");
+
+        assert!(git_merge(&dir, "feature").is_err(), "冲突时 merge 应失败并保留状态");
+        let st = git_status(&dir).unwrap();
+        assert_eq!(st.operation.as_deref(), Some("merge"));
+        assert_eq!(st.conflicts, 1);
+
+        // 未解决冲突时 continue 不能假装成功（让 git 把错误原样报出来）
+        assert!(git_merge_continue(&dir).is_err());
+
+        std::fs::write(std::path::Path::new(&dir).join("conflict.txt"), "resolved\n").unwrap();
+        git_stage(&dir, &["conflict.txt".to_string()]).unwrap();
+        git_merge_continue(&dir).unwrap();
+        let st = git_status(&dir).unwrap();
+        assert!(st.operation.is_none(), "收尾后应不再处于 merge 中");
+        assert_eq!(st.conflicts, 0);
+        assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().parent_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_conflict_can_be_aborted() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "conflict.txt", "base\n", "base");
+        let main = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("feature", &repo.head().unwrap().peel_to_commit().unwrap(), false).unwrap();
+        git_switch(&dir, "feature").unwrap();
+        commit_file(&repo, "conflict.txt", "feature\n", "feature change");
+        git_switch(&dir, &main).unwrap();
+        commit_file(&repo, "conflict.txt", "main\n", "main change");
+
+        assert!(git_merge(&dir, "feature").is_err());
+        git_merge_abort(&dir).unwrap();
+        let st = git_status(&dir).unwrap();
+        assert!(st.operation.is_none());
+        assert_eq!(st.conflicts, 0);
+        assert_eq!(std::fs::read_to_string(std::path::Path::new(&dir).join("conflict.txt")).unwrap(), "main\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// rebase 冲突后：operation=rebase，解决冲突并暂存后 continue 能收尾（rebase 没有这一步就走不下去）。
+    #[test]
+    fn rebase_conflict_reports_operation_and_continues() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "conflict.txt", "base\n", "base");
+        let main = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("feature", &repo.head().unwrap().peel_to_commit().unwrap(), false).unwrap();
+        git_switch(&dir, "feature").unwrap();
+        commit_file(&repo, "conflict.txt", "feature\n", "feature change");
+        git_switch(&dir, &main).unwrap();
+        commit_file(&repo, "conflict.txt", "main\n", "main change");
+        git_switch(&dir, "feature").unwrap();
+
+        assert!(git_rebase(&dir, &main).is_err());
+        let st = git_status(&dir).unwrap();
+        assert_eq!(st.operation.as_deref(), Some("rebase"));
+        assert!(st.conflicts >= 1);
+
+        std::fs::write(std::path::Path::new(&dir).join("conflict.txt"), "resolved\n").unwrap();
+        git_stage(&dir, &["conflict.txt".to_string()]).unwrap();
+        git_rebase_continue(&dir).unwrap();
+        let st = git_status(&dir).unwrap();
+        assert!(st.operation.is_none());
+        assert_eq!(st.conflicts, 0);
+        assert_eq!(git_cli(&dir, &["log", "-1", "--format=%s"]).unwrap(), "feature change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_conflict_can_be_aborted() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "conflict.txt", "base\n", "base");
+        let main = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("feature", &repo.head().unwrap().peel_to_commit().unwrap(), false).unwrap();
+        git_switch(&dir, "feature").unwrap();
+        commit_file(&repo, "conflict.txt", "feature\n", "feature change");
+        git_switch(&dir, &main).unwrap();
+        commit_file(&repo, "conflict.txt", "main\n", "main change");
+        git_switch(&dir, "feature").unwrap();
+
+        assert!(git_rebase(&dir, &main).is_err());
+        git_rebase_abort(&dir).unwrap();
+        let st = git_status(&dir).unwrap();
+        assert!(st.operation.is_none());
+        assert_eq!(st.conflicts, 0);
+        assert_eq!(std::fs::read_to_string(std::path::Path::new(&dir).join("conflict.txt")).unwrap(), "feature\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

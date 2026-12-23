@@ -23,16 +23,22 @@ fn config_path() -> Result<PathBuf, String> {
 
 /// 读取整个配置文件（不存在/为空返回空表）
 fn load_all() -> Result<BTreeMap<String, String>, String> {
-    let p = config_path()?;
-    if let Ok(meta) = fs::symlink_metadata(&p) {
+    load_all_at(&config_path()?)
+}
+
+/// `load_all` 的可测版本。注意「读不到」只有 NotFound 才能当空表：权限/IO/编码
+/// 错误必须上抛——否则下一次 secret_set 会拿只含新 key 的空 map 覆盖掉其它机密。
+fn load_all_at(p: &std::path::Path) -> Result<BTreeMap<String, String>, String> {
+    if let Ok(meta) = fs::symlink_metadata(p) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("~/.ark/config.json 必须是普通文件".to_string());
         }
     }
-    match fs::read_to_string(&p) {
+    match fs::read_to_string(p) {
         Ok(s) if s.trim().is_empty() => Ok(BTreeMap::new()),
         Ok(s) => serde_json::from_str(&s).map_err(|e| format!("解析 ~/.ark/config.json 失败：{e}")),
-        Err(_) => Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("读取 ~/.ark/config.json 失败：{e}")),
     }
 }
 
@@ -201,4 +207,36 @@ pub async fn secret_delete(
         Err(e) => logger::log(&logger, "error", "secrets", &format!("删除 {key_for_log} 失败：{e}")),
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 读取失败（权限等）绝不能当「空配置」：下一次 secret_set 会把其它 key 覆盖没。
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_is_an_error_not_an_empty_map() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ark-secrets-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        fs::write(&p, "{\"aiApiKey\":\"old-secret\"}").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = load_all_at(&p);
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(got.is_err(), "读不到配置必须报错，不能返回空 map 让下一次写入覆盖其它机密");
+    }
+
+    #[test]
+    fn missing_config_is_an_empty_map() {
+        let dir = std::env::temp_dir().join(format!("ark-secrets-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("nope.json");
+        assert!(load_all_at(&p).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

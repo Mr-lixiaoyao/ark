@@ -6310,3 +6310,47 @@ select.qi-input {
   max-height: calc(100vh - 16px);
   overflow-y: auto;
 }
+
+/* merge / rebase 冲突收尾横幅：一直可见直到解决或中止 */
+.gv-operation {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 12px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-lg);
+  background: var(--dirty-soft);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.gv-operation-title {
+  font-weight: 600;
+}
+.gv-operation-hint {
+  color: var(--red);
+  font-size: 11px;
+}
+.gv-operation-actions {
+  display: flex;
+  gap: 6px;
+}
+.gv-op-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  border-radius: var(--radius-sm);
+  padding: 3px 10px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.gv-op-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.gv-op-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.gv-op-btn.danger {
+  color: var(--red);
+}

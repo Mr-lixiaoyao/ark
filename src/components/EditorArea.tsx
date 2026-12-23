@@ -49,6 +49,11 @@ export type Tab =
       dirty: boolean;
       /** 非 undefined 时为提交历史 diff（只读）：head=父版本 worktree=提交版本 */
       rev?: string;
+      /** 工作区 diff 的来源：仓库根 + 仓库内相对路径（重读 HEAD 侧要用） */
+      repoRoot?: string;
+      relPath?: string;
+      /** 非脏 diff 重读内容后自增，DiffPane 据此把新内容灌回两个模型 */
+      refreshVersion?: number;
     };
 
 /** 普通文件标签（磁盘巡检按这个视图读写，见 disk-sync.ts） */
@@ -231,13 +236,21 @@ const FilePane = memo(function FilePane({
   // dirty 比较基准 = 最近一次落盘/重载的内容（保存成功后 App 会更新 content，
   // 编辑回退到保存点时 dirty 才能正确变回 false）
   const savedRef = useRef(content);
-  // 外部重载：token 自增时把新内容写进编辑器（会清 undo 栈，外部覆盖属可接受语义）
+  // content 变化只推进「已保存基准」并重新判定 dirty——绝不 setValue：
+  // 保存是异步的，写盘期间用户还能继续输入；此时 content 只是「刚写盘的那一版」，
+  // 编辑器的实时内容（较新）不能被它盖掉。旧实现同一个 effect 兼任 setValue，
+  // 保存回来会把多打的字回滚、并把 dirty 误清成 false（再按 ⌘S 直接被吞）。
   useEffect(() => {
     savedRef.current = content;
+    const ed = editors.get(tabId);
+    if (ed && !isDiff(ed)) onDirty(tabId, ed.getValue() !== content);
+  }, [content]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 外部重载：token 自增时把新内容写进编辑器（会清 undo 栈，外部覆盖属可接受语义）
+  useEffect(() => {
     if (reloadToken === 0) return; // 0 = 首次挂载，defaultValue 已带内容
     const ed = editors.get(tabId);
     if (ed && !isDiff(ed) && ed.getValue() !== content) ed.setValue(content);
-  }, [content, reloadToken]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [reloadToken]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (gitVersion === 0) return;
@@ -367,6 +380,30 @@ function DiffPane({
   const [initial] = useState(() => cache.get(tab.tabId) ?? tab.worktree);
   // 提交历史 diff（tab.rev）：两侧均为历史版本，只读、无脏标记、无 ⌘S
   const isCommitDiff = tab.rev !== undefined;
+  const refreshVersion = tab.refreshVersion ?? 0;
+  // onDidChangeModelContent 的闭包在挂载时定下：基线会随刷新/保存推进，必须读 ref 而不是初始 prop
+  const worktreeRef = useRef(tab.worktree);
+  worktreeRef.current = tab.worktree;
+  // 非脏 diff 被重读（refreshVersion 自增）：把新内容灌进两个模型，并刷新缓存。
+  // 不能直接依赖 modified prop：写盘期间又有输入时「基准推进」也会改 worktree，
+  // 那时不能 setValue，否则会把用户新打的字回滚。
+  useEffect(() => {
+    if (refreshVersion === 0) return;
+    const ed = editors.get(tab.tabId);
+    if (!ed || !isDiff(ed)) return;
+    const orig = ed.getOriginalEditor();
+    const mod = ed.getModifiedEditor();
+    if (orig.getValue() !== tab.head) orig.setValue(tab.head);
+    if (mod.getValue() !== tab.worktree) mod.setValue(tab.worktree);
+    cache.set(tab.tabId, tab.worktree);
+  }, [refreshVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 基线（worktree）变化后按编辑器实时内容重判 dirty：保存落盘期间如果又打字，
+  // handleSaveDiff 会把基准推进到刚写盘的内容，此时新增的字仍是未保存状态。
+  useEffect(() => {
+    const ed = editors.get(tab.tabId);
+    if (!ed || !isDiff(ed)) return;
+    onDiffDirtyChange(tab.tabId, ed.getModifiedEditor().getValue() !== tab.worktree);
+  }, [tab.worktree]); // eslint-disable-line react-hooks/exhaustive-deps
   // options 必须是稳定引用：@monaco-editor/react 按引用判等，每次渲染新对象就会
   // 对每个已挂载的 diff 编辑器重跑一次 updateOptions（上千项校验）
   const options = useMemo(
@@ -398,7 +435,7 @@ function DiffPane({
           me.onDidChangeModelContent(() => {
             const v = me.getValue();
             cache.set(tab.tabId, v);
-            onDiffDirtyChange(tab.tabId, v !== tab.worktree);
+            onDiffDirtyChange(tab.tabId, v !== worktreeRef.current);
           }),
         ];
         (ed as unknown as { __disposables?: monaco.IDisposable[] }).__disposables = disposables;
