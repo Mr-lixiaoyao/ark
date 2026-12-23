@@ -202,11 +202,56 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
   const sshPasswordPromptSeenRef = useRef<Set<number>>(new Set());
   const sshPasswordAutoSentRef = useRef<Set<number>>(new Set());
   const sshPasswordTailRef = useRef<Map<number, string>>(new Map());
+
+  /// 解析一段 SSH 输出：OSC cwd + 首次密码提示自动填充。
+  /// 会话注册前到达的输出会先被缓存，注册后由 openSshSession 补喂同一份处理逻辑。
+  const processSshOutput = useCallback((session: SessionInfo, data: string) => {
+    const id = session.id;
+    if (session.kind !== "ssh" || session.hostId == null) return;
+    let parser = cwdParsersRef.current.get(id);
+    if (!parser) {
+      parser = createCwdOscParser();
+      cwdParsersRef.current.set(id, parser);
+    }
+    for (const cwd of parser.feed(data)) onHostCwdRef.current?.(session.id, session.hostId, cwd);
+
+    // 首次 SSH 密码提示：自动送一次内存/保存的密码；密码绝不进日志。
+    const hostId = session.hostId;
+    const tail = ((sshPasswordTailRef.current.get(id) ?? "") + data).slice(-512);
+    // 只认 OpenSSH 的两种密码提示（user@host's password: / 行首 Password:）；
+    // 不能用泛化的 /password:/——SSH key 登录后第一次 sudo 提示会被误当成认证而灌入密码。
+    const passwordPrompt =
+      /@[^\r\n]*'s password:\s*$/i.test(tail) || /(?:^|\r?\n)Password:\s*$/i.test(tail);
+    if (!sshPasswordPromptSeenRef.current.has(id)) {
+      sshPasswordTailRef.current.set(id, tail);
+      if (passwordPrompt) {
+        sshPasswordPromptSeenRef.current.add(id);
+        sshPasswordTailRef.current.delete(id);
+        const password = getSshPasswordRef.current?.(hostId);
+        if (password) {
+          sshPasswordAutoSentRef.current.add(id);
+          void terminalInput(id, `${password}\n`).catch(() => {});
+        }
+      }
+    } else if (sshPasswordAutoSentRef.current.has(id)) {
+      // 自动发送后又出现密码提示，或明确 Permission denied：说明保存的密码不对。
+      // 用户一旦手动输入，onData 会清掉 autoSent，避免把后续 sudo 提示误判成 SSH 认证失败。
+      if (passwordPrompt || /Permission denied|Authentication failed/i.test(tail)) {
+        sshPasswordAutoSentRef.current.delete(id);
+        sshPasswordTailRef.current.delete(id);
+        onSshAuthFailedRef.current?.(hostId);
+      } else {
+        sshPasswordTailRef.current.set(id, tail);
+      }
+    }
+  }, []);
   /**
    * 正在建的会话（按目标格去重）。只挡同一格的重复请求——例如面板展开的自动建
    * 与同帧的 openSignal 撞车；不能做全局互斥，否则一键四格连开 3 个终端会被自己挡住。
    */
   const openingRef = useRef<Set<string>>(new Set());
+  /** xterm key handler 创建得早，重连回调通过 ref 取最新的那个 */
+  const reconnectRef = useRef<(sessionId: number) => void>(() => {});
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   /** 这一轮 visible 是因为「从主机库连接」才变 true：自动建本地 shell 的先让一步 */
@@ -215,6 +260,26 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
   const sashFrame = useRef<number | null>(null);
 
   // ===== 会话生命周期 =====
+
+  /// 释放一个会话在前端持有的全部资源（关闭 PTY + 销毁 xterm/解析缓存）。
+  /// 重连替换旧会话与用户关闭会话共用；不负责从 panes 里移除会话 id。
+  const releaseSessionResources = useCallback((id: number) => {
+    void terminalClose(id);
+    const h = handlesRef.current.get(id);
+    if (h) {
+      h.ro.disconnect();
+      h.semantic.dispose();
+      h.term.dispose();
+    }
+    handlesRef.current.delete(id);
+    hostRefs.current.delete(id);
+    pendingOutputRef.current.delete(id);
+    cwdParsersRef.current.delete(id);
+    sshPasswordPromptSeenRef.current.delete(id);
+    sshPasswordAutoSentRef.current.delete(id);
+    sshPasswordTailRef.current.delete(id);
+    shellInputTrackersRef.current.delete(id);
+  }, []);
 
   /// 新建一个会话（先建 PTY 拿到 id，再挂 xterm），返回新会话 id。
   /// paneId 指定放进哪个格；默认放进聚焦格（没有可用格时自动补一格）
@@ -259,8 +324,9 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
 
   /// 从主机库新开 SSH 会话。认证提示（密码/2FA/指纹）由 ssh 在 PTY 里输出，
   /// 与本地会话共用 xterm、布局、IME 与输出管线；只多带 kind/hostId/label。
+  /// replaceSessionId 用于断线重连：复用该会话所在的格子与标签位，替换旧会话。
   const openSshSession = useCallback(
-    async (hostId: number, label: string, paneId?: string): Promise<number | null> => {
+    async (hostId: number, label: string, paneId?: string, replaceSessionId?: number): Promise<number | null> => {
       const slot = paneId ?? focusedPaneIdRef.current ?? "auto";
       if (openingRef.current.has(slot)) return null;
       openingRef.current.add(slot);
@@ -273,48 +339,76 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       } finally {
         openingRef.current.delete(slot);
       }
-      applySessions((prev) => [...prev, { id, dir: label, kind: "ssh", hostId, label }]);
-      if (pendingExitRef.current.delete(id)) {
-        applySessions((prev) => prev.map((s) => (s.id === id ? { ...s, disconnected: true } : s)));
+      const replacePane =
+        replaceSessionId != null && sessionsRef.current.some((s) => s.id === replaceSessionId)
+          ? panesRef.current.find((p) => p.sessionIds.includes(replaceSessionId))
+          : undefined;
+      const info: SessionInfo = { id, dir: label, kind: "ssh", hostId, label };
+      if (pendingExitRef.current.delete(id)) info.disconnected = true;
+
+      if (replacePane && replaceSessionId != null) {
+        // 重连复用旧标签位：同一格、同一顺序替换成新会话，不新增标签。
+        applySessions((prev) => [...prev.filter((s) => s.id !== replaceSessionId), info]);
+        applyPanes((prev) =>
+          prev.map((p) =>
+            p.id === replacePane.id
+              ? {
+                  ...p,
+                  sessionIds: p.sessionIds.map((x) => (x === replaceSessionId ? id : x)),
+                  activeId: id,
+                  placeholder: false,
+                }
+              : p,
+          ),
+        );
+        releaseSessionResources(replaceSessionId);
+        setFocus(replacePane.id);
+      } else {
+        applySessions((prev) => [...prev, info]);
+        const live = (p: string | undefined) => !!p && panesRef.current.some((x) => x.id === p);
+        let target = paneId ?? focusedPaneIdRef.current;
+        if (!live(target)) {
+          target = nextPaneId();
+          applyLayout(() => ({ kind: "leaf", pane: target as string }));
+          applyPanes((prev) => [...prev, { id: target as string, sessionIds: [], activeId: null, placeholder: false }]);
+        }
+        applyPanes((prev) =>
+          prev.map((p) =>
+            p.id === target
+              ? { ...p, sessionIds: [...p.sessionIds, id], activeId: id, placeholder: false }
+              : p,
+          ),
+        );
+        setFocus(target);
       }
-      const live = (p: string | undefined) => !!p && panesRef.current.some((x) => x.id === p);
-      let target = paneId ?? focusedPaneIdRef.current;
-      if (!live(target)) {
-        target = nextPaneId();
-        applyLayout(() => ({ kind: "leaf", pane: target as string }));
-        applyPanes((prev) => [...prev, { id: target as string, sessionIds: [], activeId: null, placeholder: false }]);
-      }
-      applyPanes((prev) =>
-        prev.map((p) =>
-          p.id === target
-            ? { ...p, sessionIds: [...p.sessionIds, id], activeId: id, placeholder: false }
-            : p,
-        ),
-      );
-      setFocus(target);
+
+      // 终端刚启动时的 banner / 密码提示 / OSC 7 可能早于会话注册到达；输出监听这时
+      // 只会把它攒进 pendingOutputRef（拿不到 hostId 没法解析）。注册后在这里补喂
+      // 同一份解析逻辑，等 attachHost 再照旧把文本回放到 xterm。
+      const pending = pendingOutputRef.current.get(id);
+      if (pending && pending.chunks.length > 0) processSshOutput(info, pending.chunks.join(""));
       return id;
     },
-    [nextPaneId],
+    [nextPaneId, processSshOutput, releaseSessionResources],
   );
+
+  /// 断线重连：复用当前会话所在的格子和标签位，替换旧会话而不是新开标签。
+  const reconnectSession = useCallback(
+    (sessionId: number) => {
+      const session = sessionsRef.current.find((s) => s.id === sessionId);
+      if (!session || session.kind !== "ssh" || session.hostId == null || !session.disconnected) return;
+      const pane = panesRef.current.find((p) => p.sessionIds.includes(sessionId));
+      if (!pane) return;
+      void openSshSession(session.hostId, session.label ?? "", pane.id, sessionId);
+    },
+    [openSshSession],
+  );
+  reconnectRef.current = reconnectSession;
 
   /// 关闭会话：杀 PTY + 销毁 xterm；所属格被掏空就从布局里收拢（少一条多余分隔条）
   const closeSession = useCallback(
     (id: number) => {
-      void terminalClose(id);
-      const h = handlesRef.current.get(id);
-      if (h) {
-        h.ro.disconnect();
-        h.semantic.dispose();
-        h.term.dispose();
-      }
-      handlesRef.current.delete(id);
-      hostRefs.current.delete(id);
-      pendingOutputRef.current.delete(id);
-      cwdParsersRef.current.delete(id);
-      sshPasswordPromptSeenRef.current.delete(id);
-      sshPasswordAutoSentRef.current.delete(id);
-      sshPasswordTailRef.current.delete(id);
-      shellInputTrackersRef.current.delete(id);
+      releaseSessionResources(id);
       applySessions((prev) => prev.filter((s) => s.id !== id));
 
       const pane = panesRef.current.find((p) => p.sessionIds.includes(id));
@@ -351,7 +445,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         setFocus(next);
       }
     },
-    [nextPaneId],
+    [nextPaneId, releaseSessionResources],
   );
 
   // ===== 格 / 布局操作 =====
@@ -739,44 +833,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     const unlisten = listen<{ id: number; data: string }>("terminal://output", (e) => {
       const { id, data } = e.payload;
       const session = sessionsRef.current.find((s) => s.id === id);
-      if (session?.kind === "ssh" && session.hostId != null) {
-        let parser = cwdParsersRef.current.get(id);
-        if (!parser) {
-          parser = createCwdOscParser();
-          cwdParsersRef.current.set(id, parser);
-        }
-        for (const cwd of parser.feed(data)) onHostCwdRef.current?.(session.id, session.hostId, cwd);
-
-        // 首次 SSH 密码提示：自动送一次内存/保存的密码；密码绝不进日志。
-        const hostId = session.hostId;
-        const tail = ((sshPasswordTailRef.current.get(id) ?? "") + data).slice(-512);
-        // 只认 OpenSSH 的两种密码提示（user@host's password: / 行首 Password:）；
-        // 不能用泛化的 /password:/——SSH key 登录后第一次 sudo 提示会被误当成认证而灌入密码。
-        const passwordPrompt =
-          /@[^\r\n]*'s password:\s*$/i.test(tail) || /(?:^|\r?\n)Password:\s*$/i.test(tail);
-        if (!sshPasswordPromptSeenRef.current.has(id)) {
-          sshPasswordTailRef.current.set(id, tail);
-          if (passwordPrompt) {
-            sshPasswordPromptSeenRef.current.add(id);
-            sshPasswordTailRef.current.delete(id);
-            const password = getSshPasswordRef.current?.(hostId);
-            if (password) {
-              sshPasswordAutoSentRef.current.add(id);
-              void terminalInput(id, `${password}\n`).catch(() => {});
-            }
-          }
-        } else if (sshPasswordAutoSentRef.current.has(id)) {
-          // 自动发送后又出现密码提示，或明确 Permission denied：说明保存的密码不对。
-          // 用户一旦手动输入，onData 会清掉 autoSent，避免把后续 sudo 提示误判成 SSH 认证失败。
-          if (passwordPrompt || /Permission denied|Authentication failed/i.test(tail)) {
-            sshPasswordAutoSentRef.current.delete(id);
-            sshPasswordTailRef.current.delete(id);
-            onSshAuthFailedRef.current?.(hostId);
-          } else {
-            sshPasswordTailRef.current.set(id, tail);
-          }
-        }
-      }
+      if (session?.kind === "ssh" && session.hostId != null) processSshOutput(session, data);
       const h = handlesRef.current.get(id);
       if (h) {
         h.term.write(data);
@@ -828,7 +885,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       sshPasswordTailRef.current.clear();
       shellInputTrackersRef.current.clear();
     };
-  }, []);
+  }, [processSshOutput]);
 
   /// 会话宿主挂载：创建 xterm 并绑定；换格/布局重排导致容器更换时，把已有的
   /// xterm DOM 搬进新容器（重新 new Terminal 会丢屏幕内容——PTY 不会重放已打印的输出）
@@ -934,7 +991,19 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       const ime = createImeKeyFilter();
       textarea?.addEventListener("compositionstart", ime.onCompositionStart);
       textarea?.addEventListener("compositionend", ime.onCompositionEnd);
-      term.attachCustomKeyEventHandler((e) => ime.shouldHandle(e));
+      term.attachCustomKeyEventHandler((e) => {
+        if (!ime.shouldHandle(e)) return false;
+        // 断开的 SSH 会话里按 Enter = 重连（xterm 此时还在，把回车发给死 PTY 没意义）。
+        if (e.type === "keydown" && (e.key === "Enter" || e.code === "NumpadEnter")) {
+          const sess = sessionsRef.current.find((s) => s.id === id);
+          if (sess?.disconnected && sess.kind === "ssh") {
+            e.preventDefault();
+            reconnectRef.current(id);
+            return false;
+          }
+        }
+        return true;
+      });
 
       // 一个格一次容器变化 = 一次 fit + 一次 IPC。拖分隔条时 ResizeObserver 会按
       // 帧连发（4 格就是每秒上百次 invoke，Rust 那边还要抢全局 sessions 锁做 ioctl），
@@ -1148,7 +1217,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
               <button
                 type="button"
                 className="term-disconnected-btn"
-                onClick={() => void openSshSession(activeSession.hostId!, activeSession.label ?? "")}
+                onClick={() => reconnectSession(activeSession.id)}
               >
                 {t("term.reconnect")}
               </button>

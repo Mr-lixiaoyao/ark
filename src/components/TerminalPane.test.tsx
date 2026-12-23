@@ -40,10 +40,13 @@ const { FakeTerminal, outputHandlers } = vi.hoisted(() => {
     }
     dataHandler: ((data: string) => void) | null = null;
     buffer: unknown = null;
+    keyHandler: ((e: KeyboardEvent) => boolean) | null = null;
     onData(cb: (data: string) => void) {
       this.dataHandler = cb;
     }
-    attachCustomKeyEventHandler() {}
+    attachCustomKeyEventHandler(cb: (e: KeyboardEvent) => boolean) {
+      this.keyHandler = cb;
+    }
     onWriteParsed() {
       return { dispose() {} };
     }
@@ -506,7 +509,7 @@ describe("TerminalPane SSH 会话", () => {
     expect(tb.current!.activeId).toBe(tb.current!.sessions[0].id);
   });
 
-  it("terminal://exit 保留屏幕并显示重连；重连另开一个 SSH 会话", async () => {
+  it("terminal://exit 保留屏幕并显示重连；重连复用当前格子的标签而不是新开一个", async () => {
     const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 } });
     const first = tb.current!.sessions[0];
     await act(async () => {
@@ -525,7 +528,41 @@ describe("TerminalPane SSH 会话", () => {
     });
     await flush();
     expect(vi.mocked(terminalOpenSsh)).toHaveBeenCalledTimes(2);
-    expect(tb.current!.sessions).toHaveLength(2);
+    expect(tb.current!.sessions).toHaveLength(1);
+    const second = tb.current!.sessions[0];
+    expect(second.id).not.toBe(first.id);
+    expect(second.disconnected).toBeFalsy();
+    expect(tb.current!.activeId).toBe(second.id);
+    expect(document.querySelectorAll(".term-pane-tab")).toHaveLength(2); // 会话标签 + 加号
+  });
+
+  it("断开的 SSH 终端按 Enter 直接重连，并复用当前会话", async () => {
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 } });
+    const first = tb.current!.sessions[0];
+    await act(async () => {
+      emitExit(first.id);
+    });
+    await flush();
+    const handler = FakeTerminal.instances[0].keyHandler;
+    expect(handler).not.toBeNull();
+    const preventDefault = vi.fn();
+    let allowed = true;
+    await act(async () => {
+      allowed = handler!({
+        type: "keydown",
+        key: "Enter",
+        code: "Enter",
+        keyCode: 13,
+        isComposing: false,
+        preventDefault,
+      } as unknown as KeyboardEvent);
+    });
+    await flush();
+    expect(preventDefault).toHaveBeenCalled();
+    expect(allowed).toBe(false);
+    expect(vi.mocked(terminalOpenSsh)).toHaveBeenCalledTimes(2);
+    expect(tb.current!.sessions).toHaveLength(1);
+    expect(tb.current!.sessions[0].id).not.toBe(first.id);
   });
 });
 
@@ -586,6 +623,28 @@ describe("TerminalPane 拖入上传落点", () => {
 });
 
 describe("TerminalPane SSH 密码自动填充", () => {
+  it("会话注册前到达的首次密码提示，在注册后仍会自动填充一次", async () => {
+    let resolveOpen!: (id: number) => void;
+    vi.mocked(terminalOpenSsh).mockImplementation(
+      () => new Promise<number>((resolve) => {
+        resolveOpen = resolve;
+      }),
+    );
+    const getSshPassword = vi.fn(() => "s3cret");
+    const tb = await mount({ openSshSignal: { hostId: 7, label: "web-01", n: 1 }, getSshPassword });
+    expect(tb.current!.sessions).toHaveLength(0);
+    await act(async () => {
+      emitOutput(1, "root@10.0.0.7's password: ");
+    });
+    await act(async () => {
+      resolveOpen(1);
+      await Promise.resolve();
+    });
+    await flush();
+    expect(tb.current!.sessions).toHaveLength(1);
+    expect(vi.mocked(terminalInput).mock.calls.filter(([id, data]) => id === 1 && data === "s3cret\n")).toHaveLength(1);
+  });
+
   it("首次密码提示自动发送一次；用户输入后不再把 sudo 提示当认证失败", async () => {
     const getSshPassword = vi.fn(() => "s3cret");
     const onSshAuthFailed = vi.fn();
