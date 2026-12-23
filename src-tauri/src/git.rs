@@ -953,11 +953,7 @@ fn git_cmd(path: &str, args: &[&str]) -> Command {
         .arg(path)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
-        // `--` 只结束选项，不关 pathspec magic：仓库里若有一个叫 `:(glob)**` 的文件，
-        // 对它的单文件 `git add` / `git restore` / `git clean` 会被展开成整个仓库。
-        // 文件路径全部来自我们逐项传入的具体名字，应该一律按字面量解释。
-        .env("GIT_LITERAL_PATHSPECS", "1");
+        .env("GIT_PAGER", "cat");
     // 清理可能劫持仓库定位/配置的环境变量（direnv、git worktree 等工具会设置），
     // 确保 git -C <path> 一定操作目标仓库
     for k in [
@@ -1068,7 +1064,10 @@ pub fn git_stage(path: &str, files: &[String]) -> Result<String, String> {
     if files.is_empty() {
         return Err("未选择任何文件".to_string());
     }
-    let mut args = vec!["add", "--"];
+    // --literal-pathspecs：`--` 只结束选项，不关 pathspec magic。仓库里若有一个叫
+    // `:(glob)**` 的文件，对它的单文件 add / restore / clean 会被展开成整个仓库。
+    // 不能全局设 GIT_LITERAL_PATHSPECS：那会弄坏 git stash push -u（未跟踪文件留在工作区）。
+    let mut args = vec!["--literal-pathspecs", "add", "--"];
     args.extend(files.iter().map(|s| s.as_str()));
     git_cli(path, &args)
 }
@@ -1078,7 +1077,7 @@ pub fn git_unstage(path: &str, files: &[String]) -> Result<String, String> {
     if files.is_empty() {
         return Err("未选择任何文件".to_string());
     }
-    let mut args = vec!["reset", "HEAD", "--"];
+    let mut args = vec!["--literal-pathspecs", "reset", "HEAD", "--"];
     args.extend(files.iter().map(|s| s.as_str()));
     git_cli(path, &args)
 }
@@ -1513,6 +1512,64 @@ pub fn git_rebase_abort(path: &str) -> Result<String, String> {
     git_cli(path, &["rebase", "--abort"])
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct GitStashEntry {
+    pub index: usize,
+    pub oid: String,
+    pub message: String,
+}
+
+/// 把工作区改动存进 stash；message 为空时不传 -m（用 git 默认的 WIP 信息）。
+pub fn git_stash_push(path: &str, message: &str, include_untracked: bool) -> Result<String, String> {
+    let mut args: Vec<&str> = vec!["stash", "push"];
+    if include_untracked {
+        args.push("--include-untracked");
+    }
+    if !message.trim().is_empty() {
+        args.push("-m");
+        args.push(message.trim());
+    }
+    git_cli(path, &args)
+}
+
+/// 读 stash 列表。输出用 %x1f 分隔，避免 stash 信息里的空格/冒号干扰解析。
+pub fn git_stash_list(path: &str) -> Result<Vec<GitStashEntry>, String> {
+    let out = git_cli(path, &["stash", "list", "--format=%gd%x1f%H%x1f%gs"])?;
+    let mut list = Vec::new();
+    for (i, line) in out.lines().enumerate() {
+        let mut parts = line.split('\u{1f}');
+        let selector = parts.next().unwrap_or("");
+        let oid = parts.next().unwrap_or("").to_string();
+        let message = parts.next().unwrap_or("").to_string();
+        let index = selector
+            .trim_start_matches("stash@{")
+            .trim_end_matches('}')
+            .parse::<usize>()
+            .unwrap_or(i);
+        list.push(GitStashEntry { index, oid, message });
+    }
+    Ok(list)
+}
+
+fn stash_ref(index: usize) -> String {
+    format!("stash@{{{index}}}")
+}
+
+pub fn git_stash_apply(path: &str, index: usize) -> Result<String, String> {
+    let r = stash_ref(index);
+    git_cli(path, &["stash", "apply", &r])
+}
+
+pub fn git_stash_pop(path: &str, index: usize) -> Result<String, String> {
+    let r = stash_ref(index);
+    git_cli(path, &["stash", "pop", &r])
+}
+
+pub fn git_stash_drop(path: &str, index: usize) -> Result<String, String> {
+    let r = stash_ref(index);
+    git_cli(path, &["stash", "drop", &r])
+}
+
 /// AI 提交信息素材：(完整变更文件清单, 暂存 diff)。
 /// 文件清单走 --name-status 且不截断——diff 超长被裁时模型仍能知道全部改动范围
 pub fn git_commit_material(path: &str) -> Result<(String, String), String> {
@@ -1569,9 +1626,9 @@ pub fn git_discard(path: &str, files: &[String]) -> Result<String, String> {
         }
         Ok(())
     };
-    run(&["restore", "--"], &tracked, &mut out)?;
-    run(&["checkout", "--"], &conflicted, &mut out)?;
-    run(&["clean", "-f", "-d", "--"], &untracked, &mut out)?;
+    run(&["--literal-pathspecs", "restore", "--"], &tracked, &mut out)?;
+    run(&["--literal-pathspecs", "checkout", "--"], &conflicted, &mut out)?;
+    run(&["--literal-pathspecs", "clean", "-f", "-d", "--"], &untracked, &mut out)?;
     Ok(out)
 }
 
@@ -1822,6 +1879,41 @@ pub async fn git_rebase_continue_cmd(path: String) -> Result<String, String> {
 #[tauri::command]
 pub async fn git_rebase_abort_cmd(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || git_rebase_abort(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_stash_push_cmd(path: String, message: String, include_untracked: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_stash_push(&path, &message, include_untracked))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_stash_list_cmd(path: String) -> Result<Vec<GitStashEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_stash_list(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_stash_apply_cmd(path: String, index: usize) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_stash_apply(&path, index))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_stash_pop_cmd(path: String, index: usize) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_stash_pop(&path, index))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn git_stash_drop_cmd(path: String, index: usize) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_stash_drop(&path, index))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2534,6 +2626,46 @@ mod tests {
         assert!(st.operation.is_none());
         assert_eq!(st.conflicts, 0);
         assert_eq!(std::fs::read_to_string(std::path::Path::new(&dir).join("conflict.txt")).unwrap(), "feature\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// stash 最基本闭环：push → list → apply → pop → drop。
+    #[test]
+    fn git_stash_roundtrip() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "one\n", "init");
+        std::fs::write(std::path::Path::new(&dir).join("a.txt"), "two\n").unwrap();
+
+        git_stash_push(&dir, "wip test", false).unwrap();
+        let list = git_stash_list(&dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].index, 0);
+        assert!(list[0].message.contains("wip test"), "message: {}", list[0].message);
+        assert_eq!(std::fs::read_to_string(std::path::Path::new(&dir).join("a.txt")).unwrap(), "one\n");
+
+        git_stash_apply(&dir, 0).unwrap();
+        assert_eq!(std::fs::read_to_string(std::path::Path::new(&dir).join("a.txt")).unwrap(), "two\n");
+        assert_eq!(git_stash_list(&dir).unwrap().len(), 1, "apply 不应删除 stash");
+        // apply 后工作区已经带改动，直接 pop 会再套一次而冲突；先回到基线再 pop
+        git_cli(&dir, &["restore", "a.txt"]).unwrap();
+        git_stash_pop(&dir, 0).unwrap();
+        assert_eq!(std::fs::read_to_string(std::path::Path::new(&dir).join("a.txt")).unwrap(), "two\n");
+        assert!(git_stash_list(&dir).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// push 可选包含未跟踪文件；drop 只删 stash 记录。
+    #[test]
+    fn git_stash_push_can_include_untracked_and_drop() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "one\n", "init");
+        std::fs::write(std::path::Path::new(&dir).join("new.txt"), "new").unwrap();
+        git_stash_push(&dir, "", true).unwrap();
+        assert!(!std::path::Path::new(&dir).join("new.txt").exists(), "未跟踪文件也应进入 stash");
+        assert_eq!(git_stash_list(&dir).unwrap().len(), 1);
+        git_stash_drop(&dir, 0).unwrap();
+        assert!(git_stash_list(&dir).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -366,6 +366,21 @@ export const gitMergeContinue = (path: string) => invoke<string>("git_merge_cont
 export const gitMergeAbort = (path: string) => invoke<string>("git_merge_abort_cmd", { path });
 export const gitRebaseContinue = (path: string) => invoke<string>("git_rebase_continue_cmd", { path });
 export const gitRebaseAbort = (path: string) => invoke<string>("git_rebase_abort_cmd", { path });
+export interface GitStashEntry {
+  index: number;
+  oid: string;
+  message: string;
+}
+export const gitStashList = (path: string) => invoke<GitStashEntry[]>("git_stash_list_cmd", { path });
+export const gitStashPush = (path: string, message: string, includeUntracked: boolean) =>
+  invoke<string>("git_stash_push_cmd", { path, message, includeUntracked });
+export const gitStashApply = (path: string, index: number) =>
+  invoke<string>("git_stash_apply_cmd", { path, index });
+export const gitStashPop = (path: string, index: number) =>
+  invoke<string>("git_stash_pop_cmd", { path, index });
+export const gitStashDrop = (path: string, index: number) =>
+  invoke<string>("git_stash_drop_cmd", { path, index });
+
 export const gitUndoCommit = (path: string) => invoke<string>("git_undo_commit_cmd", { path });
 export const gitFetch = (path: string) => invoke<string>("git_fetch_cmd", { path });
 /** 克隆仓库：dest 为父目录，仓库子目录按地址自动命名；返回克隆出的仓库路径 */

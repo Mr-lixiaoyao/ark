@@ -11,6 +11,8 @@ import {
   gitStatus,
   gitMergeContinue,
   gitRebaseAbort,
+  gitStashList,
+  gitStashApply,
 } from "../api";
 import type { AskFn } from "./QuickInput";
 
@@ -41,6 +43,11 @@ vi.mock("../api", () => ({
   gitMergeAbort: vi.fn(),
   gitRebaseContinue: vi.fn(),
   gitRebaseAbort: vi.fn(),
+  gitStashList: vi.fn(),
+  gitStashPush: vi.fn(),
+  gitStashApply: vi.fn(),
+  gitStashPop: vi.fn(),
+  gitStashDrop: vi.fn(),
   gitUndoCommit: vi.fn(),
   generateCommitMessage: vi.fn(),
 }));
@@ -81,6 +88,7 @@ beforeEach(() => {
   vi.mocked(gitCommit).mockResolvedValue("abc123");
   vi.mocked(gitPush).mockResolvedValue("up-to-date");
   vi.mocked(gitPull).mockResolvedValue("up-to-date");
+  vi.mocked(gitStashList).mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -381,5 +389,21 @@ describe("GitPanel 冲突收尾", () => {
       await Promise.resolve();
     });
     expect(gitRebaseAbort).toHaveBeenCalledWith("/tmp/repo");
+  });
+});
+
+
+describe("GitPanel stash", () => {
+  it("Stash 列表显示并可应用", async () => {
+    vi.mocked(gitStashList).mockResolvedValue([{ index: 0, oid: "abc", message: "WIP on main: test" }]);
+    await renderPanel();
+    expect(container.textContent).toContain("Stash（1）");
+    const apply = container.querySelector(".gv-stash-actions .gv-op-btn")! as HTMLButtonElement;
+    expect(apply.textContent).toBe("应用");
+    await act(async () => {
+      apply.click();
+      await Promise.resolve();
+    });
+    expect(gitStashApply).toHaveBeenCalledWith("/tmp/repo", 0);
   });
 });

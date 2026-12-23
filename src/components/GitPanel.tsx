@@ -16,6 +16,11 @@ import {
   gitRebase,
   gitRebaseContinue,
   gitRebaseAbort,
+  gitStashList,
+  gitStashPush,
+  gitStashApply,
+  gitStashPop,
+  gitStashDrop,
   gitBranches,
   gitPull,
   gitPush,
@@ -33,6 +38,7 @@ import {
   type GitLogEntry,
   type GitRemote,
   type GitStatus,
+  type GitStashEntry,
   type ProjectInfo,
 } from "../api";
 import { useT } from "../i18n";
@@ -149,6 +155,7 @@ const BUSY_KEYS: { key: string; label: string }[] = [
   { key: "ai", label: "git.busyAi" },
   { key: "remote", label: "git.busyRemote" },
   { key: "operation", label: "git.busyOperation" },
+  { key: "stash", label: "git.stashBusy" },
 ];
 
 /**
@@ -437,6 +444,7 @@ export const GitPanel = memo(function GitPanel({
   const [menuOpen, setMenuOpen] = useState(false);
   const [commitMenuOpen, setCommitMenuOpen] = useState(false);
   const [logs, setLogs] = useState<GitLogEntry[] | null>(null);
+  const [stashes, setStashes] = useState<GitStashEntry[] | null>(null);
   const [remotes, setRemotes] = useState<GitRemote[] | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const commitMenuRef = useRef<HTMLDivElement>(null);
@@ -599,6 +607,15 @@ export const GitPanel = memo(function GitPanel({
       // 读失败保持旧列表（或 null）：历史只是辅助信息，不打扰用户
     }
   }, [projectPath, isGit]);
+  // Stash 列表：失败静默（辅助信息，不打扰当前操作）
+  const loadStashes = useCallback(async () => {
+    if (!projectPath || !isGit) return;
+    try {
+      setStashes(await gitStashList(projectPath));
+    } catch {
+      setStashes(null);
+    }
+  }, [projectPath, isGit]);
   const commitGraph = useMemo(() => buildCommitGraph(logs ?? []), [logs]);
   // Intl.DateTimeFormat 不便宜，而提交列表每行要两处时间串（title + 正文）。
   // 60 条提交就是 120 次格式化，且会在「提交信息每敲一个字」时全部重跑一遍——
@@ -645,6 +662,7 @@ export const GitPanel = memo(function GitPanel({
     setStatus(null);
     setCommitMsg("");
     setLogs(null);
+    setStashes(null);
     setRemotes(null);
     setOpenCommit(null);
     setCommitFiles({});
@@ -652,13 +670,14 @@ export const GitPanel = memo(function GitPanel({
     if (isGit) {
       void loadStatus();
       void loadLogs();
+      void loadStashes();
     }
-  }, [projectPath, isGit, loadStatus, loadLogs]);
+  }, [projectPath, isGit, loadStatus, loadLogs, loadStashes]);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadStatus(), loadLogs()]);
+    await Promise.all([loadStatus(), loadLogs(), loadStashes()]);
     onGitChanged();
-  }, [loadStatus, loadLogs, onGitChanged]);
+  }, [loadStatus, loadLogs, loadStashes, onGitChanged]);
   // 手动刷新按钮：与 refreshAll 的区别只在「要有反馈」——置 refreshing 让 spinner 真的转，
   // 并在结束时用 toast 报告结果。自动化刷新（操作后 / 外部信号）不走这里，避免每次
   // 提交/暂存都弹提示。
@@ -682,8 +701,8 @@ export const GitPanel = memo(function GitPanel({
     refreshSignalRef.current = refreshSignal;
     // 只重读面板自己的数据：调用方（保存 / 文件树操作 / 切分支）已经刷新过树和徽标。
     // 走 refreshAll 会再调 onGitChanged → 外部又 bump refreshSignal → 刷新回环。
-    if (isGit) void Promise.all([loadStatus(), loadLogs()]);
-  }, [refreshSignal, isGit, loadStatus, loadLogs]);
+    if (isGit) void Promise.all([loadStatus(), loadLogs(), loadStashes()]);
+  }, [refreshSignal, isGit, loadStatus, loadLogs, loadStashes]);
 
   /// 认证 / 提交身份引导上下文（网络操作失败时弹引导框录入并自动重试）
   const authCtx = useMemo(
@@ -1163,6 +1182,49 @@ export const GitPanel = memo(function GitPanel({
     }
   };
 
+  /// 把当前改动存进 stash（可勾选带上未跟踪文件）
+  const doStashPush = async () => {
+    if (!project) return;
+    const vals = await ask({
+      title: t("git.stashPushTitle"),
+      fields: [
+        { placeholder: t("git.stashMessagePlaceholder") },
+        { label: t("git.stashIncludeUntracked"), checkbox: { initial: true } },
+      ],
+    });
+    if (vals === null) return;
+    setBusyBoth("stash");
+    try {
+      const out = await gitStashPush(project.path, vals[0]?.trim() ?? "", vals[1] === "1");
+      onToast(out ? `${t("git.stashPushed")}：${out}` : t("git.stashPushed"));
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      await refreshAll();
+      setBusyBoth(null);
+    }
+  };
+
+  const doStashAction = async (index: number, action: "apply" | "pop" | "drop") => {
+    if (!project) return;
+    if (action === "drop" && (await ask({ title: t("git.stashDropConfirm") })) === null) return;
+    setBusyBoth("stash");
+    try {
+      const out = action === "apply"
+        ? await gitStashApply(project.path, index)
+        : action === "pop"
+          ? await gitStashPop(project.path, index)
+          : await gitStashDrop(project.path, index);
+      const base = action === "apply" ? t("git.stashApplied") : action === "pop" ? t("git.stashPopped") : t("git.stashDropped");
+      onToast(out ? `${base}：${out}` : base);
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      await refreshAll();
+      setBusyBoth(null);
+    }
+  };
+
   /// merge / rebase 冲突后的收尾：解决冲突并暂存 → 继续；或中止本次操作
   const doOperation = async (kind: "continue" | "abort") => {
     if (!project || !status?.operation) return;
@@ -1305,6 +1367,9 @@ export const GitPanel = memo(function GitPanel({
                   {t("git.deleteBranch")}
                 </button>
                 <div className="gv-menu-sep" />
+                <button className="gv-menu-item" disabled={busy !== null} onClick={() => void doStashPush()}>
+                  {t("git.stashPush")}
+                </button>
                 <button className="gv-menu-item" disabled={busy !== null} onClick={() => void doUndoCommit()}>
                   {t("git.undoCommit")}
                 </button>
@@ -1579,6 +1644,32 @@ export const GitPanel = memo(function GitPanel({
                     </div>
                   ))
                 )}
+                </Collapse>
+              </div>
+            )}
+            {stashes && stashes.length > 0 && (
+              <div className="gv-stashes">
+                <div className="gv-group-head" onClick={() => toggleGroup("stash")}>
+                  <Chevron open={groupOpen("stash")} size={15} />
+                  <span className="gv-group">{t("git.stashTitle", { n: stashes.length })}</span>
+                </div>
+                <Collapse open={groupOpen("stash")}>
+                  {stashes.map((s) => (
+                    <div key={s.oid} className="gv-stash-item">
+                      <span className="gv-stash-msg" title={s.message}>{s.message}</span>
+                      <span className="gv-stash-actions">
+                        <button className="gv-op-btn" disabled={busy !== null} onClick={() => void doStashAction(s.index, "apply")}>
+                          {t("git.stashApplyShort")}
+                        </button>
+                        <button className="gv-op-btn" disabled={busy !== null} onClick={() => void doStashAction(s.index, "pop")}>
+                          {t("git.stashPopShort")}
+                        </button>
+                        <button className="gv-op-btn danger" disabled={busy !== null} onClick={() => void doStashAction(s.index, "drop")}>
+                          {t("git.stashDropShort")}
+                        </button>
+                      </span>
+                    </div>
+                  ))}
                 </Collapse>
               </div>
             )}
