@@ -6,15 +6,15 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   NODE_OPTIONS: --max-old-space-size=4096
 
 jobs:
-  check:
+  publish:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -24,10 +24,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-      - run: npm ci
+      - name: Install frontend dependencies
+        run: npm ci
       - name: Verify tag matches app version
         shell: bash
         run: |
@@ -42,37 +44,8 @@ jobs:
             process.exit(1);
           }
           NODE
-      - run: npm run check
-
-  publish:
-    needs: check
-    runs-on: macos-latest
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            label: Apple-Silicon
-          - target: x86_64-apple-darwin
-            label: Intel
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Run checks
+        run: npm run check
       - name: Configure optional Apple signing
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -99,7 +72,7 @@ jobs:
               echo "$name=$value" >> "$GITHUB_ENV"
             fi
           done
-      - name: Build and upload release assets
+      - name: Build universal app and upload release assets
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -107,13 +80,13 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Ark ${{ github.ref_name }}"
           releaseBody: |
-            安装包见下方 Assets（Apple Silicon 与 Intel 各一份）。
+            安装包见下方 Assets：一个同时支持 Apple Silicon 与 Intel 的 universal `.dmg`。
 
-            - 下载对应架构的 `.dmg`，打开后把 Ark 拖进 Applications。
+            - 下载 `.dmg`，打开后把 Ark 拖进 Applications。
             - 首次打开如被 Gatekeeper 拦截：右键 Ark.app → 打开。没有配置 Apple 签名证书的构建是 ad-hoc 签名，未经过 Apple 公证。
 
             该版本正文由 GitHub 自动生成，详见 CHANGELOG.md。
           releaseDraft: true
           prerelease: ${{ secrets.APPLE_CERTIFICATE == '' }}
           generateReleaseNotes: true
-          args: --target ${{ matrix.target }} --bundles app,dmg
+          args: --target universal-apple-darwin --bundles app,dmg
