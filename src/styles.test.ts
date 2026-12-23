@@ -206,4 +206,12 @@ describe("styles.css", () => {
     expect(menu).toMatch(/background:\s*var\(--bg-elevated\)/);
     expect(css).toMatch(/\.ctx-item:hover[^{]*\{[^}]*background:\s*var\(--accent-soft\)/);
   });
+
+  // overflow-x:auto 会把 overflow-y 也变 auto；活动标签 margin-bottom:-1px 多出来的
+  // 1px scrollHeight 会让标签条右侧冒一条竖滚动条（只剩横向滚动能留）。
+  it("标签条只允许横向滚动，不能因活动标签的 1px 下溢出竖滚动条", () => {
+    const bar = css.match(/\.tab-bar\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(bar).toMatch(/overflow-x:\s*auto/);
+    expect(bar).toMatch(/overflow-y:\s*(?:hidden|clip)/);
+  });
 });

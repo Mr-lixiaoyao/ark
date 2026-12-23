@@ -1652,6 +1652,11 @@ body[data-platform="macos"] .title-bar {
   /* 纸栈：标签条不铺底色，只留一条发丝线；浮起来的是活动标签那张纸 */
   border-bottom: 1px solid var(--seam);
   overflow-x: auto;
+  /* overflow-x: auto 会把 overflow-y 也按 auto 算；活动标签的 margin-bottom:-1px 让
+     scrollHeight 比 clientHeight 多 1px，标签条右侧就会冒一条竖滚动条。 */
+  overflow-y: hidden;
+  /* 保留活动标签盖住底部发丝线的那 1px（不支持的浏览器会退化成普通裁剪）。 */
+  overflow-clip-margin: 1px;
 }
 .tab {
   position: relative;
