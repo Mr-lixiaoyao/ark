@@ -11,6 +11,10 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 - hot exit：退出时保存未保存的本地文本缓冲，下次启动自动恢复（磁盘有变时提示外部修改）。
 - diff 标签会随保存 / 外部改动 / 切回标签重读非脏内容。
 
+### 改进
+
+- 新应用图标「折光帆」：更深的蓝色渐变、折纸帆的折面与光影，水波带上 commit 节点；源文件在 `src-tauri/icons/icon-source.svg`，favicon 同步替换。
+
 ### 修复
 
 - 保存文件、状态栏切分支后 Git 面板不刷新。
