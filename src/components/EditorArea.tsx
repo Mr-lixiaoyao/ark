@@ -1067,7 +1067,7 @@ export const EditorArea = memo(function EditorArea({
                   </div>
                   {shouldPreviewTab(tab, previewMode) && (
                     <MarkdownPreview
-                      content={previewSrc[tab.tabId] ?? tab.content}
+                      content={previewSrc[tab.tabId] ?? tab.restoredDraft ?? tab.content}
                       fileDir={dirOf(tab.path)}
                       onOpenPath={onOpenPath ?? null}
                     />

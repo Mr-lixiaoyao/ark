@@ -19,7 +19,6 @@ import {
   getGitInfo,
   getSetting,
   gitClone,
-  hotExitClear,
   hotExitLoad,
   hotExitSave,
   gitFileAtHead,
@@ -189,6 +188,8 @@ export default function App() {
   // sidebarOpen 的同步镜像：toggleSidebar 在事件回调里读它算下一态，
   // 不能靠先 setSidebarOpen 再读 state（同一轮里还是旧值）
   const sidebarOpenRef = useRef(true);
+  // afterFsChange 在 handleGitChanged 之前定义；用 ref 解掉声明顺序（TDZ）
+  const handleGitChangedRef = useRef<() => void>(() => {});
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   // 项目总览当前查看的项目。单击项目只改变它，不切换实际工作区。
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -219,6 +220,8 @@ export default function App() {
   const liveContentsRef = useRef(new Map<string, string>());
   // 编辑世代：diff 保存落盘期间若又编辑过，回来时不能关标签（会丢掉新输入）
   const editEpochsRef = useRef<EditEpochs | null>(null);
+  // diff 重读的请求序号：并发响应乱序时只接受最新一次（旧结果不能覆盖新内容）
+  const diffRefreshSeqRef = useRef(new Map<string, number>());
   if (!editEpochsRef.current) editEpochsRef.current = createEditEpochs();
   // 命令面板（⌘⇧P）
   const [commandOpen, setCommandOpen] = useState(false);
@@ -1318,10 +1321,12 @@ export default function App() {
   const afterFsChange = useCallback(async () => {
     const proj = selectedRef.current;
     if (!proj) return;
-    bumpTree();
     setGitPanelRefresh((n) => n + 1);
     void refreshBadge(proj.path);
-  }, [bumpTree, refreshBadge]);
+    // 树操作也改了工作区：状态栏的 activeRepoGit 要跟 GitPanel 的操作一样，
+    // 经 handleGitChanged → getGitInfo(activeRepo) 刷新（含 bumpTree 与 diff 重读）
+    handleGitChangedRef.current();
+  }, [refreshBadge]);
 
   /** p 是否等于 ancestor 或在它的子树内（路径边界判断，别用裸 startsWith） */
   const isUnder = (p: string, ancestor: string) => p === ancestor || p.startsWith(`${ancestor}/`);
@@ -1656,8 +1661,11 @@ export default function App() {
         try {
           const drafts = await hotExitLoad();
           if (drafts.length > 0) {
-            startupTabs = applyHotExitDrafts(restoredTabs, drafts);
-            await hotExitClear();
+            const applied = applyHotExitDrafts(restoredTabs, drafts);
+            startupTabs = applied.tabs;
+            // 只把「已被套用」的草稿清掉；没套用的（标签不在恢复列表 / 读失败）
+            // 必须留到下次，不能因为一条没恢复成功就把整份未保存内容删光。
+            await hotExitSave(applied.skipped);
           }
         } catch (e) {
           void logAdd("warn", "hot-exit", `读取未保存草稿失败：${e}`);
@@ -1879,7 +1887,7 @@ export default function App() {
           const drafts: HotExitDraft[] = [];
           for (const t of dirty) {
             if (t.kind !== "file" || t.remote) continue;
-            const live = liveContentsRef.current.get(t.tabId) ?? t.content ?? "";
+            const live = liveContentsRef.current.get(t.tabId) ?? t.restoredDraft ?? t.content ?? "";
             if (live === (t.content ?? "")) continue; // 脏标记残留，与磁盘一致就不用存
             drafts.push({ path: t.path, name: t.name, content: live, disk_stamp: t.diskStamp });
           }
@@ -2341,12 +2349,17 @@ export default function App() {
   const refreshDiffTab = useCallback(async (tabId: string) => {
     const tab = tabsRef.current.find((t) => t.tabId === tabId);
     if (!tab || tab.kind !== "diff" || !canRefreshDiff(tab) || !tab.repoRoot || !tab.relPath) return;
+    const seq = (diffRefreshSeqRef.current.get(tabId) ?? 0) + 1;
+    diffRefreshSeqRef.current.set(tabId, seq);
     try {
       const [head, current] = await Promise.all([
         gitFileAtHead(tab.repoRoot, tab.relPath),
         readFile(tab.path),
       ]);
       if (current.binary) return;
+      // 读取期间又发起了一次更晚的重读（watcher / 保存 / 激活都会触发）：
+      // 本次是过期结果，丢掉；否则旧内容会把刚读到的新内容覆盖回去
+      if (diffRefreshSeqRef.current.get(tabId) !== seq) return;
       setTabs((prev) =>
         prev.map((t) => {
           if (t.tabId !== tabId || t.kind !== "diff" || t.dirty || t.rev !== undefined) return t;
@@ -2384,6 +2397,7 @@ export default function App() {
       })
       .catch(() => {});
   }, [refreshBadge, bumpTree, applyGitInfo, refreshDiffTab]);
+  handleGitChangedRef.current = handleGitChanged;
 
   /// 状态栏切分支成功后：树、徽标之外，常驻的 Git 面板也要重读（变更列表/历史都变了）
   const handleBranchSwitched = useCallback(() => {
@@ -2440,6 +2454,7 @@ export default function App() {
       }
       const name = file.split("/").pop() ?? file;
       const tabId = `${absPath}@@diff`;
+      diffRefreshSeqRef.current.set(tabId, (diffRefreshSeqRef.current.get(tabId) ?? 0) + 1);
       setTabs((prev) => [
         ...prev.filter((t) => !(t.kind === "diff" && t.path === absPath)),
         {
@@ -2542,10 +2557,12 @@ export default function App() {
       const next = existing.length === 0 || existing.endsWith("\n") ? `${existing}${entry}\n` : `${existing}\n${entry}\n`;
       const stamp = await writeFile(ignorePath, next);
       showToast(tr("git.ignored", { path: file }), "success");
-      // .gitignore 本身也是个文件：同步已打开标签，避免它显示成旧内容
+      // .gitignore 本身也是个文件：同步已打开、且没有未保存改动的标签，避免它显示成旧内容。
+      // 脏标签绝不能 setValue（bump reloadToken 会触发）：那会把用户正在写的编辑盖掉。
+      // 脏标签交给磁盘巡检去挂 externalModified 提示。
       setTabs((prev) =>
         prev.map((t) =>
-          t.kind === "file" && !t.remote && t.path === ignorePath
+          t.kind === "file" && !t.remote && t.path === ignorePath && !t.dirty
             ? { ...t, content: next, diskStamp: stamp.stamp, reloadToken: t.reloadToken + 1, restoredDraft: undefined }
             : t,
         ),
