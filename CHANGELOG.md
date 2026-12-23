@@ -32,7 +32,7 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 ### 构建与发布
 
 - 版本统一升到 `0.2.0`（`package.json` / `Cargo.toml` / `tauri.conf.json`）。
-- release workflow 在 tag 上先跑 `npm run check`，校验 tag 与版本一致，再在 macOS runner 上构建 Apple Silicon / Intel 两份安装包并生成 draft release。
+- release workflow 在 tag 上先跑 `npm run check`，校验 tag 与版本一致，再在 `macos-15-intel` runner 上构建 universal（Apple Silicon + Intel）`.app` + `.dmg` 并生成 draft release。
 - 无 Apple 证书时自动使用 ad-hoc 签名并标记 pre-release；配置证书后可走正式签名与公证。
 
 [0.2.0]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.0

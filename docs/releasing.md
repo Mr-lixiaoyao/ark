@@ -16,8 +16,8 @@
    git push origin v0.2.0
    ```
 
-6. **等 release workflow**：`.github/workflows/release.yml` 会先跑 `npm run check` 和 tag/版本一致性校验，然后构建 `aarch64-apple-darwin`、`x86_64-apple-darwin` 两套 `.app` + `.dmg`，上传到 GitHub draft release。
-7. **检查并发布**：打开 Actions 和 draft release，确认两份 dmg 都在、版本号和正文正确，然后手动 publish：
+6. **等 release workflow**：`.github/workflows/release.yml` 会先跑 `npm run check` 和 tag/版本一致性校验，然后在 `macos-15-intel` runner 上构建 universal（`--target universal-apple-darwin`）的 `.app` + `.dmg`，上传到 GitHub draft release。release job 不使用 `macos-latest`（macOS runner 曾出现排不到实例、15 分钟后被取消的情况）。
+7. **检查并发布**：打开 Actions 和 draft release，确认 universal dmg 在、版本号和正文正确，然后手动 publish：
 
    ```bash
    gh release view v0.2.0
@@ -45,7 +45,7 @@
 
 ## CI
 
-- `.github/workflows/ci.yml`：`pull_request` 和 push 到 `main` 时在 `macos-latest` 上跑 `npm run check`。
+- `.github/workflows/ci.yml`：`pull_request` 和 push 到 `main` 时在 `macos-latest` 上跑 `npm run check`（CI 用 macOS 26 arm64，release 用 Intel 镜像构建 universal）。
 - `.github/workflows/release.yml`：仅 `v*` tag 触发；会重复跑 `npm run check`，因为它也可能从任意 commit 打 tag。
 - 两个 workflow 都使用 `permissions` 明确声明权限；release job 才需要 `contents: write`。
 
