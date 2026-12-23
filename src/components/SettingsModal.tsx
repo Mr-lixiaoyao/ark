@@ -9,6 +9,8 @@ export type LspMode = "off" | "balanced" | "full";
 
 export interface AppSettings {
   theme: Theme;
+  /** Dock 图标是否随主题切换（浅色纸帆 / 深色折光帆） */
+  themeIcon: boolean;
   language: Lang;
   pollInterval: number;
   fontSize: number;
@@ -38,6 +40,7 @@ export interface AppSettings {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
+  themeIcon: true,
   language: "zh",
   pollInterval: 600,
   fontSize: 14,
@@ -261,6 +264,15 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
               />
             </div>
             <div className="modal-hint">{t("set.sidebarHint")}</div>
+            <div className="modal-row">
+              <span className="modal-label">{t("set.themeIcon")}</span>
+              <Switch
+                on={settings.themeIcon}
+                onToggle={() => onChange({ themeIcon: !settings.themeIcon })}
+                label={t("set.themeIcon")}
+              />
+            </div>
+            <div className="modal-hint">{t("set.themeIconHint")}</div>
           </div>
 
           <div className="modal-section">

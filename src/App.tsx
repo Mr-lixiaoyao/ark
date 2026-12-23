@@ -141,6 +141,7 @@ function cachedEffectiveTheme(): "light" | "dark" | null {
 /** AppSettings 字段 → settings 表键名与序列化（aiApiKey 走 ~/.ark/config.json，不在此表） */
 const SETTING_KEYS: Partial<{ [K in keyof AppSettings]: { key: string; ser: (v: AppSettings[K]) => string } }> = {
   theme: { key: "theme", ser: (v) => String(v) },
+  themeIcon: { key: "theme_icon", ser: (v) => (v ? "1" : "0") },
   language: { key: "language", ser: (v) => String(v) },
   pollInterval: { key: "poll_interval_secs", ser: (v) => String(v) },
   fontSize: { key: "editor_font_size", ser: (v) => String(v) },
@@ -1532,7 +1533,7 @@ export default function App() {
       try {
         const [
           list, theme, lang, poll, fontSize, tabSize, minimap, wordWrap, lspMode, collapsed,
-          sidebarWidth, panelHeight, remotePaneWidth, remoteTransferHeight, aiBaseUrl, aiModel, treeSortRaw, treeHiddenRaw, keyFromFile, keyFromDb,
+          sidebarWidth, panelHeight, remotePaneWidth, remoteTransferHeight, aiBaseUrl, aiModel, treeSortRaw, treeHiddenRaw, themeIconRaw, keyFromFile, keyFromDb,
         ] = await Promise.all([
             listProjects(),
             getSetting("theme"),
@@ -1552,6 +1553,7 @@ export default function App() {
             getSetting("ai_model"),
             getSetting("tree_sort"),
             getSetting("tree_show_hidden"),
+            getSetting("theme_icon"),
             // 这两个原先跟在 Promise.all 之后串行 await：启动凭空多两趟 IPC 往返，
             // 而且它们与上面那批毫无依赖关系。键可能不存在/读取失败，各自吞掉错误。
             secretGet("ai_api_key").catch(() => null),
@@ -1600,6 +1602,7 @@ export default function App() {
         // 排序/隐藏文件：写了不读的话表现为「设置一次、重启就回默认」
         if (treeSortRaw === "name" || treeSortRaw === "modified" || treeSortRaw === "type") next.treeSort = treeSortRaw;
         if (treeHiddenRaw !== null) next.treeShowHidden = treeHiddenRaw === "1";
+        if (themeIconRaw !== null) next.themeIcon = themeIconRaw === "1";
         setSettings(next);
         setSidebarOpen(!next.sidebarCollapsed);
         let saved: WorkspaceSession | null = null;
@@ -1738,10 +1741,12 @@ export default function App() {
   }, [settings.theme]);
 
   // Dock 图标跟随当前生效主题（「跟随系统」时系统明暗一变就跟着变）：
-  // 深色「折光帆」/ 浅色「浅色纸帆」。失败（非 macOS / 窗口未就绪）静默。
+  // 深色「折光帆」/ 浅色「浅色纸帆」；设置里的「应用图标跟随主题」可关掉（→ 恢复默认图标）。
+  // 等 sessionReady 再调：否则已保存的 false 还没读回来，会先按默认 true 闪一下浅色图标。
   useEffect(() => {
-    void setAppIcon(effectiveTheme).catch(() => {});
-  }, [effectiveTheme]);
+    if (!sessionReady) return;
+    void setAppIcon(settings.themeIcon ? effectiveTheme : null).catch(() => {});
+  }, [sessionReady, effectiveTheme, settings.themeIcon]);
 
   // 徽标由 watcher 事件驱动刷新（`fs://changed` → 节流 → refreshBadge），
   // 所以这里不再有"定时重查"的开关：分支名与改动数属于正确性，不该交给

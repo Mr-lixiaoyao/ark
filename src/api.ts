@@ -6,7 +6,7 @@ export const hotExitSave = (drafts: HotExitDraft[]) => invoke<void>("hot_exit_sa
 export const hotExitLoad = () => invoke<HotExitDraft[]>("hot_exit_load");
 export const hotExitClear = () => invoke<void>("hot_exit_clear");
 /** 按当前生效主题切换 macOS Dock 图标（深色「折光帆」/ 浅色「浅色纸帆」） */
-export const setAppIcon = (theme: "light" | "dark") => invoke<void>("set_app_icon", { theme });
+export const setAppIcon = (theme: "light" | "dark" | null) => invoke<void>("set_app_icon", { theme });
 
 export interface GitInfo {
   is_git: boolean;

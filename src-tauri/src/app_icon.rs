@@ -7,47 +7,57 @@
 
 use tauri::AppHandle;
 
+/// theme = Some("light" | "dark") 时设对应主题图标；None（设置里关闭了开关）
+/// 调 setApplicationIconImage(None) 回到 bundle 默认图标。
 #[cfg(target_os = "macos")]
-fn apply(theme: &str) -> bool {
+fn apply(theme: Option<&str>) -> bool {
     use std::ffi::c_void;
     use objc2::rc::autoreleasepool;
     use objc2::AnyThread;
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::{MainThreadMarker, NSData};
 
-    let bytes: &'static [u8] = if theme == "light" {
-        include_bytes!("../icons/theme/light.png")
+    let bytes: Option<&'static [u8]> = if theme == Some("light") {
+        Some(include_bytes!("../icons/theme/light.png"))
+    } else if theme == Some("dark") {
+        Some(include_bytes!("../icons/theme/dark.png"))
     } else {
-        include_bytes!("../icons/theme/dark.png")
+        None
     };
     autoreleasepool(|_| {
         let Some(mtm) = MainThreadMarker::new() else { return false };
         let app = NSApplication::sharedApplication(mtm);
-        let data = unsafe { NSData::dataWithBytes_length(bytes.as_ptr().cast::<c_void>(), bytes.len() as _) };
-        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else { return false };
-        unsafe { app.setApplicationIconImage(Some(&image)) };
+        match bytes {
+            Some(bytes) => {
+                let data = unsafe { NSData::dataWithBytes_length(bytes.as_ptr().cast::<c_void>(), bytes.len() as _) };
+                let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else { return false };
+                unsafe { app.setApplicationIconImage(Some(&image)) };
+            }
+            None => unsafe { app.setApplicationIconImage(None) },
+        }
         true
     })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apply(_theme: &str) -> bool {
+fn apply(_theme: Option<&str>) -> bool {
     false
 }
 
-/// 由前端在 effectiveTheme 变化时调用：`light` → 浅色纸帆，其余 → 折光帆。
+/// 由前端在 effectiveTheme / 开关变化时调用：`light` → 浅色纸帆，`dark` → 折光帆，
+/// null → 恢复默认图标（设置里的「应用图标跟随主题」关闭）。
 #[tauri::command]
 pub async fn set_app_icon(
     app: AppHandle,
     logger: tauri::State<'_, crate::logger::LoggerState>,
-    theme: String,
+    theme: Option<String>,
 ) -> Result<(), String> {
     let log_path = logger.path.clone();
     let log_lock = logger.lock.clone();
     let log_size = logger.size.clone();
-    let log_theme = theme.clone();
+    let log_theme = theme.clone().unwrap_or_else(|| "default".to_string());
     app.run_on_main_thread(move || {
-        let ok = apply(&theme);
+        let ok = apply(theme.as_deref());
         crate::logger::write_line(
             &log_path,
             &log_lock,

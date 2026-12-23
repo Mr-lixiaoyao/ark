@@ -51,3 +51,25 @@ describe("SettingsModal focus management", () => {
     await act(async () => root.unmount());
   });
 });
+
+describe("SettingsModal 主题图标开关", () => {
+  it("默认开启，点击回调 themeIcon=false", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const onChange = vi.fn();
+    await act(async () =>
+      root.render(
+        <LangProvider lang="zh">
+          <SettingsModal open settings={DEFAULT_SETTINGS} onClose={() => {}} onChange={onChange} />
+        </LangProvider>,
+      ),
+    );
+    const sw = host.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="应用图标跟随主题"]');
+    expect(sw).not.toBeNull();
+    expect(sw!.getAttribute("aria-checked")).toBe("true");
+    await act(async () => sw!.click());
+    expect(onChange).toHaveBeenCalledWith({ themeIcon: false });
+    await act(async () => root.unmount());
+  });
+});

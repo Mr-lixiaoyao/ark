@@ -617,6 +617,8 @@ const DICT: Record<string, Entry> = {
   "set.langEn": { zh: "English", en: "English" },
   "set.sidebarCollapsed": { zh: "默认折叠侧栏", en: "Collapse sidebar by default" },
   "set.sidebarHint": { zh: "随时可用 ⌘B 折叠或展开侧栏", en: "Use ⌘B anytime to collapse or expand the sidebar" },
+  "set.themeIcon": { zh: "应用图标跟随主题", en: "Theme-aware app icon" },
+  "set.themeIconHint": { zh: "浅色主题用「浅色纸帆」，深色主题用「折光帆」；主题选「跟随系统」时随系统明暗切换。关闭则始终使用默认图标", en: "Light theme uses the light paper sail, dark theme uses 折光帆; follows system appearance when the theme is System. Turn off to keep the default icon" },
   "set.editor": { zh: "编辑器", en: "Editor" },
   "set.fontSize": { zh: "字号", en: "Font size" },
   "set.tabSize": { zh: "Tab 宽度", en: "Tab width" },
