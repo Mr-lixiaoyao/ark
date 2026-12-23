@@ -37,6 +37,8 @@ export type Tab =
        * tabId 是 `remote:<hostId>:<path>`（不能拿 path 当 id，可能与本地标签撞）。
        */
       remote?: { hostId: number; hostLabel: string };
+      /** hot exit 恢复的未保存草稿：仅作编辑器首次挂载的 defaultValue；content 仍是磁盘基准 */
+      restoredDraft?: string;
     }
   | {
       kind: "diff";
@@ -93,6 +95,8 @@ interface Props {
   onOpenFileAt?: (absPath: string, line: number, column?: number) => void;
   /** 轻提示（复制路径等操作的反馈） */
   onToast?: (msg: string, kind?: "info" | "success" | "warning" | "error", duration?: number) => void;
+  /** 编辑器实时内容镜像：hot exit 退出前从这里读未保存缓冲（不参与渲染） */
+  liveContents?: Map<string, string>;
 }
 
 function dirOf(path: string): string {
@@ -194,6 +198,7 @@ const FilePane = memo(function FilePane({
   tabId,
   path,
   content,
+  restoredDraft,
   reloadToken,
   projectRoot,
   gitVersion,
@@ -205,12 +210,15 @@ const FilePane = memo(function FilePane({
   editors,
   onDirty,
   onSave,
+  liveContents,
   remote = false,
   modelUri,
 }: {
   tabId: string;
   path: string;
   content: string;
+  /** hot exit 恢复的未保存草稿（首次挂载的初始内容） */
+  restoredDraft?: string;
   reloadToken: number;
   /** 项目根：算文件相对路径拉 git gutter；null 时不绘制 */
   projectRoot: string | null;
@@ -223,12 +231,15 @@ const FilePane = memo(function FilePane({
   editors: Map<string, EditorInstance>;
   onDirty: (tabId: string, dirty: boolean) => void;
   onSave: (tabId: string, content: string) => void;
+  /** 编辑器实时内容镜像（hot exit 用） */
+  liveContents?: Map<string, string>;
   /** 远端文件：跳过 git gutter、LSP、本地路径跳转等本地专属行为 */
   remote?: boolean;
   /** 远端 Monaco 的 model URI（用远端 scheme，避免和本地同名路径共用 model） */
   modelUri?: string;
 }) {
-  const [initial] = useState(content);
+  // hot exit：草稿只作为初始值，savedRef 仍从磁盘基准 content 起步（dirty 才是 true）
+  const [initial] = useState(restoredDraft ?? content);
   // 编辑器实例就绪信号：就绪前 editors map 里还没有实例，拉回 diff 也没处画
   const [ready, setReady] = useState(false);
   // git gutter 装饰集合（createDecorationsCollection 可整体 set 替换）
@@ -308,9 +319,13 @@ const FilePane = memo(function FilePane({
       theme={theme === "dark" ? ARK_DARK_THEME : ARK_LIGHT_THEME}
       language={langForPath(path)}
       defaultValue={initial}
-      onChange={(v) => onDirty(tabId, (v ?? "") !== savedRef.current)}
+      onChange={(v) => {
+        liveContents?.set(tabId, v ?? "");
+        onDirty(tabId, (v ?? "") !== savedRef.current);
+      }}
       onMount={(editor) => {
         editors.set(tabId, editor);
+        liveContents?.set(tabId, editor.getValue());
         setReady(true); // 触发首次 git 改动标记（见上面 gutter effect 的注释）
         // 路径跳转：model → 文件路径（相对路径以当前文件目录为首选解析基址）
         if (!remote) setModelPath(editor.getModel(), path);
@@ -366,6 +381,7 @@ function DiffPane({
   wordWrap,
   onSaveDiff,
   onDiffDirtyChange,
+  liveContents,
 }: {
   tab: Extract<Tab, { kind: "diff" }>;
   cache: Map<string, string>;
@@ -376,6 +392,7 @@ function DiffPane({
   wordWrap: boolean;
   onSaveDiff: (tabId: string, content: string) => void;
   onDiffDirtyChange: (tabId: string, dirty: boolean) => void;
+  liveContents?: Map<string, string>;
 }) {
   const [initial] = useState(() => cache.get(tab.tabId) ?? tab.worktree);
   // 提交历史 diff（tab.rev）：两侧均为历史版本，只读、无脏标记、无 ⌘S
@@ -428,6 +445,7 @@ function DiffPane({
       onMount={(ed) => {
         editors.set(tab.tabId, ed);
         const me = ed.getModifiedEditor();
+        liveContents?.set(tab.tabId, me.getValue());
         if (isCommitDiff) return;
         // 收集 disposable（onDidChangeModelContent 才是真 IDisposable；
         // addCommand 返回命令 id，随实例销毁，不收集）
@@ -435,6 +453,7 @@ function DiffPane({
           me.onDidChangeModelContent(() => {
             const v = me.getValue();
             cache.set(tab.tabId, v);
+            liveContents?.set(tab.tabId, v);
             onDiffDirtyChange(tab.tabId, v !== worktreeRef.current);
           }),
         ];
@@ -476,6 +495,7 @@ export const EditorArea = memo(function EditorArea({
   onOpenPath,
   onOpenFileAt,
   onToast,
+  liveContents,
 }: Props) {
   const t = useT();
   useEffect(() => registerLspClient(), []);
@@ -1028,6 +1048,7 @@ export const EditorArea = memo(function EditorArea({
                       tabId={tab.tabId}
                       path={tab.path}
                       content={tab.content}
+                      restoredDraft={tab.restoredDraft}
                       reloadToken={tab.reloadToken}
                       projectRoot={projectRoot}
                       gitVersion={tab.gitVersion}
@@ -1039,6 +1060,7 @@ export const EditorArea = memo(function EditorArea({
                       editors={editors.current}
                       onDirty={onDirty}
                       onSave={onSave}
+                      liveContents={liveContents}
                       remote={!!tab.remote}
                       modelUri={tab.remote ? monaco.Uri.from({ scheme: "ark-remote", authority: String(tab.remote.hostId), path: tab.path }).toString() : undefined}
                     />
@@ -1063,6 +1085,7 @@ export const EditorArea = memo(function EditorArea({
                 wordWrap={wordWrap}
                 onSaveDiff={onSaveDiff}
                 onDiffDirtyChange={onDiffDirtyChange}
+                liveContents={liveContents}
               />
             )}
           </div>

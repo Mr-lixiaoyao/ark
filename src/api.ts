@@ -1,4 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { HotExitDraft } from "./hot-exit";
+
+/** hot exit：退出时保存未保存的本地文本缓冲，下次启动恢复 */
+export const hotExitSave = (drafts: HotExitDraft[]) => invoke<void>("hot_exit_save", { drafts });
+export const hotExitLoad = () => invoke<HotExitDraft[]>("hot_exit_load");
+export const hotExitClear = () => invoke<void>("hot_exit_clear");
 
 export interface GitInfo {
   is_git: boolean;

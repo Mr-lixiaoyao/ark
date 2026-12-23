@@ -19,6 +19,9 @@ import {
   getGitInfo,
   getSetting,
   gitClone,
+  hotExitClear,
+  hotExitLoad,
+  hotExitSave,
   gitFileAtHead,
   gitFileAtRev,
   listProjects,
@@ -74,6 +77,7 @@ import { parentDirOf } from "./tree-refresh";
 import { createEditEpochs, type EditEpochs } from "./edit-epoch";
 import { canRefreshDiff } from "./diff-refresh";
 import { blockingDirtyTab } from "./tab-guards";
+import { applyHotExitDrafts, type HotExitDraft } from "./hot-exit";
 import type { SortKey } from "./tree-sort";
 import { movePairs, remapTabsAfterMove, type MovePair } from "./tab-move";
 import type { DropMode } from "./tree-drag";
@@ -211,6 +215,8 @@ export default function App() {
   // 存在外部 store 里，由状态栏自己订阅（见 src/cursor-store.ts）
 
   const cursorByTab = useRef(new Map<string, { line: number; col: number }>());
+  // 编辑器实时内容镜像（非受控编辑器不把内容写进 state）：hot exit 退出前从这里取未保存缓冲
+  const liveContentsRef = useRef(new Map<string, string>());
   // 编辑世代：diff 保存落盘期间若又编辑过，回来时不能关标签（会丢掉新输入）
   const editEpochsRef = useRef<EditEpochs | null>(null);
   if (!editEpochsRef.current) editEpochsRef.current = createEditEpochs();
@@ -1645,11 +1651,22 @@ export default function App() {
           }
         }));
         const restoredTabs = restored.filter((tab): tab is Tab => tab !== null);
-        setTabs(restoredTabs);
+        // hot exit：上次退出时留下的未保存缓冲 → 套回对应标签（content 仍是磁盘基准）
+        let startupTabs = restoredTabs;
+        try {
+          const drafts = await hotExitLoad();
+          if (drafts.length > 0) {
+            startupTabs = applyHotExitDrafts(restoredTabs, drafts);
+            await hotExitClear();
+          }
+        } catch (e) {
+          void logAdd("warn", "hot-exit", `读取未保存草稿失败：${e}`);
+        }
+        setTabs(startupTabs);
         const savedActive = saved?.activeFilePath;
-        setActiveTabId(restoredTabs.some((tab) => tab.tabId === savedActive)
+        setActiveTabId(startupTabs.some((tab) => tab.tabId === savedActive)
           ? savedActive ?? null
-          : restoredTabs.length > 0 ? restoredTabs[restoredTabs.length - 1].tabId : null);
+          : startupTabs.length > 0 ? startupTabs[startupTabs.length - 1].tabId : null);
 
         if (savedProject && restoredView !== "projects" && restoredView !== "hosts") {
           void watchProject(savedProject.path);
@@ -1856,7 +1873,23 @@ export default function App() {
             .map((t) => t.name)
             .join("、");
           const ok = await ask({ title: tr("app.closeConfirm", { n: dirty.length, names }) });
-          if (ok !== null) void appClose();
+          if (ok === null) return;
+          // hot exit：把本地文本标签的未保存缓冲写盘，下次启动恢复。
+          // diff / 远端标签不在此列（现有确认文案已告知要丢弃）。
+          const drafts: HotExitDraft[] = [];
+          for (const t of dirty) {
+            if (t.kind !== "file" || t.remote) continue;
+            const live = liveContentsRef.current.get(t.tabId) ?? t.content ?? "";
+            if (live === (t.content ?? "")) continue; // 脏标记残留，与磁盘一致就不用存
+            drafts.push({ path: t.path, name: t.name, content: live, disk_stamp: t.diskStamp });
+          }
+          try {
+            await hotExitSave(drafts);
+          } catch (e) {
+            showError(String(e));
+            return; // 草稿没存上就别关，先保住用户内容
+          }
+          void appClose();
         })();
       }),
     );
@@ -2513,7 +2546,7 @@ export default function App() {
       setTabs((prev) =>
         prev.map((t) =>
           t.kind === "file" && !t.remote && t.path === ignorePath
-            ? { ...t, content: next, diskStamp: stamp.stamp, reloadToken: t.reloadToken + 1 }
+            ? { ...t, content: next, diskStamp: stamp.stamp, reloadToken: t.reloadToken + 1, restoredDraft: undefined }
             : t,
         ),
       );
@@ -2535,7 +2568,7 @@ export default function App() {
         setTabs((prev) =>
           prev.map((t) =>
             t.kind === "file" && t.tabId === tabId
-              ? { ...t, dirty: false, content, diskStamp: stamp, externalModified: false }
+              ? { ...t, dirty: false, content, diskStamp: stamp, externalModified: false, restoredDraft: undefined }
               : t,
           ),
         );
@@ -2555,7 +2588,7 @@ export default function App() {
       setTabs((prev) =>
         prev.map((t) =>
           t.kind === "file" && t.tabId === tabId
-            ? { ...t, dirty: false, content, gitVersion: t.gitVersion + 1, diskStamp: stamp.stamp, externalModified: false }
+            ? { ...t, dirty: false, content, gitVersion: t.gitVersion + 1, diskStamp: stamp.stamp, externalModified: false, restoredDraft: undefined }
             : t,
         ),
       );
@@ -2647,6 +2680,7 @@ export default function App() {
                 diskStamp: fc.stamp,
                 externalModified: false,
                 reloadToken: t.reloadToken + 1,
+                restoredDraft: undefined,
               }
             : t,
         ),
@@ -2667,7 +2701,7 @@ export default function App() {
       setTabs((prev) =>
         prev.map((t) =>
           t.tabId === tab.tabId && t.kind === "file" && t.externalModified
-            ? { ...t, externalModified: false, diskStamp: st.exists ? st.stamp : t.diskStamp }
+            ? { ...t, externalModified: false, diskStamp: st.exists ? st.stamp : t.diskStamp, restoredDraft: undefined }
             : t,
         ),
       );
@@ -3059,6 +3093,7 @@ export default function App() {
                   onSave={handleSave}
                   onSaveDiff={handleSaveDiff}
                   onDiffDirtyChange={handleDiffDirtyChange}
+                  liveContents={liveContentsRef.current}
                   onReloadExternal={handleReloadExternal}
                   onCursor={handleCursor}
                   projectRoot={selected?.path ?? null}

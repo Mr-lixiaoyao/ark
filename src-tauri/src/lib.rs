@@ -3,6 +3,7 @@ mod clipboard;
 mod connections;
 mod files;
 mod git;
+mod hot_exit;
 mod logger;
 mod lsp;
 mod menu;
@@ -89,6 +90,9 @@ pub fn run() {
                 clipboard: Mutex::new(None),
             });
             app.manage(logger::init_logger(&data_dir));
+            app.manage(hot_exit::HotExitState {
+                path: data_dir.join("hot-exit.json"),
+            });
             // 记录可执行文件实际路径：LaunchServices 注册了多份 Ark.app 副本时
             // （target/release 构建产物、/Applications 安装副本、DMG 挂载残留），
             // 「打开方式」事件只会投给 LS 认定的那份实例——此日志用于快速定位
@@ -409,6 +413,9 @@ pub fn run() {
             logger::log_add,
             logger::log_get,
             logger::log_clear,
+            hot_exit::hot_exit_save,
+            hot_exit::hot_exit_load,
+            hot_exit::hot_exit_clear,
             poller::check_remotes_now,
             settings::get_setting,
             settings::set_setting,

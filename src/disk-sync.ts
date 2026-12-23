@@ -192,6 +192,7 @@ export function createDiskRevalidator<
                 diskStamp: d.stamp,
                 externalModified: false,
                 reloadToken: file.reloadToken + 1,
+                restoredDraft: undefined,
               };
             }
             if (d.kind === "conflict") {
