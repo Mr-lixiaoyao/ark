@@ -14,6 +14,7 @@ cd "$(dirname "$0")/.."
 
 APP="src-tauri/target/release/bundle/macos/Ark.app"
 DEST="/Applications/Ark.app"
+BACKUPS="$HOME/Library/Application Support/com.ark.manager/Backups.noindex"
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 echo "==> 构建 release .app（跳过 DMG，避免 LaunchServices 记录残留）"
@@ -21,27 +22,47 @@ npm run tauri build -- --bundles app
 
 [ -d "$APP" ] || { echo "构建产物不存在: $APP" >&2; exit 1; }
 
+# 先验证新包，构建或签名失败时不动已安装的版本。
+echo "==> ad-hoc 重签名"
+codesign --force --deep -s - "$APP"
+codesign --verify --deep --strict "$APP"
+"$LSREG" -u "$PWD/$APP" >/dev/null 2>&1 || true
+
 if [ -d "$DEST" ]; then
-  BACKUP="/Applications/Ark.backup-$(date +%Y%m%d-%H%M%S).app"
+  # 同一 bundle id 的旧版留在“应用程序”会被 Spotlight 再次索引，甚至显示旧图标。
+  mkdir -p "$BACKUPS"
+  BACKUP="$BACKUPS/Ark.backup-$(date +%Y%m%d-%H%M%S).app"
   echo "==> 备份旧版本 → $BACKUP"
+  "$LSREG" -u "$DEST" || true
   mv "$DEST" "$BACKUP"
-  # 备份副本也会被 LaunchServices 扫描注册（多份同 bundle id 的注册会让
-  # 「打开方式」投递目标不确定），移出注册并只保留最近 2 份
-  "$LSREG" -u "$BACKUP" || true
-  ls -dt /Applications/Ark.backup-*.app 2>/dev/null | tail -n +3 | xargs -I{} sh -c 'lsregister=$0; backup=$1; "$lsregister" -u "$backup" || true; rm -rf "$backup"' "$LSREG" {}
+  "$LSREG" -u "$BACKUP" >/dev/null 2>&1 || true
 fi
 
 echo "==> 安装到 $DEST"
-cp -R "$APP" "$DEST"
+# 构建目录保留另一份 .app 时，即使主动注销，Spotlight 也可能重新注册该副本。
+if ! mv "$APP" "$DEST"; then
+  if [ -n "${BACKUP:-}" ] && [ ! -e "$DEST" ]; then
+    mv "$BACKUP" "$DEST"
+    "$LSREG" -f "$DEST"
+  fi
+  exit 1
+fi
 
-# 保险：若曾有人手动覆盖过 bundle 内部分文件，旧 CodeResources 会与内容
-# 不匹配，macOS 会把 app 视为损坏、Dock 图标显示为「?」。安装后统一
-# ad-hoc 重签，保证签名与内容一致。
-echo "==> ad-hoc 重签名"
-codesign --force --deep -s - "$DEST"
-
-echo "==> 重注册 LaunchServices"
+echo "==> 刷新 Ark 的 LaunchServices 和 Spotlight 记录"
+for old in /Applications/Ark.backup-*.app; do
+  [ -d "$old" ] || continue
+  "$LSREG" -u "$old" >/dev/null 2>&1 || true
+done
+touch "$DEST"
 "$LSREG" -f "$DEST"
+mdimport -i "$DEST" || echo "Spotlight 未能立即更新 Ark 索引" >&2
+
+# 时间戳按文件名升序排列，仅对本脚本创建的备份保留最近两份。
+backups=("$BACKUPS"/Ark.backup-????????-??????.app)
+for ((i=0; i<${#backups[@]}-2; i++)); do
+  "$LSREG" -u "${backups[i]}" >/dev/null 2>&1 || true
+  rm -rf "${backups[i]}"
+done
 
 echo "完成：$DEST"
 echo "提示：若旧实例还在运行，请退出后从 /Applications 重新打开。"

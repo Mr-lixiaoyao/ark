@@ -651,7 +651,7 @@ body[data-platform="macos"] .title-bar {
   gap: 4px;
   padding: 0 5px;
   border-radius: 999px;
-  color: var(--fg-muted);
+  color: var(--fg-secondary);
   font-size: 10px;
   line-height: 16px;
   font-weight: 500;
@@ -690,7 +690,7 @@ body[data-platform="macos"] .title-bar {
   min-width: 0;
 }
 .project-sub-text {
-  color: var(--fg-muted);
+  color: var(--fg-secondary);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -1114,7 +1114,7 @@ body[data-platform="macos"] .title-bar {
 }
 
 .sidebar-hint {
-  color: var(--fg-muted);
+  color: var(--fg-secondary);
   padding: 10px 8px;
   text-align: center;
   font-size: 12px;
@@ -2803,7 +2803,7 @@ body[data-platform="macos"] .title-bar {
   max-width: 76px;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--fg-muted);
+  color: var(--fg-secondary);
   font-size: 10px;
   font-weight: 400;
   white-space: nowrap;
@@ -2885,7 +2885,7 @@ body[data-platform="macos"] .title-bar {
 }
 .git-commit-identity {
   margin-bottom: 5px;
-  color: var(--fg-muted);
+  color: var(--fg-secondary);
   font-size: 9.5px;
 }
 .git-commit-summary {
@@ -2893,7 +2893,7 @@ body[data-platform="macos"] .title-bar {
   align-items: center;
   gap: 7px;
   padding-bottom: 5px;
-  color: var(--fg-muted);
+  color: var(--fg-secondary);
   font-size: 9.5px;
 }
 .git-stat-add { color: var(--green); font-weight: 650; }

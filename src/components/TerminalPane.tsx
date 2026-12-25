@@ -8,7 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -828,9 +828,9 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
     prevLen.current = sessions.length;
   }, [sessions.length, onLastSessionClosed]);
 
-  /// 全局输出监听（按 id 分发）+ 卸载清理
+  /// 窗口输出监听（按 id 分发）+ 卸载清理
   useEffect(() => {
-    const unlisten = listen<{ id: number; data: string }>("terminal://output", (e) => {
+    const unlisten = getCurrentWindow().listen<{ id: number; data: string }>("terminal://output", (e) => {
       const { id, data } = e.payload;
       const session = sessionsRef.current.find((s) => s.id === id);
       if (session?.kind === "ssh" && session.hostId != null) processSshOutput(session, data);
@@ -852,7 +852,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
       pendingOutputRef.current.set(id, queue);
     });
 
-    const unlistenExit = listen<{ id: number }>("terminal://exit", (e) => {
+    const unlistenExit = getCurrentWindow().listen<{ id: number }>("terminal://exit", (e) => {
       const { id } = e.payload;
       if (sessionsRef.current.some((s) => s.id === id)) {
         applySessions((prev) => prev.map((s) => (s.id === id ? { ...s, disconnected: true } : s)));

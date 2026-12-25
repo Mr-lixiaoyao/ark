@@ -1,10 +1,11 @@
 {
   "name": "ark",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "icons": "node scripts/desktop-icons.mjs",
     "build": "tsc && vite build",
     "test": "vitest run",
     "check": "npm run test && npm run build && cargo test --locked --manifest-path src-tauri/Cargo.toml && cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings && git diff --check",

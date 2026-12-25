@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listen } from "@tauri-apps/api/event";
@@ -8,6 +8,7 @@ import {
   addProject,
   allowAssetFile,
   appClose,
+  appendGitIgnore,
   checkRemotesNow,
   copyInto,
   createDir,
@@ -167,6 +168,22 @@ const PANEL_MAX_H = 900;
 const WORKSPACE_SESSION_KEY = "ark.workspace.v1";
 const sshPasswordSecretKey = (hostId: number) => `ssh_password_${hostId}`;
 
+function subscribeResize(notify: () => void) {
+  let frame = 0;
+  const resize = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      notify();
+    });
+  };
+  window.addEventListener("resize", resize);
+  return () => {
+    window.removeEventListener("resize", resize);
+    cancelAnimationFrame(frame);
+  };
+}
+
 function sameDropTarget(a: DropUploadTarget | null, b: DropUploadTarget | null): boolean {
   return a === b || (
     a !== null && b !== null && a.kind === b.kind && a.hostId === b.hostId &&
@@ -208,6 +225,8 @@ export default function App() {
   // Git 面板重读信号：文件树/右键菜单改了工作区（新建、重命名、删除、.gitignore）时
   // 让面板重读状态列表。刻意与 handleGitChanged 分开——后者是面板自己操作完回调过来的，
   // 复用它会让"刷新 → 回调 → 再刷新"打成死循环
+  const commitDrafts = useRef(new Map<string, string>());
+  const [worktreeRefresh, setWorktreeRefresh] = useState(0);
   const [gitPanelRefresh, setGitPanelRefresh] = useState(0);
   const bumpTree = useCallback(() => setTreeRefresh((r) => ({ seq: r.seq + 1, paths: null })), []);
   const bumpTreePaths = useCallback((paths: string[]) => setTreeRefresh((r) => ({ seq: r.seq + 1, paths })), []);
@@ -220,6 +239,16 @@ export default function App() {
   const cursorByTab = useRef(new Map<string, { line: number; col: number }>());
   // 编辑器实时内容镜像（非受控编辑器不把内容写进 state）：hot exit 退出前从这里取未保存缓冲
   const liveContentsRef = useRef(new Map<string, string>());
+  // 总览会隐藏编辑器；只有真正关掉标签，才能释放退出时需要的实时缓冲。
+  useEffect(() => {
+    const ids = new Set(tabs.map((t) => t.tabId));
+    for (const id of liveContentsRef.current.keys()) {
+      if (!ids.has(id)) liveContentsRef.current.delete(id);
+    }
+    for (const id of cursorByTab.current.keys()) {
+      if (!ids.has(id)) cursorByTab.current.delete(id);
+    }
+  }, [tabs]);
   // 编辑世代：diff 保存落盘期间若又编辑过，回来时不能关标签（会丢掉新输入）
   const editEpochsRef = useRef<EditEpochs | null>(null);
   // diff 重读的请求序号：并发响应乱序时只接受最新一次（旧结果不能覆盖新内容）
@@ -450,7 +479,10 @@ export default function App() {
     setToast({ id, message: msg, kind, duration: duration ?? (kind === "error" ? 7000 : 4200) });
   }, []);
   const dismissToast = useCallback(() => setToast(null), []);
+  const errorTranslation = useRef(tr);
+  errorTranslation.current = tr;
   const showError = useCallback((msg: string) => {
+    if (msg === "ed.invalidEncoding" || msg === "git.invalidIgnore") msg = errorTranslation.current(msg);
     void logAdd("error", "ui", msg);
     showToast(msg, "error");
   }, [showToast]);
@@ -748,13 +780,13 @@ export default function App() {
 
   // 传输事件 → 更新列表与 tab 数量。事件先于命令 resolve 也可能到达，所以按前端分配的 id 匹配。
   useEffect(() => {
-    const offProgress = subscribeEvent(() => listen<{ transferId: number; done: number; total: number }>("sftp://progress", (event) => {
+    const offProgress = subscribeEvent(() => getCurrentWindow().listen<{ transferId: number; done: number; total: number }>("sftp://progress", (event) => {
       const { transferId, done, total } = event.payload;
       setTransfers((prev) =>
         prev.map((t) => (t.id === transferId && t.status === "running" ? { ...t, done, total: total || t.total } : t)),
       );
     }));
-    const offDone = subscribeEvent(() => listen<{ transferId: number; ok: boolean; cancelled?: boolean; reason?: string | null }>("sftp://done", (event) => {
+    const offDone = subscribeEvent(() => getCurrentWindow().listen<{ transferId: number; ok: boolean; cancelled?: boolean; reason?: string | null }>("sftp://done", (event) => {
       const { transferId, ok, cancelled, reason } = event.payload;
       const item = transfersRef.current.find((t) => t.id === transferId);
       const name = item?.name ?? "";
@@ -1041,46 +1073,48 @@ export default function App() {
   );
 
   // ===== 多仓库工作区支持 =====
-  /// 进入项目时发现全部 git 仓库根；保留用户上一轮选择的仓库
-  const ensureRepos = useCallback(async (root: string) => {
-    try {
-      const list = await discoverRepos(root);
-      setRepos(list);
-      const keep =
-        activeRepoRef.current && list.some((r) => r.root === activeRepoRef.current)
-          ? activeRepoRef.current
-          : list[0]?.root ?? null;
-      setActiveRepoPath(keep);
-      if (keep) {
-        try {
-          setActiveRepoGit(await getGitInfo(keep));
-        } catch {
-          setActiveRepoGit(null);
-        }
-      } else {
-        setActiveRepoGit(null);
-      }
-    } catch {
-      setRepos([]);
-      setActiveRepoPath(null);
-      setActiveRepoGit(null);
-    }
+  // 仓库发现和仓库详情各自可能乱序，旧请求不能把另一个项目变成写操作的目标。
+  const discoverySeq = useRef(0);
+  const repoInfoSeq = useRef(0);
+  const loadRepoInfo = useCallback(async (root: string) => {
+    const seq = ++repoInfoSeq.current;
+    const info = await getGitInfo(root).catch(() => null);
+    if (seq !== repoInfoSeq.current) return null;
+    setActiveRepoGit(info);
+    return info;
   }, []);
 
-  /// 切换当前操作仓库（多仓库选择器）：切分支/变更视图立即指向新仓库
+  const resetRepos = useCallback(() => {
+    discoverySeq.current++;
+    repoInfoSeq.current++;
+    activeRepoRef.current = null;
+    setRepos([]);
+    setActiveRepoPath(null);
+    setActiveRepoGit(null);
+  }, []);
+
+  const ensureRepos = useCallback(async (root: string) => {
+    const seq = ++discoverySeq.current;
+    const list = await discoverRepos(root).catch(() => []);
+    if (seq !== discoverySeq.current) return;
+    const keep = list.find((r) => r.root === activeRepoRef.current)?.root ?? list[0]?.root ?? null;
+    setRepos(list);
+    if (keep !== activeRepoRef.current) setActiveRepoGit(null);
+    activeRepoRef.current = keep;
+    setActiveRepoPath(keep);
+    if (keep) void loadRepoInfo(keep);
+    else repoInfoSeq.current++;
+  }, [loadRepoInfo]);
+
   const switchRepo = useCallback(
     (root: string) => {
+      activeRepoRef.current = root;
       setActiveRepoPath(root);
-      void (async () => {
-        try {
-          setActiveRepoGit(await getGitInfo(root));
-        } catch {
-          setActiveRepoGit(null);
-        }
-      })();
-      bumpTree(); // 刷新文件树 git 着色
+      setActiveRepoGit(null);
+      void loadRepoInfo(root);
+      bumpTree();
     },
-    [bumpTree],
+    [bumpTree, loadRepoInfo],
   );
 
   // ===== 顶部标题栏：编辑器文件/代码位置历史（不记录侧栏视图） =====
@@ -1146,6 +1180,7 @@ export default function App() {
   const openProject = useCallback(
     async (p: ProjectInfo) => {
       setSelectedId(p.id);
+      if (selectedRef.current?.id !== p.id) resetRepos();
       setActiveProjectId(p.id);
       void touchProject(p.id);
       setView("explorer");
@@ -1157,7 +1192,7 @@ export default function App() {
       void import("./tsProject").then((m) => m.indexProject(p.path));
       void ensureRepos(p.path);
     },
-    [bumpTree, refreshBadge, ensureRepos],
+    [bumpTree, refreshBadge, ensureRepos, resetRepos],
   );
 
   /// 侧栏导航 / ⌘⇧E / ⌘⇧G 统一入口：切换视图（侧栏折叠时自动展开），
@@ -1527,8 +1562,11 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [tr, afterFsChange, showToast, showError]);
 
+  const startupStarted = useRef(false);
   // 启动：加载项目列表、设置与上次工作现场。只恢复文件路径，不持久化源码内容。
   useEffect(() => {
+    if (startupStarted.current) return;
+    startupStarted.current = true;
     void (async () => {
       try {
         const [
@@ -1588,14 +1626,14 @@ export default function App() {
         if (collapsed !== null) next.sidebarCollapsed = collapsed === "1";
         // 侧栏宽度与面板高度以前只写不读：拖过的宽度重启就回到默认值（默认偏窄、长文件名老被截断）
         const sw = Number(sidebarWidth);
-        if (Number.isFinite(sw) && sw >= SIDEBAR_MIN) next.sidebarWidth = clampSidebarWidth(sw);
+        if (Number.isFinite(sw) && sw >= SIDEBAR_MIN) next.sidebarWidth = sw;
         const ph = Number(panelHeight);
         if (Number.isFinite(ph) && ph >= PANEL_MIN_H && ph <= PANEL_MAX_H) next.panelHeight = ph;
         // 写+读成对：只写不读会让下次启动悄悄回默认宽度；越界值统一夹回合法范围
         const rpw = Number(remotePaneWidth);
-        if (Number.isFinite(rpw) && rpw > 0) next.remotePaneWidth = clampRemotePaneWidth(rpw, window.innerWidth, next.sidebarWidth);
+        if (Number.isFinite(rpw) && rpw > 0) next.remotePaneWidth = clampRemotePaneWidth(rpw, Infinity, 0);
         const rth = Number(remoteTransferHeight);
-        if (Number.isFinite(rth) && rth > 0) next.remoteTransferHeight = clampRemoteTransferHeight(rth, window.innerHeight);
+        if (Number.isFinite(rth) && rth > 0) next.remoteTransferHeight = clampRemoteTransferHeight(rth, Infinity);
         if (typeof aiBaseUrl === "string" && aiBaseUrl.trim()) next.aiBaseUrl = aiBaseUrl;
         if (typeof aiApiKey === "string") next.aiApiKey = aiApiKey;
         if (typeof aiModel === "string" && aiModel.trim()) next.aiModel = aiModel;
@@ -1669,7 +1707,8 @@ export default function App() {
             startupTabs = applied.tabs;
             // 只把「已被套用」的草稿清掉；没套用的（标签不在恢复列表 / 读失败）
             // 必须留到下次，不能因为一条没恢复成功就把整份未保存内容删光。
-            await hotExitSave(applied.skipped);
+            const consumed = drafts.filter((d) => !applied.skipped.includes(d));
+            if (consumed.length) await hotExitSave([], consumed);
           }
         } catch (e) {
           void logAdd("warn", "hot-exit", `读取未保存草稿失败：${e}`);
@@ -1879,7 +1918,6 @@ export default function App() {
   // 有未保存标签则弹确认框，否则/确认后销毁窗口真正退出。
   // 必须用窗口级监听：全局 listen 会收到其他窗口的关闭事件（多窗口下会全关）
   useEffect(() => {
-    void uiReady();
     const off = subscribeEvent(() =>
       getCurrentWindow().listen("close://requested", () => {
         void (async () => {
@@ -1976,15 +2014,13 @@ export default function App() {
       }
       if (selectedRef.current?.id === p.id) {
         setActiveProjectId(null);
-        setRepos([]);
-        setActiveRepoPath(null);
-        setActiveRepoGit(null);
+        resetRepos();
         setView("projects");
       }
     } catch (e) {
       showError(String(e));
     }
-  }, [askConfirm, tr, refreshProjects, showError]);
+  }, [askConfirm, tr, refreshProjects, showError, resetRepos]);
 
   const handleOpenFile = useCallback(async (
     node: TreeNode,
@@ -2047,16 +2083,25 @@ export default function App() {
         ),
       );
     } catch (e) {
+      const remaining = tabsRef.current.filter((t) => t.tabId !== tabId);
       setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
+      setActiveTabId((id) => id === tabId ? remaining[remaining.length - 1]?.tabId ?? null : id);
       showError(String(e));
     }
   }, [showError, navigateTo, activateEditorLocation, disk]);
 
+  const pendingOpenPaths = useRef<string[]>([]);
+  const sessionReadyRef = useRef(false);
   /// 拖放打开：文件直接打开查看（编辑/保存走绝对路径）；文件夹添加为项目并进入
   const handleDrop = useCallback(
     async (paths: string[]) => {
       setDropActive(false);
       if (paths.length === 0) return;
+      // 恢复完成前收到的 Finder 和拖入请求要排队，否则 setTabs(startupTabs) 会覆盖新标签。
+      if (!sessionReadyRef.current) {
+        pendingOpenPaths.current.push(...paths);
+        return;
+      }
       // 先并行探明类型：拖一堆文件进来时逐个 await 是 N 趟串行 IPC，
       // 表现为第 2 个起明显延迟。addProject/openProject 有先后依赖（要先加进
       // 列表才能拿到 ProjectInfo），所以只把「判断类型」这一步并行化。
@@ -2157,17 +2202,28 @@ export default function App() {
     );
   }, [handleDrop, handleRemoteDrop, resolveDropTargetAt]);
 
+  useEffect(() => {
+    if (!sessionReady) return;
+    sessionReadyRef.current = true;
+    if (pendingOpenPaths.current.length) void handleDrop([...new Set(pendingOpenPaths.current.splice(0))]);
+  }, [sessionReady, handleDrop]);
+
   // Finder「打开方式」/ Dock 图标打开：后端 RunEvent::Opened 转发（冷启动排队补发），
   // 行为与拖放一致（文件开 tab / 文件夹加为项目并进入）。
   // 必须用 getCurrentWindow().listen（Window target）：后端 emit_to(AnyLabel)
   // 只投递给同 label 的 Window/Webview 监听器，默认 listen 的 Any target 收不到
   useEffect(() => {
+    let cancelled = false;
     const un = getCurrentWindow().listen<string[]>("open://paths", (e) => {
       void logAdd("info", "ui", `open://paths 收到: ${e.payload.join(" | ")}`);
-      void handleDrop(e.payload);
+      if (!cancelled) void handleDrop(e.payload);
     });
+    // ui_ready 会立即补发冷启动路径，必须先注册监听。
+    const ready = () => { if (!cancelled) void uiReady(); };
+    void un.then(ready, ready);
     return () => {
-      void un.then((f) => f());
+      cancelled = true;
+      void un.then((f) => f(), () => {});
     };
   }, [handleDrop]);
 
@@ -2400,15 +2456,10 @@ export default function App() {
       void refreshBadge(proj.path);
       return;
     }
-    void getGitInfo(repoRoot)
-      .then((info) => {
-        setActiveRepoGit(info);
-        if (repoRoot === proj.path) {
-          applyGitInfo(proj.path, info);
-        }
-      })
-      .catch(() => {});
-  }, [refreshBadge, bumpTree, applyGitInfo, refreshDiffTab]);
+    void loadRepoInfo(repoRoot).then((info) => {
+      if (info && repoRoot === proj.path) applyGitInfo(proj.path, info);
+    });
+  }, [refreshBadge, bumpTree, applyGitInfo, refreshDiffTab, loadRepoInfo]);
   handleGitChangedRef.current = handleGitChanged;
 
   /// 状态栏切分支成功后：树、徽标之外，常驻的 Git 面板也要重读（变更列表/历史都变了）
@@ -2552,39 +2603,18 @@ export default function App() {
       showToast(tr("git.noRepoForDiff"), "warning");
       return;
     }
-    const entry = `/${file}`;
-    const ignorePath = joinPath(base, ".gitignore");
     try {
-      let existing = "";
-      try {
-        existing = (await readFile(ignorePath)).content;
-      } catch {
-        // 还没有 .gitignore：下面直接创建
-      }
-      const lines = existing.split("\n").map((l) => l.trim());
-      if (lines.includes(entry) || lines.includes(file)) {
+      if (!(await appendGitIgnore(base, file))) {
         showToast(tr("git.ignoreExists", { path: file }), "warning");
         return;
       }
-      const next = existing.length === 0 || existing.endsWith("\n") ? `${existing}${entry}\n` : `${existing}\n${entry}\n`;
-      const stamp = await writeFile(ignorePath, next);
       showToast(tr("git.ignored", { path: file }), "success");
-      // .gitignore 本身也是个文件：同步已打开、且没有未保存改动的标签，避免它显示成旧内容。
-      // 脏标签绝不能 setValue（bump reloadToken 会触发）：那会把用户正在写的编辑盖掉。
-      // 脏标签交给磁盘巡检去挂 externalModified 提示。
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.kind === "file" && !t.remote && t.path === ignorePath && !t.dirty
-            ? { ...t, content: next, diskStamp: stamp.stamp, reloadToken: t.reloadToken + 1, restoredDraft: undefined }
-            : t,
-        ),
-      );
+      await disk.revalidate(joinPath(base, ".gitignore"), true);
       await afterFsChange();
-      handleGitChanged();
     } catch (e) {
       showError(String(e));
     }
-  }, [tr, showToast, showError, handleGitChanged, afterFsChange]);
+  }, [tr, showToast, showError, afterFsChange, disk]);
 
   /// 保存指定标签（content 由编辑器实例提供，非活动标签也能正确保存）
   const handleSave = useCallback(async (tabId: string, content: string) => {
@@ -2623,9 +2653,8 @@ export default function App() {
       );
       showToast(tr("ed.saved", { name: tab.name }), "success");
       if (selectedRef.current) void refreshBadge(selectedRef.current.path);
-      // 保存改变了工作区：Git 面板的变更列表要重读。不走 handleGitChanged——
-      // 那份是 GitPanel 自己操作完的回调，从这里再触发会形成刷新回环。
-      setGitPanelRefresh((n) => n + 1);
+      // 普通保存不会改变提交历史或 stash。
+      setWorktreeRefresh((n) => n + 1);
       // 同一文件若开着「HEAD vs 工作区」diff，也重读（HEAD 侧可能刚被提交/暂存变动）
       for (const t of tabsRef.current) {
         if (t.kind === "diff" && t.path === tab.path) void refreshDiffTab(t.tabId);
@@ -2748,16 +2777,19 @@ export default function App() {
       const result = await checkRemotesNow();
       const map: Record<number, number> = {};
       for (const u of result) map[u.project_id] = u.behind;
-      setUpdates(map);
-      showToast(
-        result.length === 0
-          ? tr("common.allSynced")
-          : tr("common.remoteUpdates", {
-              n: result.length,
-              list: result.map((u) => `${u.name} ↓${u.behind}`).join(", "),
-            }),
-        result.length === 0 ? "success" : "info",
-      );
+      // 无法检查的仓库没有新的基准，保留上次成功取得的徽标。
+      setUpdates((prev) => ({ ...prev, ...map }));
+      const behind = result.filter((u) => u.behind > 0);
+      if (!result.length) {
+        showToast(tr("common.remoteUnavailable"), "warning");
+      } else if (!behind.length) {
+        showToast(tr("common.checkedSynced", { n: result.length }), "success");
+      } else {
+        showToast(tr("common.remoteUpdates", {
+          n: behind.length,
+          list: behind.map((u) => `${u.name} ↓${u.behind}`).join(", "),
+        }), "info");
+      }
     } catch (e) {
       showError(String(e));
     }
@@ -2984,9 +3016,25 @@ export default function App() {
   }, [termTb?.sessions]);
 
   const remoteHost = useMemo(() => hosts.find((h) => h.id === remoteHostId) ?? null, [hosts, remoteHostId]);
-  const remotePaneShown = remotePaneOpen && remotePaneHasRoom(window.innerWidth, settings.sidebarWidth);
-  const remotePaneWidthNow = clampRemotePaneWidth(settings.remotePaneWidth, window.innerWidth, settings.sidebarWidth);
-  const remoteTransferHeightNow = clampRemoteTransferHeight(settings.remoteTransferHeight, window.innerHeight);
+  const showOverview = view === "projects" || (view !== "hosts" && !selected && tabs.length === 0);
+  // 首次进总览不预加载 Monaco；看过编辑器后，切总览保留未保存内容、光标与撤销栈。
+  const visitedEditor = useRef(false);
+  useEffect(() => {
+    if (!showOverview) visitedEditor.current = true;
+  }, [showOverview]);
+  // 只订阅实际显示尺寸。窗口缩放时若各栏仍能保持原宽高，不触发 App 整树重渲染。
+  const sidebarWidthNow = useSyncExternalStore(subscribeResize, () =>
+    sidebarOpen ? clampSidebarWidth(settings.sidebarWidth) : 48,
+  );
+  const remotePaneWidthNow = useSyncExternalStore(subscribeResize, () =>
+    remotePaneOpen && remotePaneHasRoom(window.innerWidth, sidebarWidthNow)
+      ? clampRemotePaneWidth(settings.remotePaneWidth, window.innerWidth, sidebarWidthNow)
+      : 0,
+  );
+  const remotePaneShown = remotePaneWidthNow > 0;
+  const remoteTransferHeightNow = useSyncExternalStore(subscribeResize, () =>
+    remotePaneShown ? clampRemoteTransferHeight(settings.remoteTransferHeight, window.innerHeight) : 0,
+  );
 
   return (
     <LangProvider lang={settings.language}>
@@ -3012,7 +3060,7 @@ export default function App() {
           view={view}
           hasProject={selected !== null}
           collapsed={!sidebarOpen}
-          sidebarWidth={settings.sidebarWidth}
+          sidebarWidth={sidebarWidthNow}
           onSidebarWidthChange={handleSidebarWidthChange}
           onViewChange={handleViewChange}
           onOpenSettings={openSettings}
@@ -3084,6 +3132,8 @@ export default function App() {
                 onOpenCommitFile={handleOpenCommitDiff}
                 fileActions={gitFileActions}
                 refreshSignal={gitPanelRefresh}
+                worktreeSignal={worktreeRefresh}
+                commitDrafts={commitDrafts.current}
                 ask={ask}
               />
             </div>
@@ -3091,8 +3141,9 @@ export default function App() {
         </Sidebar>
         <div className={`main-col ${panelMaximized && !panelCollapsed ? "panel-max" : ""}`}>
           <div className="main-area">
-            {view === "projects" || (view !== "hosts" && !selected && tabs.length === 0) ? (
+            {showOverview && (
               <ProjectOverview
+                key={inspectedProject?.path}
                 project={inspectedProject}
                 isActive={inspectedProject?.id === activeProjectId}
                 onEnter={openProject}
@@ -3103,11 +3154,13 @@ export default function App() {
                 onGitChanged={handleGitChanged}
                 ask={ask}
               />
-            ) : (
-              <Suspense fallback={<div className="editor-empty">{tr("ed.loading")}</div>}>
+            )}
+            {(!showOverview || (visitedEditor.current && tabs.length > 0)) && (
+              <Suspense fallback={showOverview ? null : <div className="editor-empty">{tr("ed.loading")}</div>}>
                 <EditorArea
                   tabs={tabs}
                   activeTabId={activeTabId}
+                  hidden={showOverview}
                   externalModified={activeTab?.kind === "file" && !activeTab.remote && activeTab.externalModified}
                   onKeepExternal={keepExternalNoop}
                   theme={effectiveTheme}
@@ -3393,7 +3446,7 @@ export default function App() {
           <RemoteFilesPane
             host={remoteHost}
             width={remotePaneWidthNow}
-            sidebarWidth={settings.sidebarWidth}
+            sidebarWidth={sidebarWidthNow}
             onWidthChange={(width) => updateSettings({ remotePaneWidth: width })}
             onManageHosts={() => navigateTo("hosts")}
             onHide={() => setRemotePaneOpen(false)}
@@ -3424,6 +3477,7 @@ export default function App() {
         )}
       </div>
       <StatusBar
+        key={gitProject?.path}
         project={gitProject}
         language={activeTab && activeTab.kind === "file" ? langForPath(activeTab.path) : null}
         lspRoot={selected?.path ?? null}

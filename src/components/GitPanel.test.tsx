@@ -9,6 +9,8 @@ import {
   gitPull,
   gitPush,
   gitStatus,
+  gitStage,
+  gitLog,
   gitMergeContinue,
   gitRebaseAbort,
   gitStashList,
@@ -95,7 +97,7 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-async function renderPanel(opts: { ask?: AskFn } = {}) {
+async function renderPanel(opts: { ask?: AskFn; drafts?: Map<string, string> } = {}) {
   container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -112,15 +114,18 @@ async function renderPanel(opts: { ask?: AskFn } = {}) {
     rename: (f: string) => actions.push(`rename:${f}`),
     remove: (f: string) => actions.push(`remove:${f}`),
   };
-  await act(async () => {
+  const toast = (m: string) => toasts.push(m);
+  const renderRepo = (path: string, worktreeSignal = 0) => act(async () => {
     root.render(
       <LangProvider lang="zh">
         <GitPanel
-          project={project}
-          repos={[{ root: "/tmp/repo", name: "repo" }]}
-          activeRepo="/tmp/repo"
+          project={{ ...project, path }}
+          repos={[{ root: path, name: "repo" }]}
+          activeRepo={path}
+          worktreeSignal={worktreeSignal}
+          commitDrafts={opts.drafts}
           onSwitchRepo={() => {}}
-          onToast={(m) => toasts.push(m)}
+          onToast={toast}
           onGitChanged={() => {}}
           onOpenDiff={(file, kind) => opened.push({ file, kind })}
           onOpenCommitFile={() => {}}
@@ -131,7 +136,8 @@ async function renderPanel(opts: { ask?: AskFn } = {}) {
     );
     await Promise.resolve();
   });
-  return { toasts, opened, actions, root };
+  await renderRepo(project.path);
+  return { toasts, opened, actions, root, renderRepo };
 }
 
 /** 右键指定变更行 → 返回菜单项文本列表 */
@@ -145,6 +151,59 @@ async function openFileMenu(pathFragment = "a.py") {
   const menu = container.querySelector(".ctx-menu")!;
   return [...menu.querySelectorAll(".ctx-item")].map((b) => b.textContent ?? "");
 }
+
+describe("GitPanel 仓库隔离", () => {
+  it("切换仓库后旧响应不能替换新仓库的操作列表", async () => {
+    let release!: () => void;
+    vi.mocked(gitStatus).mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve({ ...status, files: [{ ...status.files[1], path: "old.ts" }] });
+    }));
+    const { renderRepo } = await renderPanel();
+    await renderRepo("/other");
+    await act(async () => release());
+    expect(container.textContent).not.toContain("old.ts");
+    expect(container.textContent).toContain("new.ts");
+  });
+
+  it("部分暂存文件同时出现在两组，暂存全部包含后续修改", async () => {
+    await renderPanel();
+    expect([...container.querySelectorAll(".gv-file")].filter((r) => r.textContent?.includes("a.py"))).toHaveLength(2);
+    await act(async () => container.querySelector<HTMLButtonElement>('button[title="暂存全部"]')!.click());
+    expect(gitStage).toHaveBeenCalledWith(project.path, ["src/a.py", "src/new.ts"]);
+  });
+
+  it("已暂存新增、工作区删除时分别显示 A 和 D", async () => {
+    vi.mocked(gitStatus).mockResolvedValueOnce({
+      ...status, files: [{ path: "src/a.py", staged: true, worktree: true, kind: "added", worktree_kind: "deleted" }],
+    });
+    await renderPanel();
+    expect([...container.querySelectorAll(".gv-file .git-letter")].map((n) => n.textContent)).toEqual(["A", "D"]);
+  });
+
+  it("折叠重挂后恢复当前仓库草稿，其他仓库看不到它", async () => {
+    const drafts = new Map<string, string>();
+    const { root } = await renderPanel({ drafts });
+    const ta = container.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(ta, "draft");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => root.unmount());
+    const { renderRepo } = await renderPanel({ drafts });
+    expect(container.querySelector("textarea")?.value).toBe("draft");
+    await renderRepo("/other");
+    expect(container.querySelector("textarea")?.value).toBe("");
+  });
+
+  it("普通保存只重查工作区", async () => {
+    const { renderRepo } = await renderPanel();
+    vi.clearAllMocks();
+    await renderRepo(project.path, 1);
+    expect(gitStatus).toHaveBeenCalledTimes(1);
+    expect(gitLog).not.toHaveBeenCalled();
+    expect(gitStashList).not.toHaveBeenCalled();
+  });
+});
 
 describe("GitPanel commit menu", () => {
   it("提交并推送点击只触发提交动作，不触发下层文件行", async () => {
@@ -326,6 +385,13 @@ describe("GitPanel 手动刷新按钮", () => {
     });
     expect(gitStatus).toHaveBeenCalledWith("/tmp/repo");
     expect(toasts).toContain("已刷新");
+  });
+
+  it("刷新失败不会被成功提示盖掉", async () => {
+    const { toasts } = await renderPanel();
+    vi.mocked(gitStatus).mockRejectedValueOnce("status failed");
+    await act(async () => refreshBtn().click());
+    expect(toasts).toEqual(["status failed"]);
   });
 
   it("刷新期间按钮转圈并禁用，结束后复位", async () => {

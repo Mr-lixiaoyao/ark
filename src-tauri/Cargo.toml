@@ -1,6 +1,6 @@
 [package]
 name = "ark"
-version = "0.2.0"
+version = "0.2.1"
 description = "Ark — 本地多项目 Git 管理"
 authors = ["mortal"]
 edition = "2021"
@@ -28,6 +28,9 @@ crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+ico = "0.5"
 
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api", "protocol-asset"] }

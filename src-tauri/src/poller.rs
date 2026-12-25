@@ -40,8 +40,13 @@ fn list_projects(db: &Arc<Mutex<Connection>>) -> Result<Vec<(i64, String, String
 /// 没有退避时，离线/仓库损坏（比如没有凭据的私有仓库）的项目每轮都会被 fetch 一遍，
 /// 每轮都等满超时才失败——历史日志里 29 天累计 3747 条「fetch 失败」，全是同一个
 /// 项目每 10 分钟撞一次墙。失败一次就把间隔翻倍，最长 1 小时。
-fn backoff_state() -> &'static Mutex<HashMap<i64, Instant>> {
-    static STATE: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
+struct Backoff {
+    retry_at: Instant,
+    delay: Duration,
+}
+
+fn backoff_state() -> &'static Mutex<HashMap<i64, Backoff>> {
+    static STATE: OnceLock<Mutex<HashMap<i64, Backoff>>> = OnceLock::new();
     STATE.get_or_init(Default::default)
 }
 
@@ -56,21 +61,17 @@ fn note_fetch_result(id: i64, ok: bool) {
         state.remove(&id);
         return;
     }
-    // 用「上次失败时刻 + 递增等待」表示下次可试时刻：连续失败时指数翻倍
-    let previous = state.get(&id).copied();
-    let now = Instant::now();
-    let wait = match previous {
-        // 距上次失败多久 -> 上次算出的等待翻倍（首次失败等 2 轮）
-        Some(at) if at > now => (at - now) * 2,
-        _ => Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS * 2),
-    };
-    state.insert(id, now + wait.min(MAX_BACKOFF));
+    // 到期才会再试，此时剩余等待已为零，必须保留上一次的完整间隔。
+    let delay = state.get(&id)
+        .map(|last| (last.delay * 2).min(MAX_BACKOFF))
+        .unwrap_or(Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS * 2));
+    state.insert(id, Backoff { retry_at: Instant::now() + delay, delay });
 }
 
 fn fetch_allowed(id: i64) -> bool {
     backoff_state()
         .lock()
-        .map(|state| state.get(&id).is_none_or(|at| *at <= Instant::now()))
+        .map(|state| state.get(&id).is_none_or(|last| last.retry_at <= Instant::now()))
         .unwrap_or(true)
 }
 
@@ -271,4 +272,25 @@ pub fn poll_interval_secs(db: &Connection) -> u64 {
     .and_then(|v| v.parse().ok())
     .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
     .clamp(60, 86_400)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_backoff_still_doubles_and_success_resets_it() {
+        let id = -1;
+        for secs in [1200, 2400, 3600, 3600] {
+            note_fetch_result(id, false);
+            assert!(!fetch_allowed(id));
+            let mut state = backoff_state().lock().unwrap();
+            let last = state.get_mut(&id).unwrap();
+            assert_eq!(last.delay, Duration::from_secs(secs));
+            last.retry_at = Instant::now();
+        }
+        note_fetch_result(id, true);
+        assert!(fetch_allowed(id));
+        assert!(!backoff_state().lock().unwrap().contains_key(&id));
+    }
 }

@@ -126,3 +126,18 @@ describe.each([
     expect(bad, `语法色在 diff 底色上太糊：\n${bad.join("\n")}`).toEqual([]);
   });
 });
+
+it("侧栏小字在亮暗两套面板底色上均达到 4.5:1", () => {
+  const css = Object.values(import.meta.glob("./styles.css", { query: "?raw", import: "default", eager: true }))[0] as string;
+  const rules = css.replace(/\/\*[\s\S]*?\*\//g, "").split("}");
+  for (const theme of [":root", '[data-theme="dark"]']) {
+    const tokens = rules.find((rule) => rule.trim().startsWith(theme + " {"))!;
+    const token = (name: string) => tokens.split(name + ":")[1].split(";")[0].trim();
+    for (const selector of [".project-active-badge", ".project-inspecting-badge", ".project-sub-text",
+      ".sidebar-hint", ".git-log-author", ".git-commit-identity", ".git-commit-summary"]) {
+      const rule = rules.find((r) => r.split("{")[0].split(",").some((sel) => sel.trim() === selector))!;
+      const fg = rule.match(/\bcolor:\s*var\((--[\w-]+)\)/)![1];
+      expect(contrast(token(fg), token("--desk-panel")), theme + " " + selector).toBeGreaterThanOrEqual(4.5);
+    }
+  }
+});

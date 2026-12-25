@@ -649,9 +649,17 @@ export const FileTree = memo(function FileTree({
   // 展开状态是从 localStorage 恢复的，这些目录的子项还没读过：补一次。
   // 不补的话「记得展开」只记得那根箭头，里面永远是空的，直到手动折一次再展开。
   useEffect(() => {
-    for (const dir of expandedRef.current) {
-      if (dir !== projectPath) void loadDir(dir, false, true);
-    }
+    const dirs = [...expandedRef.current].filter((dir) => dir !== projectPath);
+    if (!dirs.length) return;
+    const seq = seqRef.current;
+    void listDirs(dirs).then((listings) => {
+      if (seq !== seqRef.current) return;
+      setChildrenMap((prev) => applyDirListings(projectPath, prev, listings).map);
+    }).catch(() => {
+      if (seq === seqRef.current) {
+        for (const dir of dirs) void loadDir(dir, false, true);
+      }
+    });
     // 只在挂载/切项目时补读：expanded 变化是用户自己展开的，那条路径本来就会读
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectPath, loadDir]);

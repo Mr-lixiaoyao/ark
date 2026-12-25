@@ -62,6 +62,7 @@ describe("sameListing", () => {
     expect(sameListing(a, [dir("/repo/src"), file("/repo/a.ts", "M")])).toBe(false);
     expect(sameListing(a, [dir("/repo/src")])).toBe(false);
     expect(sameListing(undefined, a)).toBe(false);
+    expect(sameListing(a, [dir("/repo/src"), { ...file("/repo/a.ts"), mtime: 123 }])).toBe(false);
   });
 });
 
@@ -147,6 +148,16 @@ describe("applyDirListings", () => {
     ]);
     expect(result.changed).toBe(false);
     expect(result.map).toBe(map);
+  });
+
+  it("同批迟到的子目录不能复活父目录已删除的子树", () => {
+    const before = new Map([["/repo", [dir("/repo/sub")]], ["/repo/sub", []]]);
+    const result = applyDirListings("/repo", before, [
+      { path: "/repo", nodes: [] },
+      { path: "/repo/sub", nodes: [file("/repo/sub/old")] },
+    ]);
+    expect([...result.map.keys()]).toEqual(["/repo"]);
+    expect(before.has("/repo/sub")).toBe(true);
   });
 
   it("一个目录消失不影响同批其它目录的更新", () => {

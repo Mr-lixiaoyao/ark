@@ -64,6 +64,8 @@ export const SearchPane = memo(function SearchPane({ projectPath, focusSignal, o
     if (!projectPath) return;
     const trimmed = q.trim();
     if (!trimmed) {
+      seq.current++;
+      setSearching(false);
       setGroups(null);
       setSearched("");
       return;
@@ -100,8 +102,10 @@ export const SearchPane = memo(function SearchPane({ projectPath, focusSignal, o
     }
   };
 
-  // 切项目时清空结果
+  // 清空列表时也要作废上个项目还在途的请求。
   useEffect(() => {
+    seq.current++;
+    setSearching(false);
     setGroups(null);
     setQuery("");
     setSearched("");

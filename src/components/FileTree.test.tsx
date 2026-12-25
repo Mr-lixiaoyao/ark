@@ -46,6 +46,7 @@ let root: Root;
 
 /** 模拟后端：按目录路径返回子项列表（未列出的目录视为读取失败） */
 function serve(files: Record<string, TreeNode[]>) {
+  vi.mocked(listDirs).mockImplementation(async (paths) => paths.map((path) => ({ path, nodes: files[path] ?? null })));
   vi.mocked(listDir).mockImplementation(async (path: string) => {
     const nodes = files[path];
     if (!nodes) throw new Error("目录不存在");
@@ -696,6 +697,7 @@ describe("展开状态记忆", () => {
     container.innerHTML = "";
     root = createRoot(container);
     await render({ seq: 0, paths: null });
+    expect(listDirs).toHaveBeenCalledWith(["/repo/src"]);
     expect(nodeAt("/repo/src/x.ts")).not.toBeNull();
   });
 });

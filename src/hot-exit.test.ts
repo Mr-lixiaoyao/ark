@@ -44,6 +44,13 @@ describe("applyHotExitDrafts（退出草稿套回启动标签）", () => {
     expect(tab.externalModified).toBe(true);
   });
 
+  it("磁盘文件已变为二进制时保留文本草稿", () => {
+    const tabs = [fileTab({ binary: true })];
+    const out = applyHotExitDrafts(tabs, [draft()]);
+    expect(out.tabs).toBe(tabs);
+    expect(out.skipped).toEqual([draft()]);
+  });
+
   it("草稿和磁盘内容相同 → 不标脏", () => {
     const tabs = [fileTab({ content: "my draft" })];
     expect(applyHotExitDrafts(tabs, [draft()]).tabs).toBe(tabs);

@@ -328,6 +328,27 @@ pub struct GitFileStatus {
     pub staged: bool,
     pub worktree: bool,
     pub kind: String, // added | modified | deleted | renamed | conflict | typechange
+    // 同一路径可同时存在两种改动，例如已暂存新增，随后工作区删除。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_kind: Option<&'static str>,
+}
+
+fn change_kind(st: Status) -> &'static str {
+    if st.contains(Status::CONFLICTED) {
+        "conflict"
+    } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
+        "added"
+    } else if st.intersects(Status::WT_MODIFIED | Status::INDEX_MODIFIED) {
+        "modified"
+    } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
+        "deleted"
+    } else if st.intersects(Status::WT_RENAMED | Status::INDEX_RENAMED) {
+        "renamed"
+    } else if st.intersects(Status::WT_TYPECHANGE | Status::INDEX_TYPECHANGE) {
+        "typechange"
+    } else {
+        "modified"
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -416,31 +437,16 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
     let mut conflicts = 0;
     for s in statuses.iter() {
         let st = s.status();
-        let kind = if st.contains(Status::CONFLICTED) {
-            "conflict"
-        } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
-            "added"
-        } else if st.intersects(Status::WT_MODIFIED | Status::INDEX_MODIFIED) {
-            "modified"
-        } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
-            "deleted"
-        } else if st.intersects(Status::WT_RENAMED | Status::INDEX_RENAMED) {
-            "renamed"
-        } else if st.intersects(Status::WT_TYPECHANGE | Status::INDEX_TYPECHANGE) {
-            "typechange"
-        } else {
-            "modified"
-        };
+        let staged_flags = Status::INDEX_NEW
+            | Status::INDEX_MODIFIED
+            | Status::INDEX_DELETED
+            | Status::INDEX_RENAMED
+            | Status::INDEX_TYPECHANGE;
+        let staged = st.intersects(staged_flags);
+        let kind = change_kind(if staged { st & staged_flags } else { st });
         if kind == "conflict" {
             conflicts += 1;
         }
-        let staged = st.intersects(
-            Status::INDEX_NEW
-                | Status::INDEX_MODIFIED
-                | Status::INDEX_DELETED
-                | Status::INDEX_RENAMED
-                | Status::INDEX_TYPECHANGE,
-        );
         let worktree = st.intersects(
             Status::WT_NEW
                 | Status::WT_MODIFIED
@@ -454,6 +460,7 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
                 staged,
                 worktree,
                 kind: kind.to_string(),
+                worktree_kind: (staged && worktree).then(|| change_kind(st - staged_flags)),
             });
         }
     }
@@ -2485,6 +2492,24 @@ mod tests {
         let info = git_info(dir.to_str().unwrap());
         assert!(!info.is_git);
         assert_eq!(info.dirty_count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_stage_keeps_both_change_kinds() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "keep.txt", "one\n", "init");
+        let file = Path::new(&dir).join("new.txt");
+        std::fs::write(&file, "first").unwrap();
+        git_stage(&dir, &["new.txt".to_string()]).unwrap();
+        std::fs::write(&file, "second").unwrap();
+        let status = git_status(&dir).unwrap();
+        assert_eq!(status.files[0].kind, "added");
+        assert_eq!(status.files[0].worktree_kind, Some("modified"));
+        std::fs::remove_file(file).unwrap();
+        let status = git_status(&dir).unwrap();
+        assert_eq!(status.files[0].kind, "added");
+        assert_eq!(status.files[0].worktree_kind, Some("deleted"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

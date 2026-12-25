@@ -156,6 +156,10 @@ npm run tauri build      # 产出 src-tauri/target/release/bundle/
 
 要让 Finder 的「打开方式」认到 Ark，必须走 `scripts/install-app.sh`（它会跑 `lsregister`）；手动拷贝 `.app` 会污染 LaunchServices 记录。
 
+安装脚本会把最近两份备份保存在 `~/Library/Application Support/com.ark.manager/Backups.noindex/`，并只刷新 Ark 的 Spotlight 索引。已有进程需要正常退出再打开，才能加载新版本的 Dock 主题图标。
+
+修改桌面图标时，编辑 `src-tauri/icons/icon-source.svg` 和 `src-tauri/icons/theme/light-source.svg`，运行 `npm run icons`，并一起提交生成的资源。macOS 用 `ArkSail.icns` 和深浅两套 Dock PNG，主体占 824/1024。Windows 用 `icon.ico`，按 [Win32 图标尺寸表](https://learn.microsoft.com/windows/apps/design/style/iconography/app-icon-construction) 适配标题栏、任务栏和开始菜单。不要直接用 `tauri icon` 覆盖整个资源目录。
+
 版本号规则、Apple 签名 secrets 与 GitHub Actions 自动发版步骤见 [docs/releasing.md](docs/releasing.md)。
 
 ## 技术栈

@@ -382,6 +382,8 @@ const DICT: Record<string, Entry> = {
   // ===== 编辑器 =====
   "ed.empty": { zh: "从左侧选择一个文件以查看或编辑", en: "Choose a file on the left to view or edit" },
   "ed.emptyHint": { zh: "Cmd+S 保存 · 底部 Git 面板可提交/推送/拉取", en: "Cmd+S to save · commit/push/pull in the Changes view" },
+  "ed.invalidEncoding": { zh: "文件不是有效的 UTF-8 文本，请先转换编码再编辑。", en: "Convert this file to UTF-8 before editing it." },
+  "git.invalidIgnore": { zh: "无法安全追加忽略规则，请检查文件名和 .gitignore 文件。", en: "Cannot safely append the rule. Check the file name and .gitignore." },
   "ed.binary": { zh: "二进制文件，暂不支持查看", en: "Binary file, not supported yet" },
   "ed.loading": { zh: "加载中…", en: "Loading…" },
   "ed.dirty": { zh: "有未保存的修改", en: "Unsaved changes" },
@@ -656,7 +658,8 @@ const DICT: Record<string, Entry> = {
   // ===== 通用 =====
   "select.placeholder": { zh: "请选择", en: "Select…" },
   "select.empty": { zh: "暂无选项", en: "No options" },
-  "common.allSynced": { zh: "所有项目均已同步 ✓", en: "All projects are in sync ✓" },
+  "common.checkedSynced": { zh: "已检查 {n} 个项目，均无远程更新", en: "No remote updates in {n} checked project(s)" },
+  "common.remoteUnavailable": { zh: "未取得远程检查结果，请检查网络和分支跟踪设置。", en: "No remote check results. Check connectivity and branch tracking." },
   "common.remoteUpdates": { zh: "{n} 个项目有远程更新（{list}）", en: "{n} project(s) have remote updates ({list})" },
   "common.confirm": { zh: "确定", en: "OK" },
   "common.ok": { zh: "确定", en: "OK" },

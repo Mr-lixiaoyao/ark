@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -20,6 +21,21 @@ pub struct HotExitDraft {
 
 pub struct HotExitState {
     pub path: PathBuf,
+}
+
+// 所有窗口共用一个文件和临时路径；锁住完整的读、合并、替换过程。
+static DRAFT_LOCK: Mutex<()> = Mutex::new(());
+
+fn update_at(path: &Path, drafts: Vec<HotExitDraft>, consumed: &[HotExitDraft]) -> Result<(), String> {
+    if drafts.is_empty() && consumed.is_empty() {
+        return Ok(());
+    }
+    let _guard = DRAFT_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut pending = load_at(path)?;
+    // 恢复期间其他窗口可能刚写入同一路径的新草稿，只清除本次实际读到的版本。
+    pending.retain(|d| !consumed.contains(d) && !drafts.iter().any(|new| new.path == d.path));
+    pending.extend(drafts);
+    save_at(path, &pending)
 }
 
 fn save_at(path: &Path, drafts: &[HotExitDraft]) -> Result<(), String> {
@@ -55,9 +71,13 @@ fn clear_at(path: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn hot_exit_save(state: State<'_, HotExitState>, drafts: Vec<HotExitDraft>) -> Result<(), String> {
+pub async fn hot_exit_save(
+    state: State<'_, HotExitState>,
+    drafts: Vec<HotExitDraft>,
+    consumed: Option<Vec<HotExitDraft>>,
+) -> Result<(), String> {
     let path = state.path.clone();
-    tauri::async_runtime::spawn_blocking(move || save_at(&path, &drafts))
+    tauri::async_runtime::spawn_blocking(move || update_at(&path, drafts, &consumed.unwrap_or_default()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -73,9 +93,12 @@ pub async fn hot_exit_load(state: State<'_, HotExitState>) -> Result<Vec<HotExit
 #[tauri::command]
 pub async fn hot_exit_clear(state: State<'_, HotExitState>) -> Result<(), String> {
     let path = state.path.clone();
-    tauri::async_runtime::spawn_blocking(move || clear_at(&path))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = DRAFT_LOCK.lock().map_err(|e| e.to_string())?;
+        clear_at(&path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -96,6 +119,23 @@ mod tests {
             content: content.into(),
             disk_stamp: "10:1".into(),
         }
+    }
+
+    #[test]
+    fn windows_merge_drafts_and_only_consume_matching_snapshots() {
+        let p = temp_path("windows");
+        let mut other = draft("other");
+        other.path = "/repo/b.ts".into();
+        update_at(&p, vec![draft("old")], &[]).unwrap();
+        update_at(&p, vec![other.clone()], &[]).unwrap();
+        assert_eq!(load_at(&p).unwrap(), vec![draft("old"), other.clone()]);
+        update_at(&p, vec![draft("new")], &[]).unwrap();
+        update_at(&p, vec![], &[draft("old"), other]).unwrap();
+        update_at(&p, vec![], &[]).unwrap();
+        assert_eq!(load_at(&p).unwrap(), vec![draft("new")]);
+        update_at(&p, vec![], &[draft("new")]).unwrap();
+        assert!(!p.exists());
+        let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]

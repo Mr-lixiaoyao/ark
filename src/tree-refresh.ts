@@ -61,6 +61,7 @@ export function sameListing(cached: TreeNode[] | undefined, next: TreeNode[]): b
       node.path === other.path &&
       node.name === other.name &&
       node.kind === other.kind &&
+      node.mtime === other.mtime &&
       node.status === other.status
     );
   });
@@ -131,17 +132,37 @@ export function applyDirListings(
   map: Map<string, TreeNode[]>,
   listings: DirListing[],
 ): { map: Map<string, TreeNode[]>; changed: boolean } {
+  if (!listings.length) return { map, changed: false };
+  // 一批只扫描一次缓存。逐目录 prune 会在大量目录展开时退化到平方级。
+  const alive = new Map<string, Set<string>>();
+  const gone = new Set<string>();
   let next = map;
-  for (const listing of listings) {
-    if (listing.nodes === null) {
-      // 项目根读不到（被删/权限）：保留现状，别把整棵树清空
-      if (listing.path === projectPath) continue;
-      const removed = removeSubtree(next, listing.path);
-      if (removed) next = removed;
+  for (const { path, nodes } of listings) {
+    if (!nodes) {
+      if (path !== projectPath) gone.add(norm(path));
       continue;
     }
-    const merged = mergeDirListing(next, listing.path, listing.nodes);
-    if (merged) next = merged;
+    alive.set(norm(path), new Set(nodes.filter((n) => n.kind === "dir").map((n) => norm(n.path))));
+    if (!sameListing(map.get(path), nodes)) {
+      if (next === map) next = new Map(map);
+      next.set(path, nodes);
+    }
+  }
+  for (const key of next.keys()) {
+    const path = norm(key);
+    const siblings = alive.get(parentDirOf(path));
+    if (siblings && !siblings.has(path)) gone.add(path);
+  }
+  // 同一批中的过期子目录结果不能复活已被父目录删除的子树。
+  if (gone.size) {
+    for (const key of next.keys()) {
+      for (let path = norm(key); path; path = parentDirOf(path)) {
+        if (!gone.has(path)) continue;
+        if (next === map) next = new Map(map);
+        next.delete(key);
+        break;
+      }
+    }
   }
   return { map: next, changed: next !== map };
 }

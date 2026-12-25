@@ -135,6 +135,8 @@ interface Props {
   fileActions: ChangeFileActions;
   /** 自增即重读状态列表：文件树/右键菜单改了工作区（新建/重命名/删除/.gitignore） */
   refreshSignal?: number;
+  worktreeSignal?: number;
+  commitDrafts?: Map<string, string>;
   /** 顶部询问弹层（window.prompt/confirm 不可用，输入与确认都走这里） */
   ask: AskFn;
 }
@@ -395,7 +397,12 @@ const GIT_LOG_DEFAULT_H = 240;
 /** 变更列表至少保留的高度（与 .gv-list 的 min-height 一致） */
 const GIT_FILE_MIN_H = 120;
 
-export const GitPanel = memo(function GitPanel({
+export const GitPanel = memo(function GitPanel(props: Props) {
+  // 连菜单及其动作一起按仓库隔离，迟到的异步结果只能更新已卸载的旧面板。
+  return <RepoPanel key={props.project?.path} {...props} />;
+});
+
+function RepoPanel({
   project,
   repos,
   activeRepo,
@@ -406,6 +413,8 @@ export const GitPanel = memo(function GitPanel({
   onOpenCommitFile,
   fileActions,
   refreshSignal = 0,
+  worktreeSignal = 0,
+  commitDrafts,
   ask,
 }: Props) {
   const t = useT();
@@ -421,7 +430,14 @@ export const GitPanel = memo(function GitPanel({
   // 有数据后的刷新不能复用它——否则按钮 spinner 永远不转，用户点下去看不到任何反馈，
   // 会以为按钮坏了（历史现象：「这个按钮好像没用，我从来没用过」）。
   const [refreshing, setRefreshing] = useState(false);
-  const [commitMsg, setCommitMsg] = useState("");
+  const projectPath = project?.path ?? null;
+  const [commitMsg, setMessage] = useState(() => (projectPath && commitDrafts?.get(projectPath)) || "");
+  const setCommitMsg = (text: string) => {
+    setMessage(text);
+    if (!projectPath || !commitDrafts) return;
+    if (text) commitDrafts.set(projectPath, text);
+    else commitDrafts.delete(projectPath);
+  };
   // 提交消息自动扩充：默认一行，输入多行时按内容增高（上限由 CSS max-height 封顶）
   const msgRef = useRef<HTMLTextAreaElement>(null);
   const autoGrowMessage = useCallback(() => {
@@ -578,33 +594,40 @@ export const GitPanel = memo(function GitPanel({
 
   // 只用原始值做依赖：project 对象身份会随徽标刷新变化，若依赖整个对象会导致
   // 每次刷新都重置面板（清空正在输入的提交信息）并重复加载
-  const projectPath = project?.path ?? null;
   const isGit = project?.is_git ?? false;
 
   // 列表 loading 只在首次加载（无旧数据）时展示；操作后的刷新保留旧列表原地
   // 更新，避免每次操作整块闪"加载中"
   const statusRef = useRef<GitStatus | null>(null);
+  const statusSeq = useRef(0);
   const loadStatus = useCallback(async () => {
     if (!projectPath || !isGit) return;
+    const seq = ++statusSeq.current;
     try {
       if (statusRef.current === null) setLoading(true);
       const st = await gitStatus(projectPath);
+      if (seq !== statusSeq.current) return;
       statusRef.current = st;
       setStatus(st);
     } catch (e) {
-      onToast(String(e));
+      if (seq === statusSeq.current) return String(e);
     } finally {
-      setLoading(false);
+      if (seq === statusSeq.current) setLoading(false);
     }
-  }, [projectPath, isGit, onToast]);
+  }, [projectPath, isGit]);
+
+  const refreshStatus = useCallback(async () => {
+    const error = await loadStatus();
+    if (error) onToast(error);
+  }, [loadStatus, onToast]);
 
   // 最近提交：常驻展示，随操作自动刷新（失败静默——非 git 目录等场景）
   const loadLogs = useCallback(async () => {
     if (!projectPath || !isGit) return;
     try {
       setLogs(await gitLog(projectPath, 60));
-    } catch {
-      // 读失败保持旧列表（或 null）：历史只是辅助信息，不打扰用户
+    } catch (e) {
+      return String(e);
     }
   }, [projectPath, isGit]);
   // Stash 列表：失败静默（辅助信息，不打扰当前操作）
@@ -612,8 +635,8 @@ export const GitPanel = memo(function GitPanel({
     if (!projectPath || !isGit) return;
     try {
       setStashes(await gitStashList(projectPath));
-    } catch {
-      setStashes(null);
+    } catch (e) {
+      return String(e);
     }
   }, [projectPath, isGit]);
   const commitGraph = useMemo(() => buildCommitGraph(logs ?? []), [logs]);
@@ -656,28 +679,20 @@ export const GitPanel = memo(function GitPanel({
     }
   }, [openCommit, commitFiles, commitStats, projectPath, isGit]);
 
-  // 切换项目时重置面板状态
   useEffect(() => {
-    statusRef.current = null;
-    setStatus(null);
-    setCommitMsg("");
-    setLogs(null);
-    setStashes(null);
-    setRemotes(null);
-    setOpenCommit(null);
-    setCommitFiles({});
-    setCommitStats({});
     if (isGit) {
-      void loadStatus();
+      void refreshStatus();
       void loadLogs();
       void loadStashes();
     }
-  }, [projectPath, isGit, loadStatus, loadLogs, loadStashes]);
+  }, [isGit, refreshStatus, loadLogs, loadStashes]);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadStatus(), loadLogs(), loadStashes()]);
+    const [statusError, logError, stashError] = await Promise.all([loadStatus(), loadLogs(), loadStashes()]);
+    if (statusError) onToast(statusError);
     onGitChanged();
-  }, [loadStatus, loadLogs, loadStashes, onGitChanged]);
+    return { statusError, auxiliaryError: logError || stashError };
+  }, [loadStatus, loadLogs, loadStashes, onGitChanged, onToast]);
   // 手动刷新按钮：与 refreshAll 的区别只在「要有反馈」——置 refreshing 让 spinner 真的转，
   // 并在结束时用 toast 报告结果。自动化刷新（操作后 / 外部信号）不走这里，避免每次
   // 提交/暂存都弹提示。
@@ -685,8 +700,8 @@ export const GitPanel = memo(function GitPanel({
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await refreshAll();
-      onToast(t("git.refreshed"));
+      const { statusError, auxiliaryError } = await refreshAll();
+      if (!statusError) onToast(auxiliaryError || t("git.refreshed"));
     } catch (e) {
       onToast(String(e));
     } finally {
@@ -701,8 +716,15 @@ export const GitPanel = memo(function GitPanel({
     refreshSignalRef.current = refreshSignal;
     // 只重读面板自己的数据：调用方（保存 / 文件树操作 / 切分支）已经刷新过树和徽标。
     // 走 refreshAll 会再调 onGitChanged → 外部又 bump refreshSignal → 刷新回环。
-    if (isGit) void Promise.all([loadStatus(), loadLogs(), loadStashes()]);
-  }, [refreshSignal, isGit, loadStatus, loadLogs, loadStashes]);
+    if (isGit) void Promise.all([refreshStatus(), loadLogs(), loadStashes()]);
+  }, [refreshSignal, isGit, refreshStatus, loadLogs, loadStashes]);
+
+  const worktreeSignalRef = useRef(worktreeSignal);
+  useEffect(() => {
+    if (worktreeSignalRef.current === worktreeSignal) return;
+    worktreeSignalRef.current = worktreeSignal;
+    if (isGit) void refreshStatus();
+  }, [worktreeSignal, isGit, refreshStatus]);
 
   /// 认证 / 提交身份引导上下文（网络操作失败时弹引导框录入并自动重试）
   const authCtx = useMemo(
@@ -746,9 +768,7 @@ export const GitPanel = memo(function GitPanel({
 
   const doStageAll = async (stage: boolean) => {
     if (!project || !status) return;
-    const files = (stage ? status.files.filter((f) => !f.staged) : status.files.filter((f) => f.staged)).map(
-      (f) => f.path,
-    );
+    const files = (stage ? unstaged : staged).map((f) => f.path);
     if (files.length === 0) return;
     try {
       setBusyBoth("stage");
@@ -1248,7 +1268,11 @@ export const GitPanel = memo(function GitPanel({
   };
 
   const staged = status?.files.filter((f) => f.staged) ?? [];
-  const unstaged = status?.files.filter((f) => !f.staged) ?? [];
+  // 已暂存后再编辑会同时有两侧变更。工作区行按未暂存处理，但不能把已跟踪的新文件当成 U。
+  const unstaged = useMemo(() => status?.files
+    .filter((f) => !f.staged || f.worktree)
+    .map((f) => f.staged ? { ...f, staged: false, kind: f.worktree_kind ?? f.kind } : f) ?? [],
+    [status]);
   // 有任意变更即可点击提交（无暂存时走自动暂存确认），完全无变更才禁用
   const canCommit = staged.length > 0 || unstaged.length > 0;
 
@@ -1847,4 +1871,4 @@ export const GitPanel = memo(function GitPanel({
       )}
     </div>
   );
-});
+}

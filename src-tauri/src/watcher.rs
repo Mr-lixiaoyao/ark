@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -14,7 +15,25 @@ pub struct WatcherState {
     pub tx: mpsc::SyncSender<String>,
     /// 因通道满被丢弃的事件数：消费端发现它涨了就通知前端整树刷新兜底
     pub dropped: Arc<AtomicUsize>,
-    pub watcher: Mutex<Option<RecommendedWatcher>>,
+    pub windows: Mutex<HashMap<String, Arc<WindowWatch>>>,
+}
+
+impl WatcherState {
+    fn slot(&self, label: &str) -> Result<Arc<WindowWatch>, String> {
+        let mut windows = self.windows.lock().map_err(|e| e.to_string())?;
+        Ok(windows.entry(label.to_owned()).or_default().clone())
+    }
+
+    pub fn forget(&self, label: &str) {
+        if let Ok(mut windows) = self.windows.lock() {
+            windows.remove(label);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct WindowWatch {
+    watcher: Mutex<Option<RecommendedWatcher>>,
     /// 每次 watch_project 领一个递增序号；异步创建完成时只有当前代的结果才能落位
     pub generation: WatchGeneration,
 }
@@ -89,18 +108,16 @@ fn is_ignored(path: &Path, root: &Path) -> bool {
 /// 切换监听的项目目录（前端选中项目时调用）
 #[tauri::command]
 pub async fn watch_project(
+    window: tauri::WebviewWindow,
     state: State<'_, WatcherState>,
     logger: State<'_, LoggerState>,
     path: String,
 ) -> Result<(), String> {
-    // 仅在锁内 drop 旧监听器并取所需句柄：创建 watcher 与递归 watch 对大目录
-    // 可能耗时数百毫秒，不能在临界区内做（阻塞其他 watch_project 调用与 async 线程）
-    let generation = state.generation.next();
-    let (tx, dropped) = {
-        let mut guard = state.watcher.lock().map_err(|e| e.to_string())?;
-        *guard = None; // drop 旧监听器
-        (state.tx.clone(), state.dropped.clone())
-    };
+    // 只替换发起请求的窗口；窗口关闭后在途的创建结果也不会把条目重新插回去。
+    let slot = state.slot(window.label())?;
+    let generation = slot.generation.next();
+    let tx = state.tx.clone();
+    let dropped = state.dropped.clone();
 
     let log_path = logger.path.clone();
     let log_lock = logger.lock.clone();
@@ -150,10 +167,10 @@ pub async fn watch_project(
     .map_err(|e| e.to_string())??;
 
     {
-        let mut guard = state.watcher.lock().map_err(|e| e.to_string())?;
+        let mut guard = slot.watcher.lock().map_err(|e| e.to_string())?;
         // 创建期间已经又切了项目：本次结果已过期，丢弃（watcher 变量 drop 即停止监听），
         // 不覆盖更新一代的监听器。
-        if !state.generation.is_current(generation) {
+        if !slot.generation.is_current(generation) {
             return Ok(());
         }
         *guard = Some(watcher);
@@ -178,6 +195,21 @@ mod tests {
                 "watcher 的 IGNORED_DIRS 漏了 {name}（files::SKIPPED_DIRS 里有）"
             );
         }
+    }
+
+    #[test]
+    fn watch_slots_are_window_local() {
+        let state = WatcherState {
+            tx: mpsc::sync_channel(1).0,
+            dropped: Default::default(),
+            windows: Default::default(),
+        };
+        let a = state.slot("main").unwrap();
+        let generation = a.generation.next();
+        state.slot("main-2").unwrap().generation.next();
+        assert!(state.slot("main").unwrap().generation.is_current(generation));
+        state.forget("main");
+        assert!(!Arc::ptr_eq(&a, &state.slot("main").unwrap()));
     }
 
     /// 快速切项目：先领号的 watcher 如果后完成，必须被丢弃（不能覆盖新一代的监听）。

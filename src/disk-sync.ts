@@ -146,7 +146,9 @@ export function createDiskRevalidator<
    * 取 OR：只要有一轮是 force，这一轮就按 force 做。
    */
   const queued = new Map<string, boolean>();
-  const saving = new Set<string>();
+  const saving = new Map<string, number>();
+  // 开始保存即作废已有读取，即使返回时保存早已结束，也不能用旧内容回滚编辑器。
+  const reads = new Map<string, { cancelled: boolean }>();
 
   const findTab = (path: string): F | null => {
     const tab = deps.getTabs().find((t) => t.kind === "file" && t.path === path);
@@ -159,6 +161,9 @@ export function createDiskRevalidator<
     let needForce = force;
     try {
       for (let pass = 0; pass < MAX_PASSES; pass++) {
+        if (saving.has(path)) return;
+        const read = { cancelled: false };
+        reads.set(path, read);
         const live = findTab(path);
         if (!live) return; // 标签已关闭
         // 首次读取还在路上：不抢跑（force 路径同样适用，否则会和回填互相覆盖）
@@ -175,7 +180,7 @@ export function createDiskRevalidator<
           }
         }
         const disk = await deps.readContent(path);
-        deps.updateTabs((tabs) =>
+        deps.updateTabs((tabs) => read.cancelled ? tabs :
           tabs.map((t) => {
             // 判定用 updater 里的最新标签：读取期间用户可能已经编辑或保存过
             const file = deps.asFile(t);
@@ -210,6 +215,7 @@ export function createDiskRevalidator<
         needForce = next;
       }
     } finally {
+      reads.delete(path);
       // 轮数耗尽、标签关闭、首次读在路上、读盘抛错——所有提前退出的路径都要清掉
       // 排队标记。留着它会让下一次巡检无故走强读（每次整文件重读），而事件本身
       // 已经过期：内容早已不在这个路径上（或下一次事件/聚焦会重新触发）。
@@ -237,10 +243,14 @@ export function createDiskRevalidator<
       }
     },
     beginSave(path: string) {
-      saving.add(path);
+      const read = reads.get(path);
+      if (read) read.cancelled = true;
+      saving.set(path, (saving.get(path) ?? 0) + 1);
     },
     endSave(path: string) {
-      saving.delete(path);
+      const remaining = (saving.get(path) ?? 0) - 1;
+      if (remaining > 0) saving.set(path, remaining);
+      else saving.delete(path);
     },
   };
 }

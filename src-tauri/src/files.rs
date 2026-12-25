@@ -806,7 +806,8 @@ pub fn allow_asset_file(app: AppHandle, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn read_file(path: String) -> Result<FileContent, String> {    tauri::async_runtime::spawn_blocking(move || {
+pub async fn read_file(path: String) -> Result<FileContent, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件：{e}"))?;
         if !meta.is_file() {
             return Err("不是文件".to_string());
@@ -832,12 +833,52 @@ pub async fn read_file(path: String) -> Result<FileContent, String> {    tauri::
         }
         Ok(FileContent {
             binary: false,
-            content: String::from_utf8_lossy(&bytes).into_owned(),
+            // 替换字符写回后无法还原原字节，编辑入口必须拒绝有损解码。
+            content: decode_text(bytes)?,
             stamp,
         })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|_| "ed.invalidEncoding".to_string())
+}
+
+// 只能追加。读失败不能当成空文件，检查后到写入之间的外部修改也不能被截断。
+fn append_ignore_at(path: &Path, file: &str) -> Result<bool, String> {
+    use std::io::{Read, Write};
+    if file.is_empty() || file.contains(['\r', '\n', '\0']) {
+        return Err("git.invalidIgnore".into());
+    }
+    let mut target = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    Read::take(&mut target, MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES || bytes.contains(&0) {
+        return Err("git.invalidIgnore".into());
+    }
+    let existing = decode_text(bytes)?;
+    let entry = format!("/{file}");
+    if existing.lines().any(|line| line.trim() == entry || line.trim() == file) {
+        return Ok(false);
+    }
+    let eol = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let prefix = if existing.is_empty() || existing.ends_with('\n') { "" } else { eol };
+    target.write_all(format!("{prefix}{entry}{eol}").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn append_git_ignore(root: String, file: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || append_ignore_at(&Path::new(&root).join(".gitignore"), &file))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 轻量磁盘版本查询：只 stat 不读内容。切标签、窗口回到前台、文件变化事件
@@ -1094,6 +1135,24 @@ fn restore_from_trash(src: &Path, orig: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignore_append_preserves_existing_data_and_rejects_invalid_text() {
+        let p = std::env::temp_dir().join(format!("ark-ignore-test-{}", std::process::id()));
+        std::fs::write(&p, b"old\r\nlast").unwrap();
+        assert!(append_ignore_at(&p, "file.ts").unwrap());
+        assert!(!append_ignore_at(&p, "file.ts").unwrap());
+        assert_eq!(std::fs::read(&p).unwrap(), b"old\r\nlast\r\n/file.ts\r\n");
+        for bytes in [b"\xff\xfe".as_slice(), b"a\0b"] {
+            std::fs::write(&p, bytes).unwrap();
+            assert!(append_ignore_at(&p, "file.ts").is_err());
+            assert_eq!(std::fs::read(&p).unwrap(), bytes);
+        }
+        std::fs::remove_file(&p).unwrap();
+        assert!(append_ignore_at(&p, "new").unwrap());
+        assert_eq!(std::fs::read(&p).unwrap(), b"/new\n");
+        std::fs::remove_file(p).unwrap();
+    }
 
     #[test]
     fn trash_roundtrip_and_name_conflict() {

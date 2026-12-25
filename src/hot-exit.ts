@@ -17,7 +17,7 @@ export interface HotExitDraft {
  */
 export interface HotExitApplyResult {
   tabs: Tab[];
-  /** 没被套用的草稿（标签不在恢复列表 / 文件读失败 / 内容相同）——不能删，留到下次 */
+  /** 没被套用的草稿（标签不在恢复列表 / 文件读失败 / 已变成二进制）——不能删，留到下次 */
   skipped: HotExitDraft[];
 }
 
@@ -32,7 +32,7 @@ export function applyHotExitDrafts(tabs: Tab[], drafts: HotExitDraft[]): HotExit
     const i = out.findIndex((t) => t.kind === "file" && !t.remote && t.path === d.path);
     if (i < 0) { skipped.push(d); continue; }
     const t = out[i];
-    if (t.kind !== "file" || t.content === null) { skipped.push(d); continue; }
+    if (t.kind !== "file" || t.binary || t.content === null) { skipped.push(d); continue; }
     if (t.content === d.content) continue; // 草稿和磁盘一致：没必要标脏
     if (out === tabs) out = tabs.slice();
     out[i] = { ...t, restoredDraft: d.content, dirty: true, externalModified: t.diskStamp !== d.disk_stamp };

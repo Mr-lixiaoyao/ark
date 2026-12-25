@@ -47,6 +47,20 @@ afterEach(() => {
 });
 
 describe("SearchPane", () => {
+  it("切项目后丢弃仍在途的旧搜索结果，并恢复搜索按钮", async () => {
+    let release!: () => void;
+    vi.mocked(grepFiles).mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve([{ path: "a.ts", abs_path: "/old/a.ts", line: 1, text: "abc" }]);
+    }));
+    await render("/old");
+    await act(async () => typeNative(inputOf(), "abc"));
+    await act(async () => container.querySelector<HTMLButtonElement>(".search-btn")!.click());
+    await render("/new");
+    expect(container.querySelector<HTMLButtonElement>(".search-btn")!.disabled).toBe(false);
+    await act(async () => release());
+    expect(container.querySelector(".search-hit")).toBeNull();
+  });
+
   it("输入法组词中按回车（确认候选）不触发搜索", async () => {
     await render();
     const input = inputOf();

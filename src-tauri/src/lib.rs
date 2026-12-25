@@ -122,7 +122,6 @@ pub fn run() {
             }
 
             app.manage(terminal::TerminalState {
-                handle: handle.clone(),
                 next_id: std::sync::Mutex::new(1),
                 sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             });
@@ -160,8 +159,7 @@ pub fn run() {
             app.manage(watcher::WatcherState {
                 tx: fs_tx,
                 dropped: fs_dropped.clone(),
-                watcher: std::sync::Mutex::new(None),
-                generation: Default::default(),
+                windows: Default::default(),
             });
             // recv_timeout 是同步阻塞调用：跑在 async 任务里会永久占用一个 Tokio
             // worker 线程，必须放 spawn_blocking
@@ -301,6 +299,9 @@ pub fn run() {
             }
             // 窗口销毁后清理就绪记录，避免集合无限增长
             tauri::WindowEvent::Destroyed => {
+                if let Some(state) = window.try_state::<watcher::WatcherState>() {
+                    state.forget(window.label());
+                }
                 if let Ok(mut s) = window.state::<AppState>().ui_ready.lock() {
                     s.remove(window.label());
                 }
@@ -333,6 +334,7 @@ pub fn run() {
             files::read_file_binary,
             files::doc_to_html,
             files::write_file,
+            files::append_git_ignore,
             files::create_file,
             files::create_dir,
             files::rename_path,

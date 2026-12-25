@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{Emitter, EventTarget, Manager, State, WebviewWindow};
 
 use crate::connections::ConnectionRegistry;
 use crate::logger::{self, LoggerState};
@@ -13,7 +13,6 @@ use crate::AppState;
 
 /// 内嵌终端：多会话管理（每个会话一个 id，前端标签页一一对应）
 pub struct TerminalState {
-    pub handle: AppHandle,
     pub next_id: Mutex<u32>,
     pub sessions: Mutex<HashMap<u32, Session>>,
 }
@@ -49,7 +48,7 @@ impl SshLease {
 }
 
 fn spawn_session(
-    handle: &AppHandle,
+    window: WebviewWindow,
     id: u32,
     path: &str,
     rows: u16,
@@ -183,7 +182,8 @@ fn spawn_session(
         }
     });
 
-    let handle = handle.clone();
+    // 广播会让其他窗口把这个会话的全部输出误存为待挂载缓冲。
+    let target = EventTarget::labeled(window.label());
     std::thread::spawn(move || {
         while let Ok(first) = out_rx.recv() {
             let mut batch = first;
@@ -194,13 +194,13 @@ fn spawn_session(
                     Err(_) => break,
                 }
             }
-            let _ = handle.emit("terminal://output", json!({ "id": id, "data": batch }));
+            let _ = window.emit_to(target.clone(), "terminal://output", json!({ "id": id, "data": batch }));
         }
         // PTY 读到 EOF（ssh/shell 退出）时通知前端：会话还在、屏幕不动，显示「已断开」。
         // 正常 close 时前端已把会话从列表删掉，收到忽略即可。
-        let _ = handle.emit("terminal://exit", json!({ "id": id }));
+        let _ = window.emit_to(target, "terminal://exit", json!({ "id": id }));
         if let Some(lease) = eof_lease {
-            if let Some(app_state) = handle.try_state::<AppState>() {
+            if let Some(app_state) = window.try_state::<AppState>() {
                 lease.release(&app_state.connections);
             }
         }
@@ -217,6 +217,7 @@ fn spawn_session(
 /// 在指定目录新开一个终端会话，返回会话 id
 #[tauri::command]
 pub async fn terminal_open(
+    window: WebviewWindow,
     state: State<'_, TerminalState>,
     logger: State<'_, LoggerState>,
     path: String,
@@ -235,12 +236,11 @@ pub async fn terminal_open(
     // fork/exec 是阻塞调用：直接放在 async 体里会占着一个 Tokio worker，
     // 冷启动 shell（加载 profile、跑 zsh 插件）几百毫秒内会拖慢同 worker 上的
     // 其它 IPC。放进 spawn_blocking 后由阻塞线程池承担。
-    let handle = state.handle.clone();
     let spawn_path = path.clone();
     let rows = rows.unwrap_or(24);
     let cols = cols.unwrap_or(80);
     let session = tauri::async_runtime::spawn_blocking(move || {
-        spawn_session(&handle, id, &spawn_path, rows, cols, None, None)
+        spawn_session(window, id, &spawn_path, rows, cols, None, None)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -257,6 +257,7 @@ pub async fn terminal_open(
 /// OpenSSH（不额外做密码弹窗）。会话与本地终端共用同一套 PTY/布局/输出管线。
 #[tauri::command]
 pub async fn terminal_open_ssh(
+    window: WebviewWindow,
     state: State<'_, TerminalState>,
     app_state: State<'_, AppState>,
     logger: State<'_, LoggerState>,
@@ -286,12 +287,11 @@ pub async fn terminal_open_ssh(
         *next += 1;
         id
     };
-    let handle = state.handle.clone();
     let rows = rows.unwrap_or(24);
     let cols = cols.unwrap_or(80);
     let lease_for_spawn = lease.clone();
     let spawned = tauri::async_runtime::spawn_blocking(move || {
-        spawn_session(&handle, id, "", rows, cols, Some(ssh_args), Some(lease_for_spawn))
+        spawn_session(window, id, "", rows, cols, Some(ssh_args), Some(lease_for_spawn))
     })
     .await;
     let session = match spawned {

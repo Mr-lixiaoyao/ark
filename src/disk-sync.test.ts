@@ -248,6 +248,18 @@ describe("createDiskRevalidator", () => {
     expect(h.tabs[0].externalModified).toBe(true);
   });
 
+  it("保存前开始的旧读取即使在保存结束后才返回也不能回滚内容", async () => {
+    const h = harness([tab({ dirty: true })]);
+    const release = h.holdNextRead();
+    const pending = h.revalidator.revalidate(path, true);
+    h.revalidator.beginSave(path);
+    h.editTab(path, { dirty: false, content: "saved", diskStamp: "new" });
+    h.revalidator.endSave(path);
+    release({ binary: false, content: "old", stamp: "old" });
+    await pending;
+    expect(h.tabs[0]).toMatchObject({ content: "saved", diskStamp: "new", reloadToken: 0 });
+  });
+
   it("保存期间不巡检：自己的写盘事件不算外部修改", async () => {
     const h = harness([tab()]);
     h.setDisk({ content: "v1", stamp: "s1" });

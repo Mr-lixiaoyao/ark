@@ -176,11 +176,13 @@ CREATE TABLE settings (
 | `get_git_info` | `path: string` | `GitInfo` | 单项目徽标刷新（前端 30s 轮询） |
 | `list_dir` | `path: string, force?: bool` | `TreeNode[]` | 目录直接子项（.gitignore 过滤、git 状态着色；懒加载按展开加载，force 强制刷新状态缓存） |
 | `search_files` | `path, query, limit?` | `TreeNode[]` | 按文件名递归搜索（懒加载树的查找入口，默认上限 200 条） |
-| `read_file` | `path: string` | `FileContent` | 读取文件（>16MB 拒绝；二进制检测；附磁盘版本戳 `stamp`） |
+| `read_file` | `path: string` | `FileContent` | 读取文件（>16MB 拒绝；二进制检测；非 UTF-8 文本拒绝编辑；附磁盘版本戳 `stamp`） |
 | `file_stamp` | `path: string` | `FileStamp` | 只 stat 不读内容：判断已打开标签是否还是磁盘上的版本 |
 | `write_file` | `path, content` | `FileStamp` | 保存文件（编辑器 Cmd+S），回传落盘后的版本戳 |
-| `watch_project` | `path: string` | `()` | 切换 notify 监听的项目目录 |
-| `git_status_cmd` | `path` | `GitStatus` | 分支/上游/领先落后/变更文件列表（staged/worktree） |
+| `hot_exit_save` | `drafts, consumed?` | `()` | 退出时按文件路径合并草稿；启动恢复仅移除与 consumed 完全一致的记录 |
+| `append_git_ignore` | `root, file` | `bool` | 检查重复后仅追加至 .gitignore，返回是否新增规则 |
+| `watch_project` | `path: string` | `()` | 按窗口切换 notify 监听，窗口销毁时释放 |
+| `git_status_cmd` | `path` | `GitStatus` | 分支/上游/领先落后/变更文件列表（部分暂存时 kind 表示暂存侧，worktree_kind 表示工作区侧） |
 | `git_file_at_head_cmd` | `path, file` | `string?` | HEAD 中的文件内容（diff 原始侧；新文件 null） |
 | `git_diff_file_cmd` | `file`（文件绝对路径） | `GitGutterLine[]` | 编辑器左侧 git 改动标记的行区间；仓库由文件自己 discover，`context_lines(0)` |
 | `git_log_cmd` | `path, limit?` | `GitLogEntry[]` | 提交历史（短 oid/消息/作者/时间） |
@@ -207,6 +209,8 @@ interface FileStamp  { exists: boolean; stamp: string }
 | 事件 | 触发时机 | 用途 |
 |---|---|---|
 | `fs://changed` | notify 检测到文件变化（300ms 批量） | 刷新文件树 / 外部修改巡检（`src/disk-sync.ts`，所有已打开标签） |
+| `terminal://output` / `terminal://exit` | PTY 输出或退出 | 仅通知会话所属窗口 |
+| `sftp://progress` / `sftp://done` | 文件传输进度或完成 | 仅通知任务所属窗口，取消任务也按窗口区分 |
 | `remote://updates` | poller 对比完成后 | 项目卡片橙色圆点（behind 数） |
 
 系统通知由 poller 在 Rust 侧直接发出（tauri-plugin-notification），不经前端。
@@ -247,7 +251,7 @@ interface FileStamp  { exists: boolean; stamp: string }
 | 4 | 多实例并发写 DB / 抢焦点 | 数据损坏、体验混乱 | tauri-plugin-single-instance 单实例锁 | 已处理 |
 | 5 | Windows 路径/API 差异 | 编译或运行时错误 | PathBuf 全量使用；Tauri 插件双平台适配；M5 专项验证 | 待办 |
 | 6 | Monaco 体积大（~90MB 依赖） | 打包体积 | 仅打包所需 worker；最终可做语言裁剪（M5） | 已评估 |
-| 7 | 非 UTF-8 文本文件 | 乱码 | read_file 用 `from_utf8_lossy` 降级显示 | 已处理 |
+| 7 | 非 UTF-8 文本文件 | 保存时损坏原始字节 | read_file 拒绝无效 UTF-8 文本并提示编码问题 | 已处理 |
 | 8 | libgit2 vendored 编译依赖 cmake | 构建环境门槛 | M1 已通过 brew 安装 cmake；备选：骨架期退化为 git CLI 实现徽标 | 已处理 |
 | 9 | 系统通知权限未授权 | 收不到提醒 | M4 首次启用时引导授权（notification 插件） | 待办 |
 | 10 | 文件树构建时 root 自身节点误入 `tree[""]` | `build_children` 对 root 的 `child_rel` 仍是空路径 → **无限递归 → 栈溢出崩溃**（tokio 线程栈仅 2MB，M1 实测崩溃） | 跳过 `rel` 为空路径的条目；配套回归测试（2MB 栈 + 真实大目录） | 已修复 |

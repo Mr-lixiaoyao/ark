@@ -64,6 +64,7 @@ export type FileTab = Extract<Tab, { kind: "file" }>;
 interface Props {
   tabs: Tab[];
   activeTabId: string | null;
+  hidden?: boolean;
   externalModified: boolean;
   theme: "light" | "dark";
   fontSize: number;
@@ -319,6 +320,12 @@ const FilePane = memo(function FilePane({
       theme={theme === "dark" ? ARK_DARK_THEME : ARK_LIGHT_THEME}
       language={langForPath(path)}
       defaultValue={initial}
+      beforeMount={(api) => {
+        if (remote) return;
+        // Monaco 复用同 URI 的索引模型时会忽略 defaultValue，不能让旧索引盖住磁盘内容或退出草稿。
+        const model = api.editor.getModel(api.Uri.file(path));
+        if (model && !model.isAttachedToEditor() && model.getValue() !== initial) model.setValue(initial);
+      }}
       onChange={(v) => {
         liveContents?.set(tabId, v ?? "");
         onDirty(tabId, (v ?? "") !== savedRef.current);
@@ -474,6 +481,7 @@ function DiffPane({
 export const EditorArea = memo(function EditorArea({
   tabs,
   activeTabId,
+  hidden = false,
   externalModified,
   onKeepExternal,
   theme,
@@ -655,7 +663,7 @@ export const EditorArea = memo(function EditorArea({
 
   // 切到活动标签时触发一次 layout（display:none 期间尺寸为 0，恢复显示需重排）
   useEffect(() => {
-    if (!activeTabId) return;
+    if (hidden || !activeTabId) return;
     const id = requestAnimationFrame(() => {
       tabBarRef.current
         ?.querySelector(`[data-tab-id="${CSS.escape(activeTabId)}"]`)
@@ -666,7 +674,7 @@ export const EditorArea = memo(function EditorArea({
       else ed.layout();
     });
     return () => cancelAnimationFrame(id);
-  }, [activeTabId]);
+  }, [activeTabId, hidden]);
 
   // 活动编辑器光标位置上报（切换标签/移动光标时更新；diff 用右侧 modified 编辑器）
   useEffect(() => {
@@ -688,7 +696,7 @@ export const EditorArea = memo(function EditorArea({
   useEffect(() => {
     const run = (event: Event) => {
       const command = (event as CustomEvent<string>).detail;
-      if (!activeTabId || (command !== "save" && command !== "select-all")) return;
+      if (hidden || !activeTabId || (command !== "save" && command !== "select-all")) return;
       const ed = editors.current.get(activeTabId);
       if (!ed) return;
       const target = isDiff(ed) ? ed.getModifiedEditor() : ed;
@@ -704,7 +712,7 @@ export const EditorArea = memo(function EditorArea({
     };
     window.addEventListener("ark://editor-command", run);
     return () => window.removeEventListener("ark://editor-command", run);
-  }, [activeTabId, onSave, onSaveDiff]);
+  }, [activeTabId, hidden, onSave, onSaveDiff]);
 
   // 搜索结果/大纲跳行：定位到指定行并居中（key 变化触发；文件标签 tabId 即路径）
   useEffect(() => {
@@ -714,7 +722,7 @@ export const EditorArea = memo(function EditorArea({
     let frame = 0;
     let cancelled = false;
     const revealWhenReady = (attempt: number) => {
-      if (cancelled) return;
+      if (cancelled || tabBarRef.current?.parentElement?.hidden) return;
       const ed = editors.current.get(revealRequest.path);
       if (!ed) {
         if (attempt < 120) frame = requestAnimationFrame(() => revealWhenReady(attempt + 1));
@@ -779,7 +787,7 @@ export const EditorArea = memo(function EditorArea({
 
   if (tabs.length === 0 || !active) {
     return (
-      <div className="editor-empty">
+      <div className="editor-empty" style={hidden ? { display: "none" } : undefined}>
         <div className="editor-empty-title">Ark</div>
         <p>{t("ed.empty")}</p>
         <p className="dim">{t("ed.emptyHint")}</p>
@@ -788,7 +796,7 @@ export const EditorArea = memo(function EditorArea({
   }
 
   return (
-    <div className="editor-wrap">
+    <div className="editor-wrap" hidden={hidden} style={hidden ? { display: "none" } : undefined}>
       <div ref={tabBarRef} className="tab-bar" role="tablist">
         {tabs.map((tab) => (
           <button

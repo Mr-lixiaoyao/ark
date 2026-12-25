@@ -1,6 +1,6 @@
 //! 主题化 Dock 图标（macOS）：深色 →「折光帆」，浅色 →「浅色纸帆」。
 //!
-//! macOS 的 bundle 图标（icon.icns）不会随外观改变；运行期 Dock / ⌘Tab 显示的是
+//! macOS 的 bundle 图标（ArkSail.icns）不会随外观改变；运行期 Dock / ⌘Tab 显示的是
 //! NSApplication.applicationIconImage。前端在 effectiveTheme 变化时调用本命令替换它
 //! （主题设为「跟随系统」时自然随系统明暗切换）。
 //! 只影响当前进程的显示，不写 bundle；退出后回到 bundle 默认的「折光帆」。
@@ -72,21 +72,70 @@ pub async fn set_app_icon(
 
 #[cfg(test)]
 mod tests {
+    use ico::{IconDir, IconImage};
+    use std::io::Cursor;
+
     const LIGHT: &[u8] = include_bytes!("../icons/theme/light.png");
     const DARK: &[u8] = include_bytes!("../icons/theme/dark.png");
 
-    fn png_size(bytes: &[u8]) -> (u32, u32) {
-        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-        (w, h)
+    // 只量非透明底板，PNG 宽高相同也可能在 Dock 或应用列表中显得明显偏大。
+    fn check_frame(image: &IconImage, size: u32, inset: u32) {
+        assert_eq!((image.width(), image.height()), (size, size));
+        let mut bounds = [size, size, 0, 0];
+        for (i, pixel) in image.rgba_data().chunks_exact(4).enumerate() {
+            if pixel[3] < 128 {
+                continue;
+            }
+            let (x, y) = (i as u32 % size, i as u32 / size);
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].min(y);
+            bounds[2] = bounds[2].max(x + 1);
+            bounds[3] = bounds[3].max(y + 1);
+        }
+        assert_eq!(bounds, [inset, inset, size - inset, size - inset]);
     }
 
     #[test]
-    fn theme_icons_are_512_pngs() {
+    fn mac_dock_and_bundle_have_the_same_insets() {
         for bytes in [LIGHT, DARK] {
-            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-            assert_eq!(png_size(bytes), (512, 512));
+            check_frame(&IconImage::read_png(bytes).unwrap(), 512, 50);
         }
         assert_ne!(LIGHT, DARK, "浅色与深色必须是两张不同的图");
+        let icns = include_bytes!("../icons/ArkSail.icns");
+        assert_eq!(&icns[..4], b"icns");
+        let mut body = &icns[8..];
+        let mut frames = Vec::new();
+        while !body.is_empty() {
+            let len = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+            assert!(len >= 8);
+            if let Some((size, inset)) = match &body[..4] {
+                b"ic08" => Some((256, 25)),
+                b"ic09" => Some((512, 50)),
+                b"ic10" => Some((1024, 100)),
+                _ => None,
+            } {
+                check_frame(&IconImage::read_png(&body[8..len]).unwrap(), size, inset);
+                frames.push(size);
+            }
+            body = &body[len..];
+        }
+        frames.sort_unstable();
+        assert_eq!(frames, [256, 512, 1024]);
+    }
+
+    #[test]
+    fn windows_ico_covers_titlebar_taskbar_and_start_scales() {
+        let dir = IconDir::read(Cursor::new(include_bytes!("../icons/icon.ico"))).unwrap();
+        assert_eq!(dir.entries()[0].width(), 32);
+        let mut sizes = Vec::new();
+        for entry in dir.entries() {
+            let size = entry.width();
+            let image = entry.decode().unwrap();
+            // 1/16 留白在奇数半像素处允许抗锯齿向外取整。
+            check_frame(&image, size, (size + 7) / 16);
+            sizes.push(size);
+        }
+        sizes.sort_unstable();
+        assert_eq!(sizes, [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256]);
     }
 }

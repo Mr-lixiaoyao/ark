@@ -12,7 +12,7 @@ use openssh_sftp_client::file::TokioCompatFile;
 use openssh_sftp_client::{Sftp, SftpOptions};
 use serde::Serialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{Emitter, EventTarget, State, WebviewWindow};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::files::MAX_PREVIEW_BYTES;
@@ -435,44 +435,50 @@ pub async fn sftp_delete(state: State<'_, AppState>, host_id: i64, path: String)
 const TRANSFER_CHUNK: usize = 64 * 1024;
 const TRANSFER_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
-static TRANSFER_CANCELS: OnceLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = OnceLock::new();
+// 前端的任务序号从每个窗口的 1 开始，取消标记、临时文件和事件必须属于同一个窗口。
+type TransferMap = HashMap<(String, u64), Arc<AtomicBool>>;
+static TRANSFER_CANCELS: OnceLock<Mutex<TransferMap>> = OnceLock::new();
 
-fn transfer_cancels() -> &'static Mutex<HashMap<u64, Arc<AtomicBool>>> {
+fn transfer_cancels() -> &'static Mutex<TransferMap> {
     TRANSFER_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn register_transfer_cancel(id: u64) -> Arc<AtomicBool> {
+fn register_transfer_cancel(label: &str, id: u64) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = transfer_cancels().lock() {
-        map.insert(id, flag.clone());
+        map.insert((label.into(), id), flag.clone());
     }
     flag
 }
 
-fn clear_transfer_cancel(id: u64) {
+fn clear_transfer_cancel(label: &str, id: u64) {
     if let Ok(mut map) = transfer_cancels().lock() {
-        map.remove(&id);
+        map.remove(&(label.into(), id));
     }
 }
 
-fn emit_transfer_progress(app: &AppHandle, id: u64, done: u64, total: u64) {
-    let _ = app.emit("sftp://progress", json!({
+fn emit_transfer_progress(window: &WebviewWindow, id: u64, done: u64, total: u64) {
+    let _ = window.emit_to(EventTarget::labeled(window.label()), "sftp://progress", json!({
         "transferId": id, "done": done, "total": total
     }));
 }
 
 /// 取消一个进行中的传输：只置 flag，真正的清理（删临时文件、结束子进程）在任务循环里做。
 #[tauri::command]
-pub fn transfer_cancel(transfer_id: u64) {
+pub fn transfer_cancel(window: WebviewWindow, transfer_id: u64) {
+    cancel_for(window.label(), transfer_id);
+}
+
+fn cancel_for(label: &str, transfer_id: u64) {
     if let Ok(map) = transfer_cancels().lock() {
-        if let Some(flag) = map.get(&transfer_id) {
+        if let Some(flag) = map.get(&(label.into(), transfer_id)) {
             flag.store(true, Ordering::Relaxed);
         }
     }
 }
 
 async fn download_transfer(
-    app: &AppHandle,
+    window: &WebviewWindow,
     host: &SshHost,
     transfer_id: u64,
     remote_path: &str,
@@ -480,7 +486,7 @@ async fn download_transfer(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let SftpProcess { sftp, mut child, stderr } = open_sftp(host).await?;
-    let temp_local = format!("{local_path}.ark-part-{transfer_id}");
+    let temp_local = format!("{local_path}.ark-part-{}-{transfer_id}", window.label());
     let outcome = async {
         let mut fs = sftp.fs();
         let meta = fs.metadata(remote_path).await.map_err(plain_error)?;
@@ -494,7 +500,7 @@ async fn download_transfer(
         let mut buf = vec![0u8; TRANSFER_CHUNK];
         let mut done = 0u64;
         let mut last_emit = Instant::now();
-        emit_transfer_progress(app, transfer_id, 0, total);
+        emit_transfer_progress(window, transfer_id, 0, total);
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err("已取消".to_string());
@@ -512,7 +518,7 @@ async fn download_transfer(
                 .map_err(|e| format!("写入本地文件失败：{e}"))?;
             done += n as u64;
             if done >= total || last_emit.elapsed() >= TRANSFER_EMIT_INTERVAL {
-                emit_transfer_progress(app, transfer_id, done, total);
+                emit_transfer_progress(window, transfer_id, done, total);
                 last_emit = Instant::now();
             }
         }
@@ -527,7 +533,7 @@ async fn download_transfer(
         tokio::fs::rename(&temp_local, local_path)
             .await
             .map_err(|e| format!("保存本地文件失败：{e}"))?;
-        emit_transfer_progress(app, transfer_id, done, total);
+        emit_transfer_progress(window, transfer_id, done, total);
         Ok(())
     }
     .await;
@@ -541,7 +547,7 @@ async fn download_transfer(
 }
 
 async fn upload_transfer(
-    app: &AppHandle,
+    window: &WebviewWindow,
     host: &SshHost,
     transfer_id: u64,
     local_path: &str,
@@ -549,7 +555,7 @@ async fn upload_transfer(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let SftpProcess { sftp, mut child, stderr } = open_sftp(host).await?;
-    let temp_remote = format!("{remote_path}.ark-tmp-{transfer_id}");
+    let temp_remote = format!("{remote_path}.ark-tmp-{}-{transfer_id}", window.label());
     let outcome = async {
         let meta = tokio::fs::metadata(local_path)
             .await
@@ -565,7 +571,7 @@ async fn upload_transfer(
         let mut buf = vec![0u8; TRANSFER_CHUNK];
         let mut done = 0u64;
         let mut last_emit = Instant::now();
-        emit_transfer_progress(app, transfer_id, 0, total);
+        emit_transfer_progress(window, transfer_id, 0, total);
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err("已取消".to_string());
@@ -584,7 +590,7 @@ async fn upload_transfer(
                 .map_err(|e| format!("写入远端文件失败：{e}"))?;
             done += n as u64;
             if done >= total || last_emit.elapsed() >= TRANSFER_EMIT_INTERVAL {
-                emit_transfer_progress(app, transfer_id, done, total);
+                emit_transfer_progress(window, transfer_id, done, total);
                 last_emit = Instant::now();
             }
         }
@@ -599,7 +605,7 @@ async fn upload_transfer(
         }
         let mut fs = sftp.fs();
         fs.rename(&temp_remote, remote_path).await.map_err(plain_error)?;
-        emit_transfer_progress(app, transfer_id, done, total);
+        emit_transfer_progress(window, transfer_id, done, total);
         Ok(())
     }
     .await;
@@ -615,6 +621,7 @@ async fn upload_transfer(
 
 #[tauri::command]
 pub async fn sftp_download(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     transfer_id: u64,
     host_id: i64,
@@ -622,14 +629,13 @@ pub async fn sftp_download(
     local_path: String,
 ) -> Result<(), String> {
     let host = load_host(&state, host_id).await?;
-    let app = state.handle.clone();
-    let cancel = register_transfer_cancel(transfer_id);
+    let cancel = register_transfer_cancel(window.label(), transfer_id);
     tokio::spawn(async move {
-        let result = download_transfer(&app, &host, transfer_id, &remote_path, &local_path, cancel.clone()).await;
-        clear_transfer_cancel(transfer_id);
+        let result = download_transfer(&window, &host, transfer_id, &remote_path, &local_path, cancel.clone()).await;
+        clear_transfer_cancel(window.label(), transfer_id);
         let ok = result.is_ok();
         let cancelled = !ok && cancel.load(Ordering::Relaxed);
-        let _ = app.emit("sftp://done", json!({
+        let _ = window.emit_to(EventTarget::labeled(window.label()), "sftp://done", json!({
             "transferId": transfer_id, "ok": ok, "cancelled": cancelled, "reason": result.err()
         }));
     });
@@ -638,6 +644,7 @@ pub async fn sftp_download(
 
 #[tauri::command]
 pub async fn sftp_upload(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     transfer_id: u64,
     host_id: i64,
@@ -645,14 +652,13 @@ pub async fn sftp_upload(
     remote_path: String,
 ) -> Result<(), String> {
     let host = load_host(&state, host_id).await?;
-    let app = state.handle.clone();
-    let cancel = register_transfer_cancel(transfer_id);
+    let cancel = register_transfer_cancel(window.label(), transfer_id);
     tokio::spawn(async move {
-        let result = upload_transfer(&app, &host, transfer_id, &local_path, &remote_path, cancel.clone()).await;
-        clear_transfer_cancel(transfer_id);
+        let result = upload_transfer(&window, &host, transfer_id, &local_path, &remote_path, cancel.clone()).await;
+        clear_transfer_cancel(window.label(), transfer_id);
         let ok = result.is_ok();
         let cancelled = !ok && cancel.load(Ordering::Relaxed);
-        let _ = app.emit("sftp://done", json!({
+        let _ = window.emit_to(EventTarget::labeled(window.label()), "sftp://done", json!({
             "transferId": transfer_id, "ok": ok, "cancelled": cancelled, "reason": result.err()
         }));
     });
@@ -691,6 +697,19 @@ mod tests {
         assert!(!args.iter().any(|a| a == "ControlMaster=auto"));
         assert!(args.contains(&"2222".to_string()));
         assert!(args.contains(&"/tmp/key".to_string()));
+    }
+
+    #[test]
+    fn same_transfer_id_in_two_windows_is_independent() {
+        let a = register_transfer_cancel("main", 1);
+        let b = register_transfer_cancel("main-2", 1);
+        cancel_for("main", 1);
+        assert!(a.load(Ordering::Relaxed));
+        assert!(!b.load(Ordering::Relaxed));
+        clear_transfer_cancel("main", 1);
+        cancel_for("main-2", 1);
+        assert!(b.load(Ordering::Relaxed));
+        clear_transfer_cancel("main-2", 1);
     }
 
     #[test]

@@ -2,7 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { HotExitDraft } from "./hot-exit";
 
 /** hot exit：退出时保存未保存的本地文本缓冲，下次启动恢复 */
-export const hotExitSave = (drafts: HotExitDraft[]) => invoke<void>("hot_exit_save", { drafts });
+export const hotExitSave = (drafts: HotExitDraft[], consumed?: HotExitDraft[]) =>
+  invoke<void>("hot_exit_save", { drafts, consumed });
 export const hotExitLoad = () => invoke<HotExitDraft[]>("hot_exit_load");
 export const hotExitClear = () => invoke<void>("hot_exit_clear");
 /** 按当前生效主题切换 macOS Dock 图标（深色「折光帆」/ 浅色「浅色纸帆」） */
@@ -90,6 +91,7 @@ export interface GitFileStatus {
   staged: boolean;
   worktree: boolean;
   kind: string;
+  worktree_kind?: string;
 }
 
 export interface GitStatus {
@@ -285,6 +287,8 @@ export const readFileBinary = (path: string) => invoke<ArrayBuffer>("read_file_b
 /** 旧版 Office 文档（doc/rtf/odt）转 HTML：macOS textutil 系统工具转换 */
 export const docToHtml = (path: string) => invoke<string>("doc_to_html", { path });
 /** 保存文件：返回落盘后的磁盘版本戳，供标签更新比较基准 */
+export const appendGitIgnore = (root: string, file: string) =>
+  invoke<boolean>("append_git_ignore", { root, file });
 export const writeFile = (path: string, content: string) => invoke<FileStamp>("write_file", { path, content });
 export const createFile = (parent: string, name: string) => invoke<void>("create_file", { parent, name });
 export const createDir = (parent: string, name: string) => invoke<void>("create_dir", { parent, name });

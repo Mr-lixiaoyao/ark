@@ -73,10 +73,12 @@ const { FakeTerminal, outputHandlers } = vi.hoisted(() => {
   return { FakeTerminal, outputHandlers: new Map<string, (e: unknown) => void>() };
 });
 
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async (event: string, cb: (e: unknown) => void) => {
-    outputHandlers.set(event, cb);
-    return () => outputHandlers.delete(event);
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    listen: async (event: string, cb: (e: unknown) => void) => {
+      outputHandlers.set(event, cb);
+      return () => outputHandlers.delete(event);
+    },
   }),
 }));
 
