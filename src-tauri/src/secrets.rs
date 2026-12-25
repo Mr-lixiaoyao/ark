@@ -7,6 +7,9 @@ use tauri::State;
 use crate::logger::{self, LoggerState};
 use crate::AppState;
 
+// 整份配置共用一个文件，批量清理 SSH 密码不能覆盖同时写入的其他设置。
+static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 旧版 keychain 服务名：仅用于一次性迁移（未签名 app 每次访问钥匙串都会弹授权窗）
 const KEYCHAIN_SERVICE: &str = "com.ark.manager";
 
@@ -124,6 +127,7 @@ fn restrict_perms(_p: &std::path::Path) {}
 /// 授权窗），迁移后不再访问钥匙串。文件已存在但没有该键 = 迁移阶段已结束，
 /// 直接返回 None，避免每次启动都去碰钥匙串弹窗。
 pub fn read_secret(key: &str) -> Result<Option<String>, String> {
+    let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
     let map = load_all()?;
     if let Some(v) = map.get(key).filter(|v| !v.trim().is_empty()) {
         return Ok(Some(v.clone()));
@@ -172,6 +176,7 @@ pub async fn secret_set(
     let len = value.chars().count();
     let key_for_log = key.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
         let mut map = load_all()?;
         map.insert(key, value);
         store_all(&map)
@@ -185,6 +190,22 @@ pub async fn secret_set(
     res
 }
 
+pub fn delete_ssh_passwords(ids: &[i64]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut map = load_all()?;
+    let before = map.len();
+    for id in ids {
+        map.remove(&format!("ssh_password_{id}"));
+    }
+    if map.len() != before {
+        store_all(&map)?;
+    }
+    Ok(())
+}
+
 /// 删除机密
 #[tauri::command]
 pub async fn secret_delete(
@@ -194,6 +215,7 @@ pub async fn secret_delete(
 ) -> Result<(), String> {
     let key_for_log = key.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
         let mut map = load_all()?;
         if map.remove(&key).is_some() {
             store_all(&map)?;

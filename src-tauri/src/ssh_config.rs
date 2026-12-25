@@ -121,6 +121,7 @@ fn import(
     conn: &mut Connection,
     mut names: Vec<String>,
     selected: Vec<String>,
+    group: Option<String>,
 ) -> Result<usize, String> {
     let selected: HashSet<_> = selected.into_iter().collect();
     names.retain(|name| selected.contains(name));
@@ -132,8 +133,8 @@ fn import(
     let names = new_aliases(&tx, names)?;
     let mut order: i64 = tx
         .query_row(
-            "SELECT COALESCE(MAX(sort_order), -1) FROM ssh_hosts WHERE group_name IS NULL",
-            [],
+            "SELECT COALESCE(MAX(sort_order), -1) FROM ssh_hosts WHERE group_name IS ?1",
+            [&group],
             |row| row.get(0),
         )
         .map_err(|e| e.to_string())?;
@@ -144,6 +145,7 @@ fn import(
             &ssh::SshHostInput {
                 label: name.clone(),
                 target: name.clone(),
+                group_name: group.clone(),
                 sort_order: Some(order),
                 ..Default::default()
             },
@@ -173,13 +175,14 @@ pub async fn ssh_config_preview(state: State<'_, AppState>) -> Result<Vec<String
 pub async fn ssh_import_config(
     state: State<'_, AppState>,
     selected: Vec<String>,
+    group: Option<String>,
 ) -> Result<usize, String> {
     let home = state.handle.path().home_dir().map_err(|_| READ_ERROR)?;
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let names = aliases(&home)?;
         let mut conn = db.lock().map_err(|e| e.to_string())?;
-        import(&mut conn, names, selected)
+        import(&mut conn, names, selected, group)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -217,21 +220,34 @@ mod tests {
         let mut conn = crate::storage::init(Path::new(":memory:")).unwrap();
         let names = vec!["web".to_string(), "db".to_string()];
         assert_eq!(
-            import(&mut conn, names.clone(), vec!["db".into()]).unwrap(),
+            import(
+                &mut conn,
+                names.clone(),
+                vec!["db".into()],
+                Some("测试".into())
+            )
+            .unwrap(),
             1
         );
         let hosts = ssh::list_hosts(&conn).unwrap();
         assert_eq!(hosts.len(), 1);
         let db = &hosts[0];
+        assert_eq!(db.group_name.as_deref(), Some("测试"));
         assert_eq!((db.label.as_str(), db.target.as_str()), ("db", "db"));
         assert_eq!((db.port, &db.identity_file), (None, &None));
         assert_eq!(new_aliases(&conn, names.clone()).unwrap(), ["web"]);
         assert_eq!(
-            import(&mut conn, names.clone(), vec!["db".into()]).unwrap(),
+            import(
+                &mut conn,
+                names.clone(),
+                vec!["db".into()],
+                Some("测试".into())
+            )
+            .unwrap(),
             0
         );
         assert_eq!(
-            import(&mut conn, names, vec!["web".into(), "removed".into()]).unwrap_err(),
+            import(&mut conn, names, vec!["web".into(), "removed".into()], None).unwrap_err(),
             "hosts.configChanged"
         );
         assert_eq!(ssh::list_hosts(&conn).unwrap(), hosts);
@@ -246,7 +262,7 @@ mod tests {
         )
         .unwrap();
         let names = vec!["web".to_string(), "db".to_string()];
-        assert!(import(&mut conn, names.clone(), names).is_err());
+        assert!(import(&mut conn, names.clone(), names, None).is_err());
         assert!(ssh::list_hosts(&conn).unwrap().is_empty());
     }
 }

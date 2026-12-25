@@ -13,6 +13,8 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml  # 只跑 Rust 测试
 ./scripts/install-app.sh  # 构建 release .app 装到 /Applications 并重注册 LaunchServices（不要手拷 .app，会污染 LS 记录）
 ```
 
+在本地 macOS 上，每轮改完 Ark 的代码或资源并通过验证后，默认运行 `PATH="$HOME/.cargo/bin:$PATH" ./scripts/install-app.sh` 重装，核对安装版本、签名和 LaunchServices 注册路径。保留正在使用的终端和 SSH 会话。只读检查或用户明确要求跳过安装时不执行。
+
 ## 架构边界
 
 - **前端** `src/`：`App.tsx` 布局与状态编排；`api.ts` 是唯一 IPC 通道（所有 Tauri invoke 封装在这里）；组件在 `src/components/`。

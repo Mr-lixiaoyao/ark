@@ -266,15 +266,18 @@ pub async fn terminal_open_ssh(
     cols: Option<u16>,
 ) -> Result<u32, String> {
     let db = app_state.db.clone();
+    let connections = app_state.connections.clone();
+    let registry = connections.clone();
     let host = tauri::async_runtime::spawn_blocking(move || {
+        // 查主机和登记连接共用数据库锁，避免另一窗口恰好在两者之间删除整个分组。
         let conn = db.lock().map_err(|e| e.to_string())?;
-        crate::ssh::get_host(&conn, host_id)
+        let host = crate::ssh::get_host(&conn, host_id)?;
+        registry.terminal_opened(&host);
+        Ok::<_, String>(host)
     })
     .await
     .map_err(|e| e.to_string())??;
-    let connections = app_state.connections.clone();
     let lease = SshLease::new(host_id);
-    connections.terminal_opened(&host);
     if let Err(e) = crate::ssh::ensure_control_dir() {
         lease.release(&connections);
         return Err(e);

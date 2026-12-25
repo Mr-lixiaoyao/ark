@@ -422,15 +422,20 @@ export const terminalResize = (id: number, rows: number, cols: number) =>
 export const terminalClose = (id: number) => invoke<void>("terminal_close", { id });
 
 // SSH 主机库（配置只存目标与显示信息；密码不落盘，认证都由 OpenSSH 处理）
-export const sshHostsList = () => invoke<SshHost[]>("ssh_hosts_list");
+export type HostGroupChange =
+  | { kind: "move" | "copy"; source: string; target: string }
+  | { kind: "remove"; source: string; ids: number[]; folders: string[] }
+  | { kind: "moveHost"; id: number; target: string };
+export const sshGroupChange = (change: HostGroupChange) => invoke<string | null>("ssh_group_change", { change });
+export const sshHostsList = () => invoke<{ hosts: SshHost[]; groups: string[] }>("ssh_hosts_list");
 export const sshHostSave = (host: SshHostInput) => invoke<SshHost>("ssh_host_save", { host });
 export const sshHostRemove = (id: number) => invoke<void>("ssh_host_remove", { id });
 export const sshHostsReorder = (ids: number[]) => invoke<void>("ssh_hosts_reorder", { ids });
 export const sshHostTouch = (id: number) => invoke<void>("ssh_host_touch", { id });
 export const sshResolve = (host: SshHostInput) => invoke<SshResolved>("ssh_resolve", { host });
-export const sshImportWindterm = () => invoke<WindtermImportSummary>("ssh_import_windterm");
+export const sshImportWindterm = (group?: string) => invoke<WindtermImportSummary>("ssh_import_windterm", { group });
 export const sshConfigPreview = () => invoke<string[]>("ssh_config_preview");
-export const sshImportConfig = (selected: string[]) => invoke<number>("ssh_import_config", { selected });
+export const sshImportConfig = (selected: string[], group?: string) => invoke<number>("ssh_import_config", { selected, group });
 
 // 新开一个走系统 ssh 的终端会话；rows/cols 是初始 PTY 尺寸
 export const terminalOpenSsh = (hostId: number, rows?: number, cols?: number) =>

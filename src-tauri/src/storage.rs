@@ -69,6 +69,19 @@ pub fn init(db_path: &Path) -> rusqlite::Result<Connection> {
         conn.pragma_update(None, "user_version", 1)?;
     }
 
+    if version < 2 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS ssh_groups(path TEXT PRIMARY KEY NOT NULL)")?;
+        {
+            let mut stmt = tx.prepare("SELECT DISTINCT group_name FROM ssh_hosts WHERE group_name IS NOT NULL")?;
+            for path in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                crate::ssh_groups::remember(&tx, &crate::ssh_groups::normalize(&path?))?;
+            }
+        }
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
+
     Ok(conn)
 }
 
@@ -95,7 +108,7 @@ mod tests {
         let path = path_for("fresh");
         let conn = init(&path).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         let table: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ssh_hosts'", [], |r| r.get(0))
             .unwrap();
@@ -104,7 +117,24 @@ mod tests {
         // 第二次打开（已经迁移过）不能再碰 schema 或把表删掉
         let conn = init(&path).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn migrates_nested_groups_and_keeps_empty_folders_after_restart() {
+        let path = path_for("ssh-v1");
+        let conn = init(&path).unwrap();
+        conn.execute_batch("DROP TABLE ssh_groups; PRAGMA user_version=1;
+            INSERT INTO ssh_hosts (label,target,group_name) VALUES ('test','web','研发 > 测试')").unwrap();
+        drop(conn);
+        let conn = init(&path).unwrap();
+        assert!(crate::ssh_groups::list(&conn).unwrap().contains("研发"));
+        crate::ssh::remove_host(&conn, 1).unwrap();
+        drop(conn);
+        let conn = init(&path).unwrap();
+        assert!(crate::ssh_groups::list(&conn).unwrap().contains("研发>测试"));
         drop(conn);
         let _ = std::fs::remove_file(path);
     }
@@ -128,7 +158,7 @@ mod tests {
             .unwrap();
         assert_eq!(table, 1);
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         drop(conn);
         let _ = std::fs::remove_file(path);
     }

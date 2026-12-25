@@ -49,6 +49,7 @@ import {
   sshHostRemove,
   sshHostSave,
   sshHostsList,
+  sshGroupChange,
   sshHostsReorder,
   sshImportWindterm,
   sshConfigPreview,
@@ -110,6 +111,7 @@ import { remoteBaseName, remoteJoin, remoteParent, remoteTabId } from "./remote-
 import { remoteCdCommand, remoteEmitCwdCommand, resolveCdPath } from "./terminal-cwd";
 import { clampRemotePaneWidth, clampRemoteTransferHeight, remotePaneHasRoom } from "./remote-layout";
 import { resolveDropUploadTarget, type DropUploadTarget } from "./drop-upload-target";
+import { allHostGroupKeys } from "./host-groups";
 import { HostModal } from "./components/HostModal";
 import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput";
 import { SearchPane } from "./components/SearchPane";
@@ -290,6 +292,7 @@ export default function App() {
   // SSH：主机库与右侧远程文件栏。remote pane 是独立于左侧 view 的状态（不是第五个 View），
   // 本地文件浏览留在左栏，连接成功后右栏自动打开。
   const [hosts, setHosts] = useState<SshHost[]>([]);
+  const [folders, setFolders] = useState<string[]>([]);
   const hostsRef = useRef<SshHost[]>([]);
   hostsRef.current = hosts;
   const [hostsLoaded, setHostsLoaded] = useState(false);
@@ -507,7 +510,9 @@ export default function App() {
   // ===== SSH 主机库 ===== 这里只读 SQLite（ssh_hosts）；认证/私钥/2FA 都交给系统 ssh。
   const refreshHosts = useCallback(async (): Promise<void> => {
     try {
-      setHosts(await sshHostsList());
+      const library = await sshHostsList();
+      setHosts(library.hosts);
+      setFolders(library.groups);
     } catch (e) {
       showError(String(e));
     } finally {
@@ -519,13 +524,10 @@ export default function App() {
     void refreshHosts();
   }, [refreshHosts]);
 
-  const [hostForm, setHostForm] = useState<{ host: SshHost | null; groups: string[] } | null>(null);
-  const openHostForm = (host: SshHost | null) => {
-    const names = hosts.map((h) => h.group_name?.trim() ?? "").filter(Boolean);
-    setHostForm({ host, groups: [...new Set(names)].sort((a, b) => a.localeCompare(b, "zh")) });
-  };
+  const [hostForm, setHostForm] = useState<{ host: SshHost | null; group?: string; copy?: SshHost } | null>(null);
+  const groupKeys = useMemo(() => allHostGroupKeys(hosts, folders).sort((a, b) => a.localeCompare(b, "zh")), [hosts, folders]);
 
-  const handleImportConfig = useCallback(async () => {
+  const handleImportConfig = useCallback(async (group?: string) => {
     try {
       const choices = await sshConfigPreview();
       if (!choices.length) {
@@ -540,7 +542,7 @@ export default function App() {
         okText: tr("hosts.menuImport"),
       });
       if (!selected?.length) return;
-      const n = await sshImportConfig(selected);
+      const n = await sshImportConfig(selected, group);
       void logAdd("info", "ssh", tr("hosts.configDone", { n }));
       await refreshHosts();
       showToast(n ? tr("hosts.configDone", { n }) : tr("hosts.configExists"), n ? "success" : "info");
@@ -549,10 +551,10 @@ export default function App() {
     }
   }, [ask, refreshHosts, showError, showToast, tr]);
 
-  const handleImportWindterm = useCallback(async () => {
+  const handleImportWindterm = useCallback(async (group?: string) => {
     showToast(tr("hosts.importing"), "info", 2500);
     try {
-      const res = await sshImportWindterm();
+      const res = await sshImportWindterm(group);
       await refreshHosts();
       if (res.imported === 0) {
         showToast(tr("hosts.importNone", { skipped: res.skipped }), "info", 5000);
@@ -3045,9 +3047,32 @@ export default function App() {
               loaded={hostsLoaded}
               terminalCounts={hostTerminalCounts}
               onConnect={handleConnectHost}
-              onAdd={() => openHostForm(null)}
-              onImport={(source) => void (source === "config" ? handleImportConfig() : handleImportWindterm())}
-              onEdit={openHostForm}
+              folders={groupKeys}
+              onAdd={(group) => setHostForm({ host: null, group })}
+              onImport={(source, group) => void (source === "config" ? handleImportConfig(group) : handleImportWindterm(group))}
+              onEdit={(host) => setHostForm({ host })}
+              onDuplicate={(copy) => setHostForm({ host: null, copy })}
+              onGroupChange={async (change) => {
+                if (change.kind === "remove" && change.ids.some((id) => connectingHostsRef.current.has(id) || hostTerminalCounts[id])) {
+                  throw new Error(tr("groups.busy"));
+                }
+                const cleanupError = await sshGroupChange(change).catch(async (error) => {
+                  if (error === "groups.changed" || error === "groups.missing") await refreshHosts();
+                  throw error;
+                });
+                if (change.kind === "remove") {
+                  const ids = new Set(change.ids);
+                  for (const id of ids) {
+                    sshPasswordsRef.current.delete(id);
+                    delete hostHomesRef.current[id];
+                  }
+                  setRemoteHostId((id) => id !== null && ids.has(id) ? null : id);
+                  setRemoteSyncRequest((prev) => prev && ids.has(prev.hostId) ? null : prev);
+                  if (cleanupError) showError(tr("groups.cleanupFailed", { error: cleanupError }));
+                }
+                void logAdd("info", "ssh", `group: ${change.kind}`);
+                await refreshHosts();
+              }}
               onDelete={(host) => void handleDeleteHost(host)}
               onReorderHosts={handleReorderHosts}
             />
@@ -3465,7 +3490,9 @@ export default function App() {
       {hostForm && (
         <HostModal
           host={hostForm.host}
-          groups={hostForm.groups}
+          groups={groupKeys}
+          group={hostForm.group}
+          copy={hostForm.copy}
           onClose={() => setHostForm(null)}
           onSave={async (input) => {
             const saved = await sshHostSave(input);

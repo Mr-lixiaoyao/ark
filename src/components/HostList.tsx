@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { SshHost } from "../api";
+import { createPortal } from "react-dom";
+import { HostGroupModal, type GroupAction } from "./HostGroupModal";
+import type { HostGroupChange, SshHost } from "../api";
 import { useT } from "../i18n";
 import { Collapse } from "./Collapse";
 import { Chevron } from "./Chevron";
@@ -8,6 +10,7 @@ import {
   allHostGroupKeys,
   buildHostGroups,
   findHostGroup,
+  inHostGroup,
   reorderKeys,
   replaceGroupOrder,
   sortHostGroups,
@@ -22,8 +25,11 @@ interface Props {
   /** hostId → 在线（未断开）的 SSH 终端数 */
   terminalCounts: Record<number, number>;
   onConnect: (host: SshHost) => void;
-  onAdd: () => void;
-  onImport: (source: "config" | "windterm") => void;
+  folders: string[];
+  onGroupChange: (change: HostGroupChange) => Promise<void>;
+  onDuplicate: (host: SshHost) => void;
+  onAdd: (group?: string) => void;
+  onImport: (source: "config" | "windterm", group?: string) => void;
   onEdit: (host: SshHost) => void;
   onDelete: (host: SshHost) => void;
   /** 同一分组的主机 id 新顺序（0..n） */
@@ -46,7 +52,7 @@ type DragSession = {
 
 type DropHint = { kind: "group" | "host"; key: string; after: boolean };
 
-type HostMenu = { x: number; y: number; submenu?: boolean };
+type HostMenu = { x: number; y: number; fromAdd?: boolean; group?: string; host?: SshHost; submenu?: boolean };
 
 function readGroupOrder(): string[] {
   try {
@@ -109,8 +115,10 @@ const TrashIcon = () => (
  * 左侧「主机」视图：只放主机库。远程文件是独立的右侧栏，不在这里。
  * 本地「文件浏览」不经过这个组件，也不因为本组件挂载而卸载。
  */
-export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onImport, onEdit, onDelete, onReorderHosts }: Props) {
+export function HostList({ hosts, folders, onGroupChange, onDuplicate, loaded, terminalCounts, onConnect, onAdd, onImport, onEdit, onDelete, onReorderHosts }: Props) {
   const t = useT();
+  const [action, setAction] = useState<GroupAction | null>(null);
+  const keys = useMemo(() => allHostGroupKeys(hosts, folders), [hosts, folders]);
   const [query, setQuery] = useState("");
   const [groupOrder, setGroupOrder] = useState<string[]>(readGroupOrder);
   const [dragLabel, setDragLabel] = useState<string | null>(null);
@@ -120,29 +128,29 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const dragEndedAtRef = useRef(0);
   const [collapsed, setCollapsed] = useState<Set<string>>(() =>
-    loaded ? new Set(allHostGroupKeys(hosts)) : new Set(),
+    loaded ? new Set(keys) : new Set(),
   );
-  const collapsedInitRef = useRef(loaded && hosts.length > 0);
+  const collapsedInitRef = useRef(loaded && keys.length > 0);
   const [menu, setMenu] = useState<HostMenu | null>(null);
 
   // 首次载入主机后默认把所有命名分组收起；用户手动展开/收起后不再被数据刷新重置。
   useEffect(() => {
-    if (collapsedInitRef.current || !loaded || hosts.length === 0) return;
+    if (collapsedInitRef.current || !loaded || keys.length === 0) return;
     collapsedInitRef.current = true;
-    setCollapsed(new Set(allHostGroupKeys(hosts)));
-  }, [loaded, hosts]);
+    setCollapsed(new Set(keys));
+  }, [loaded, keys]);
 
   // 删除主机后清理已不存在的分组顺序 key，别让 localStorage 留垃圾。
   useEffect(() => {
     if (!loaded) return;
-    const valid = new Set(allHostGroupKeys(hosts));
+    const valid = new Set(keys);
     setGroupOrder((prev) => {
       const next = prev.filter((key) => valid.has(key));
       if (next.length === prev.length) return prev;
       saveGroupOrder(next);
       return next;
     });
-  }, [hosts, loaded]);
+  }, [keys, loaded]);
 
   useEffect(() => {
     if (!menu) return;
@@ -174,12 +182,12 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
         })
       : hosts;
     // WindTerm 的 group 字符串用 `>` 表示子目录：本地虚拟机>k8s 是 本地虚拟机 里的 k8s 文件夹。
-    const built = buildHostGroups(filtered);
+    const built = buildHostGroups(filtered, needle ? keys.filter((key) => key.toLocaleLowerCase().includes(needle)) : keys);
     return { ...built, groups: sortHostGroups(built.groups, groupOrder) };
-  }, [hosts, query, groupOrder]);
+  }, [hosts, keys, query, groupOrder]);
 
   const searching = query.trim().length > 0;
-  const visibleCount = groups.reduce((n, g) => n + g.count, 0) + ungrouped.length;
+  const visibleCount = groups.length + ungrouped.length;
 
   const toggleGroup = (key: string) => {
     setCollapsed((prev) => {
@@ -188,6 +196,27 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
       else next.add(key);
       return next;
     });
+  };
+
+  const changeGroup = async (change: HostGroupChange) => {
+    await onGroupChange(change);
+    const remap = (paths: string[]) => paths.flatMap((key) => {
+      if (!("source" in change) || !inHostGroup(key, change.source)) return [key];
+      if (change.kind === "remove") return [];
+      const next = change.target + key.slice(change.source.length);
+      return change.kind === "copy" ? [key, next] : [next];
+    });
+    const order = remap(groupOrder);
+    setGroupOrder(order);
+    saveGroupOrder(order);
+    const next = new Set(remap([...collapsed]));
+    if ("target" in change) {
+      for (const key of next) {
+        if (inHostGroup(change.target, key) && (change.kind === "moveHost" || key !== change.target)) next.delete(key);
+      }
+    }
+    setCollapsed(next);
+    setQuery("");
   };
 
   const renderHost = (host: SshHost, indent?: number, groupKey = "") => {
@@ -207,12 +236,17 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
           if ((e.target as Element | null)?.closest("button")) return;
           beginDrag(e, { kind: "host", key: String(host.id), parentKey: groupKey, label: host.label });
         }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setMenu({ x: e.clientX, y: e.clientY, host });
+        }}
         onDoubleClick={() => {
           if (dragJustEnded(Date.now(), dragEndedAtRef.current)) return;
           onConnect(host);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter") {
+          if (e.target === e.currentTarget && e.key === "Enter") {
             e.preventDefault();
             onConnect(host);
           }
@@ -380,6 +414,17 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
           aria-expanded={open}
           data-group-key={group.key}
           data-group-parent={parentKey}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setMenu({ x: e.clientX, y: e.clientY, group: group.key });
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "F2") {
+              e.preventDefault();
+              setAction({ kind: "rename", source: group.key });
+            }
+          }}
           style={{ paddingLeft: 6 + depth * GROUP_DEPTH_INDENT }}
           onMouseDown={(e) => beginDrag(e, { kind: "group", key: group.key, parentKey, label: group.label })}
           onClick={() => {
@@ -403,6 +448,24 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
     );
   };
 
+  const group = menu?.group;
+  const selectedHost = menu?.host;
+  const item = (key: string, run: () => void, danger = false) => (
+    <button
+      type="button"
+      role="menuitem"
+      className={danger ? "ctx-item danger" : "ctx-item"}
+      onMouseEnter={() => { if (menu?.submenu) setMenu({ ...menu, submenu: false }); }}
+      onClick={() => { setMenu(null); run(); }}
+    >
+      {t(key)}
+    </button>
+  );
+  const importInto = (source: "config" | "windterm") => {
+    setMenu(null);
+    if (group) onImport(source, group);
+    else onImport(source);
+  };
   const importMenu = menu?.submenu && (
     <div
       className="ctx-menu ctx-submenu"
@@ -421,7 +484,7 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
         type="button"
         role="menuitem"
         className="ctx-item"
-        onClick={() => { setMenu(null); onImport("config"); }}
+        onClick={() => importInto("config")}
       >
         {t("hosts.menuImportConfig")}
       </button>
@@ -429,7 +492,7 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
         type="button"
         role="menuitem"
         className="ctx-item"
-        onClick={() => { setMenu(null); onImport("windterm"); }}
+        onClick={() => importInto("windterm")}
       >
         {t("hosts.menuImportWindterm")}
       </button>
@@ -440,7 +503,19 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
     <div className="host-pane">
       <div className="host-pane-head">
         <span className="host-pane-title">{t("hosts.title")}</span>
-        <button type="button" className="host-add-btn" title={t("hosts.add")} aria-label={t("hosts.add")} onClick={onAdd}>
+        <button
+          type="button"
+          className="host-add-btn"
+          title={t("hosts.addMenu")}
+          aria-label={t("hosts.addMenu")}
+          aria-haspopup="menu"
+          aria-expanded={!!menu?.fromAdd}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            setMenu(menu?.fromAdd ? null : { x: rect.right - 190, y: rect.bottom + 4, fromAdd: true });
+          }}
+        >
           <PlusIcon />
         </button>
       </div>
@@ -464,11 +539,11 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
       >
         {!loaded ? (
           <div className="hosts-empty">{t("hosts.loading")}</div>
-        ) : hosts.length === 0 ? (
+        ) : hosts.length === 0 && !keys.length ? (
           <div className="hosts-empty">
             <div className="hosts-empty-title">{t("hosts.empty")}</div>
             <div className="hosts-empty-hint">{t("hosts.emptyHint")}</div>
-            <button type="button" className="hosts-empty-btn" onClick={onAdd}>
+            <button type="button" className="hosts-empty-btn" onClick={() => onAdd()}>
               {t("hosts.add")}
             </button>
             <button type="button" className="hosts-empty-btn" onClick={() => onImport("config")}>
@@ -486,35 +561,63 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
       </div>
       {menu && (
         <div
-          className="ctx-menu host-blank-menu"
+          className={group || selectedHost ? "ctx-menu host-item-menu" : "ctx-menu host-blank-menu"}
           role="menu"
           style={{
             left: Math.max(8, Math.min(menu.x, window.innerWidth - 380)),
-            top: Math.max(8, Math.min(menu.y, window.innerHeight - 180)),
+            top: Math.max(8, Math.min(menu.y, window.innerHeight - (group ? 224 : selectedHost ? 194 : 114))),
           }}
           onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
         >
-          <button type="button" role="menuitem" className="ctx-item" onClick={() => { setMenu(null); onAdd(); }}>
-            {t("hosts.menuNew")}
-          </button>
-          <div
-            className="ctx-submenu-wrap"
-            onMouseEnter={() => { if (!menu.submenu) setMenu({ ...menu, submenu: true }); }}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              aria-haspopup="menu"
-              aria-expanded={!!menu.submenu}
-              className="ctx-item ctx-item-submenu"
-              onClick={() => setMenu({ ...menu, submenu: true })}
-            >
-              <span>{t("hosts.menuImport")}</span>
-              <Chevron size={16} className="ctx-submenu-arrow" />
-            </button>
-            {importMenu}
-          </div>
+          {selectedHost ? (
+            <>
+              {item("hosts.connect", () => onConnect(selectedHost))}
+              {item("hosts.edit", () => onEdit(selectedHost))}
+              <div className="ctx-sep" />
+              {item("groups.move", () => setAction({ kind: "moveHost", host: selectedHost }))}
+              {item("groups.copyHost", () => onDuplicate(selectedHost))}
+              <div className="ctx-sep" />
+              {item("hosts.remove", () => onDelete(selectedHost), true)}
+            </>
+          ) : (
+            <>
+              {item("hosts.menuNew", () => onAdd(group))}
+              {group && (
+                <>
+                  {item("groups.rename", () => setAction({ kind: "rename", source: group }))}
+                  <div className="ctx-sep" />
+                  {item("groups.move", () => setAction({ kind: "move", source: group }))}
+                  {item("groups.copy", () => setAction({ kind: "copy", source: group }))}
+                </>
+              )}
+              <div className="ctx-submenu-wrap" onMouseEnter={() => { if (!menu.submenu) setMenu({ ...menu, submenu: true }); }}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-haspopup="menu"
+                  aria-expanded={!!menu.submenu}
+                  className="ctx-item ctx-item-submenu"
+                  onClick={() => setMenu({ ...menu, submenu: true })}
+                >
+                  <span>{t("hosts.menuImport")}</span>
+                  <Chevron size={16} className="ctx-submenu-arrow" />
+                </button>
+                {importMenu}
+              </div>
+              {group && (
+                <>
+                  <div className="ctx-sep" />
+                  {item("groups.remove", () => setAction({ kind: "remove", source: group }), true)}
+                </>
+              )}
+            </>
+          )}
         </div>
+      )}
+      {action && createPortal(
+        <HostGroupModal action={action} hosts={hosts} folders={keys} onClose={() => setAction(null)} onSave={changeGroup} />,
+        document.body,
       )}
       {dragLabel && (
         <div

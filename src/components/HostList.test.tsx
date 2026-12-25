@@ -52,11 +52,16 @@ function render(props: Partial<Props> = {}) {
   const onEdit = vi.fn();
   const onDelete = vi.fn();
   const onReorderHosts = vi.fn();
+  const onGroupChange = vi.fn().mockResolvedValue(undefined);
+  const onDuplicate = vi.fn();
   act(() => {
     root.render(
       <LangProvider lang="zh">
         <HostList
           hosts={hosts}
+          folders={[]}
+          onGroupChange={onGroupChange}
+          onDuplicate={onDuplicate}
           loaded
           terminalCounts={{ 1: 2 }}
           onConnect={onConnect}
@@ -70,7 +75,7 @@ function render(props: Partial<Props> = {}) {
       </LangProvider>,
     );
   });
-  return { onConnect, onAdd, onImport, onEdit, onDelete, onReorderHosts };
+  return { onConnect, onAdd, onImport, onEdit, onDelete, onReorderHosts, onGroupChange, onDuplicate };
 }
 
 function search(value: string) {
@@ -204,16 +209,27 @@ describe("HostList 嵌套分组", () => {
 });
 
 describe("HostList 标题栏", () => {
-  it("只保留新建主机的加号按钮", () => {
+  it("加号与空白右键共用新建与导入菜单，再次点击收起", () => {
     const { onAdd, onImport } = render();
     const buttons = container.querySelectorAll<HTMLButtonElement>(".host-pane-head button");
     expect(buttons).toHaveLength(1);
-    expect(buttons[0].getAttribute("aria-label")).toBe("新建主机");
+    expect(buttons[0].getAttribute("aria-label")).toBe("新建或导入");
     expect(buttons[0].textContent).toBe("");
     expect(buttons[0].querySelector("svg")).not.toBeNull();
     act(() => buttons[0].click());
-    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onAdd).not.toHaveBeenCalled();
     expect(onImport).not.toHaveBeenCalled();
+    const items = () => [...container.querySelectorAll<HTMLButtonElement>(".host-blank-menu .ctx-item")];
+    expect(items().map((btn) => btn.textContent)).toEqual(["新建主机", "导入"]);
+    act(() => buttons[0].click());
+    expect(items()).toHaveLength(0);
+    act(() => buttons[0].click());
+    act(() => items()[1].click());
+    act(() => container.querySelector<HTMLButtonElement>(".ctx-submenu button")!.click());
+    expect(onImport).toHaveBeenCalledWith("config");
+    act(() => buttons[0].click());
+    act(() => items()[0].click());
+    expect(onAdd).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -305,5 +321,131 @@ describe("HostList 拖动排序", () => {
     const rows = [...container.querySelectorAll<HTMLElement>(".host-row")];
     dragTo(rows[0], rows[1], true);
     expect(onReorderHosts).not.toHaveBeenCalled();
+  });
+});
+
+describe("SSH 分组管理", () => {
+  function openMenu(selector: string) {
+    const target = container.querySelector(selector)!;
+    act(() => { target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 48, clientY: 200 })); });
+    return [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+  }
+
+  function menu(selector: string, label: string) {
+    const btn = openMenu(selector).find((b) => b.textContent === label)!;
+    act(() => btn.click());
+  }
+
+  function inputName(value: string) {
+    const input = document.querySelector<HTMLInputElement>(".group-modal input")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  const submit = () => act(async () => document.querySelector<HTMLButtonElement>('.group-modal [type="submit"]')!.click());
+
+  it("常用操作在前，展开或折叠不改变分组菜单，删除始终在最后", () => {
+    render();
+    const labels = (selector: string) => openMenu(selector).map((item) => item.textContent);
+    const expected = ["新建主机", "重命名", "移动到…", "复制分组", "导入", "删除分组"];
+    expect(labels(".host-group-head")).toEqual(expected);
+    act(() => container.querySelector<HTMLButtonElement>(".host-group-head")!.click());
+    expect(labels(".host-group-head")).toEqual(expected);
+    expect(labels(".host-row")).toEqual(["连接", "编辑主机", "移动到…", "复制主机", "删除主机"]);
+  });
+
+  it("空分组也能显示，在选中目录新建主机和导入", () => {
+    const { onAdd, onImport } = render({ hosts: [], folders: ["开发"] });
+    expect(container.querySelector(".host-group-count")?.textContent).toBe("0");
+    menu(".host-group-head", "新建主机");
+    expect(onAdd).toHaveBeenCalledWith("开发");
+    menu(".host-group-head", "导入");
+    act(() => container.querySelector<HTMLButtonElement>(".ctx-submenu button")!.click());
+    expect(onImport).toHaveBeenCalledWith("config", "开发");
+  });
+
+  it("移动只选上级分组，排除自身和后代，保留原名", async () => {
+    const { onGroupChange } = render({ folders: ["预发", "生产>内网"] });
+    menu('[data-group-key="生产"]', "移动到…");
+    expect(document.querySelector(".group-modal input")).toBeNull();
+    expect(document.querySelector<HTMLButtonElement>('.group-modal [type="submit"]')!.disabled).toBe(true);
+    act(() => document.querySelector<HTMLButtonElement>(".group-modal .select-btn")!.click());
+    const options = [...document.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(options.map(el => el.textContent)).toEqual(["顶层", "预发"]);
+    act(() => options[1].click());
+    await submit();
+    expect(onGroupChange).toHaveBeenCalledWith({ kind: "move", source: "生产", target: "预发>生产" });
+  });
+
+  it("移动到同名分组时保留弹窗，换到顶层仍使用原名", async () => {
+    const { onGroupChange } = render({ folders: ["生产", "生产>内网", "预发", "预发>内网"] });
+    menu('[data-group-key="生产>内网"]', "移动到…");
+    const choose = (label: string) => {
+      act(() => document.querySelector<HTMLButtonElement>(".group-modal .select-btn")!.click());
+      const options = [...document.querySelectorAll<HTMLElement>('[role="option"]')];
+      act(() => options.find((option) => option.textContent === label)!.click());
+    };
+    choose("预发");
+    await submit();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("同名");
+    expect(onGroupChange).not.toHaveBeenCalled();
+    choose("顶层");
+    await submit();
+    expect(onGroupChange).toHaveBeenCalledWith({ kind: "move", source: "生产>内网", target: "内网" });
+  });
+
+  it("重命名只改名称，校验重复和分隔符", async () => {
+    const { onGroupChange } = render({ folders: ["预发", "生产>内网"] });
+    menu('[data-group-key="生产"]', "重命名");
+    expect(document.querySelector(".group-modal .select-btn")).toBeNull();
+    inputName("预发");
+    await submit();
+    expect(onGroupChange).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')!.textContent).toContain("同名");
+    inputName("a>b");
+    await submit();
+    expect(onGroupChange).not.toHaveBeenCalled();
+    inputName("新生产");
+    await submit();
+    expect(onGroupChange).toHaveBeenCalledWith({ kind: "move", source: "生产", target: "新生产" });
+  });
+
+  it("过滤状态删除前列出全部主机，取消不改动，确认整组删除", async () => {
+    const { onGroupChange, onDelete } = render();
+    search("web-01");
+    menu(".host-group-head", "删除分组");
+    expect(document.querySelector(".group-summary")?.textContent).toContain("2 台主机");
+    expect(document.querySelector(".group-members")?.textContent).toContain("db-02");
+    expect(document.activeElement?.textContent).toBe("取消");
+    act(() => document.querySelector<HTMLButtonElement>(".host-form-actions button")!.click());
+    expect(onGroupChange).not.toHaveBeenCalled();
+    menu(".host-group-head", "删除分组");
+    await submit();
+    expect(onGroupChange).toHaveBeenCalledWith({ kind: "remove", source: "生产", ids: [1, 2], folders: ["生产"] });
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it("确认范围包含折叠的子分组及空目录，冲突后保留弹窗", async () => {
+    const { onGroupChange } = render({ folders: ["生产>空", "生产>内网"], hosts: [
+      ...hosts, host({ id: 4, label: "web", target: "web", group_name: "生产 > 内网" }),
+    ] });
+    onGroupChange.mockRejectedValueOnce("groups.changed");
+    menu('[data-group-key="生产"]', "删除分组");
+    await submit();
+    expect(onGroupChange).toHaveBeenCalledWith({ kind: "remove", source: "生产", ids: [1, 2, 4], folders: ["生产>空", "生产>内网", "生产"] });
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("本次未删除");
+  });
+
+  it("主机行可复制和移动到顶层", async () => {
+    const { onGroupChange, onDuplicate } = render();
+    menu('[data-host-id="1"]', "复制主机");
+    expect(onDuplicate).toHaveBeenCalledWith(hosts[0]);
+    menu('[data-host-id="1"]', "移动到…");
+    act(() => document.querySelector<HTMLButtonElement>(".group-modal .select-btn")!.click());
+    act(() => document.querySelector<HTMLElement>('[role="option"]')!.click());
+    await submit();
+    expect(onGroupChange).toHaveBeenCalledWith({ kind: "moveHost", id: 1, target: "" });
   });
 });

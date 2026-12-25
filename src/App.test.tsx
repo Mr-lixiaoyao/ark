@@ -27,7 +27,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 vi.mock("./tsProject", () => ({ indexProject: vi.fn() }));
 vi.mock("./api", () => ({
   addProject: vi.fn(), listProjects: vi.fn(), getSetting: vi.fn(async () => null), secretGet: async () => null,
-  sshHostsList: async () => [], hotExitLoad: vi.fn(async () => []), hotExitSave: vi.fn(), uiReady: vi.fn(), logAdd: vi.fn(),
+  sshHostsList: async () => ({ hosts: [], groups: [] }), hotExitLoad: vi.fn(async () => []), hotExitSave: vi.fn(), uiReady: vi.fn(), logAdd: vi.fn(),
   setAppIcon: async () => {}, touchProject: vi.fn(), watchProject: vi.fn(), setSetting: async () => {},
   pathType: async () => "file", allowAssetFile: vi.fn(), discoverRepos: vi.fn(), getGitInfo: vi.fn(),
   fileStamp: async () => ({ exists: true, stamp: "1" }),

@@ -9,13 +9,16 @@ import { SuggestInput } from "./SuggestInput";
 interface Props {
   host: SshHost | null;
   groups: string[];
+  group?: string;
+  copy?: SshHost;
   onSave: (input: SshHostInput) => Promise<void>;
   onClose: () => void;
 }
 
-export function HostModal({ host, groups, onSave, onClose }: Props) {
+export function HostModal({ host, groups, group, copy, onSave, onClose }: Props) {
   const t = useT();
-  const target = splitSshTarget(host?.target ?? "");
+  const initial = host ?? copy;
+  const target = splitSshTarget(initial?.target ?? "");
   const identity = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ field?: string; message: string } | null>(null);
@@ -79,7 +82,7 @@ export function HostModal({ host, groups, onSave, onClose }: Props) {
     : null;
 
   return (
-    <Modal title={t(host ? "hosts.editTitle" : "hosts.addTitle")} className="host-modal" onClose={onClose} busy={busy}>
+    <Modal title={t(host ? "hosts.editTitle" : copy ? "groups.copyHost" : "hosts.addTitle")} className="host-modal" onClose={onClose} busy={busy}>
       <form
         className="host-form"
         autoComplete="off"
@@ -93,11 +96,11 @@ export function HostModal({ host, groups, onSave, onClose }: Props) {
           <div className="host-meta">
             <label className="host-field">
               <span>{t("hosts.fieldLabel")} <span aria-hidden="true">*</span></span>
-              <input data-initial-focus name="label" defaultValue={host?.label} placeholder={t("hosts.namePlaceholder")} required {...validation("label")} />
+              <input data-initial-focus name="label" defaultValue={copy ? t("groups.copyName", { name: copy.label }) : host?.label} placeholder={t("hosts.namePlaceholder")} required {...validation("label")} />
             </label>
             <div className="host-field">
               <span>{t("hosts.fieldGroup")}</span>
-              <SuggestInput name="group" label={t("hosts.fieldGroup")} initial={host?.group_name ?? ""} suggestions={groups} placeholder={t("hosts.groupPlaceholder")} />
+              <SuggestInput name="group" label={t("hosts.fieldGroup")} initial={initial?.group_name ?? group ?? ""} suggestions={groups} placeholder={t("hosts.groupPlaceholder")} />
             </div>
             {message("label")}
           </div>
@@ -108,7 +111,7 @@ export function HostModal({ host, groups, onSave, onClose }: Props) {
             </label>
             <label className="host-field">
               <span>{t("hosts.fieldPort")}</span>
-              <input name="port" inputMode="numeric" defaultValue={host?.port ?? ""} placeholder={t("hosts.portPlaceholder")} {...validation("port")} />
+              <input name="port" inputMode="numeric" defaultValue={initial?.port ?? ""} placeholder={t("hosts.portPlaceholder")} {...validation("port")} />
             </label>
             {message("hostname", "port")}
           </div>
@@ -120,7 +123,7 @@ export function HostModal({ host, groups, onSave, onClose }: Props) {
           <div className="host-field">
             <label htmlFor="host-identity">{t("hosts.fieldIdentity")}</label>
             <div className="host-identity">
-              <input id="host-identity" name="identity" ref={identity} spellCheck={false} defaultValue={host?.identity_file ?? ""} placeholder={t("hosts.identityPlaceholder")} />
+              <input id="host-identity" name="identity" ref={identity} spellCheck={false} defaultValue={initial?.identity_file ?? ""} placeholder={t("hosts.identityPlaceholder")} />
               <button type="button" className="icon-btn" title={t("hosts.chooseIdentity")} aria-label={t("hosts.chooseIdentity")} onClick={() => void browse()}>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v2M3 18l2-6a2 2 0 0 1 2-1h15l-2 7a2 2 0 0 1-2 1.5H5A2 2 0 0 1 3 18Z" />

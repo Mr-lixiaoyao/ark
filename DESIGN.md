@@ -126,6 +126,9 @@ CREATE TABLE remote_state (
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 
+-- 空分组和父分组独立持久化，路径用 > 分隔，与 ssh_hosts.group_name 一致
+CREATE TABLE ssh_groups (path TEXT PRIMARY KEY NOT NULL);
+
 -- 键值设置（M4：轮询间隔等）
 CREATE TABLE settings (
     key   TEXT PRIMARY KEY,
@@ -182,8 +185,11 @@ CREATE TABLE settings (
 | `hot_exit_save` | `drafts, consumed?` | `()` | 退出时按文件路径合并草稿；启动恢复仅移除与 consumed 完全一致的记录 |
 | `append_git_ignore` | `root, file` | `bool` | 检查重复后仅追加至 .gitignore，返回是否新增规则 |
 | `watch_project` | `path: string` | `()` | 按窗口切换 notify 监听，窗口销毁时释放 |
+| `ssh_hosts_list` | – | `{hosts, groups}` | 同一次读取返回主机和包括空目录在内的分组路径 |
+| `ssh_host_save` | `host: SshHostInput` | `SshHost` | 保存主机时在同一事务内自动补齐分组路径，层级用 `>` 分隔 |
+| `ssh_group_change` | `change` | `string 或 null` | 复制、移动或重命名分组、移动主机、按确认清单删除整棵分组和主机。返回值仅报告提交后的密码清理错误 |
 | `ssh_config_preview` | – | `string[]` | 用户主动预览 OpenSSH 配置中尚未导入的具体 Host 别名 |
-| `ssh_import_config` | `selected: string[]` | `number` | 重新核对所选别名，事务内去重并添加到主机库，返回新增数量 |
+| `ssh_import_config` | `selected: string[], group?: string` | `number` | 重新核对所选别名，事务内去重并添加到主机库，返回新增数量 |
 | `git_status_cmd` | `path` | `GitStatus` | 分支/上游/领先落后/变更文件列表（部分暂存时 kind 表示暂存侧，worktree_kind 表示工作区侧） |
 | `git_file_at_head_cmd` | `path, file` | `string?` | HEAD 中的文件内容（diff 原始侧；新文件 null） |
 | `git_diff_file_cmd` | `file`（文件绝对路径） | `GitGutterLine[]` | 编辑器左侧 git 改动标记的行区间；仓库由文件自己 discover，`context_lines(0)` |

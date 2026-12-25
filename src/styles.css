@@ -3394,6 +3394,41 @@ body[data-platform="macos"] .title-bar {
   min-width: 72px;
 }
 
+/* 分组选择框向上展开时需要越过表单主体，用弹窗外的视口作为可用边界。 */
+.group-modal {
+  width: 420px;
+  overflow: visible;
+}
+.group-modal .host-fields {
+  overflow: visible;
+}
+.group-summary {
+  max-height: calc(100vh - 238px);
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.group-members {
+  margin: 10px 0;
+  max-height: 144px;
+  overflow-y: auto;
+  border-radius: var(--radius);
+  background: var(--bg-subtle);
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.group-summary .modal-hint {
+  margin-top: 8px;
+}
+.group-modal .btn.group-remove {
+  color: var(--red);
+  background: var(--red-soft);
+}
+.group-modal .btn.group-remove:hover {
+  border-color: var(--red);
+}
+
 /* ---------- 设置 ---------- */
 .settings-modal {
   width: 660px;
@@ -5650,6 +5685,7 @@ select.qi-input {
   color: var(--fg-secondary);
   cursor: pointer;
 }
+.host-add-btn[aria-expanded="true"],
 .host-add-btn:hover {
   background: var(--bg-hover);
   color: var(--fg);
@@ -5680,6 +5716,7 @@ select.qi-input {
   overflow-y: auto;
   padding: 0 8px 12px;
 }
+.host-item-menu,
 .host-blank-menu {
   min-width: 190px;
 }
@@ -5704,7 +5741,7 @@ select.qi-input {
   left: 100%;
   top: -5px;
   z-index: 10;
-  min-width: 160px;
+  min-width: 178px;
 }
 .host-group {
   margin-bottom: 2px;

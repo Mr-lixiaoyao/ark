@@ -114,7 +114,12 @@ pub fn save_host(conn: &Connection, input: &SshHostInput) -> Result<SshHost, Str
         }
     }
     let identity = optional(&input.identity_file);
-    let group = optional(&input.group_name);
+    let group = optional(&input.group_name)
+        .map(|s| crate::ssh_groups::normalize(&s))
+        .filter(|s| !s.is_empty());
+    if let Some(path) = &group {
+        crate::ssh_groups::remember(conn, path).map_err(|e| e.to_string())?;
+    }
 
     match input.id {
         Some(id) => {
@@ -323,6 +328,7 @@ fn windterm_session_files() -> Vec<PathBuf> {
 
 #[tauri::command]
 pub async fn ssh_import_windterm(
+    group: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<WindtermImportSummary, String> {
     let db = state.db.clone();
@@ -338,7 +344,18 @@ pub async fn ssh_import_windterm(
             sessions.extend(parse_windterm_sessions(&text)?);
         }
         let conn = db.lock().map_err(|e| e.to_string())?;
-        import_windterm_sessions(&conn, &sessions)
+        if let Some(base) = group {
+            for session in &mut sessions {
+                session.group_name = Some(match &session.group_name {
+                    Some(name) => format!("{base}>{name}"),
+                    None => base.clone(),
+                });
+            }
+        }
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let summary = import_windterm_sessions(&tx, &sessions)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(summary)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -346,12 +363,18 @@ pub async fn ssh_import_windterm(
 
 // ---------- Tauri commands ----------
 
+#[derive(Serialize)]
+pub struct HostLibrary {
+    hosts: Vec<SshHost>,
+    groups: std::collections::BTreeSet<String>,
+}
+
 #[tauri::command]
-pub async fn ssh_hosts_list(state: State<'_, AppState>) -> Result<Vec<SshHost>, String> {
+pub async fn ssh_hosts_list(state: State<'_, AppState>) -> Result<HostLibrary, String> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        list_hosts(&conn)
+        Ok(HostLibrary { hosts: list_hosts(&conn)?, groups: crate::ssh_groups::list(&conn)? })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -362,7 +385,10 @@ pub async fn ssh_host_save(state: State<'_, AppState>, host: SshHostInput) -> Re
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        save_host(&conn, &host)
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let saved = save_host(&tx, &host)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(saved)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -661,6 +687,23 @@ mod tests {
         assert!(get_host(&conn, saved.id).is_err());
         drop(conn);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn saving_hosts_creates_and_reuses_group_paths() {
+        let db = crate::storage::init(std::path::Path::new(":memory:")).unwrap();
+        save_host(&db, &input("solo", "solo")).unwrap();
+        assert!(crate::ssh_groups::list(&db).unwrap().is_empty());
+        for (host, group) in [("web", " 研发 > 测试 "), ("db", "研发>测试")] {
+            let mut entry = input(host, host);
+            entry.group_name = Some(group.into());
+            let saved = save_host(&db, &entry).unwrap();
+            assert_eq!(saved.group_name.as_deref(), Some("研发>测试"));
+            assert_eq!(
+                crate::ssh_groups::list(&db).unwrap(),
+                ["研发".to_owned(), "研发>测试".to_owned()].into()
+            );
+        }
     }
 
     #[test]

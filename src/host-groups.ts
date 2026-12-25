@@ -15,8 +15,12 @@ export function groupPath(groupName: string | null | undefined): string[] {
     .filter(Boolean);
 }
 
-export function allHostGroupKeys(hosts: Array<{ group_name?: string | null }>): string[] {
-  const keys = new Set<string>();
+export function inHostGroup(path: string, root: string): boolean {
+  return path === root || path.startsWith(root + ">");
+}
+
+export function allHostGroupKeys(hosts: Array<{ group_name?: string | null }>, folders: string[] = []): string[] {
+  const keys = new Set(folders);
   for (const host of hosts) {
     let key = "";
     for (const part of groupPath(host.group_name)) {
@@ -29,17 +33,13 @@ export function allHostGroupKeys(hosts: Array<{ group_name?: string | null }>): 
 
 export function buildHostGroups<T extends { group_name?: string | null }>(
   hosts: T[],
+  folders: string[] = [],
 ): { groups: HostGroupNode<T>[]; ungrouped: T[] } {
   const groups: HostGroupNode<T>[] = [];
   const nodes = new Map<string, HostGroupNode<T>>();
   const ungrouped: T[] = [];
 
-  for (const host of hosts) {
-    const path = groupPath(host.group_name);
-    if (path.length === 0) {
-      ungrouped.push(host);
-      continue;
-    }
+  const add = (path: string[], host?: T) => {
     let siblings = groups;
     let key = "";
     for (let i = 0; i < path.length; i++) {
@@ -50,10 +50,16 @@ export function buildHostGroups<T extends { group_name?: string | null }>(
         nodes.set(key, node);
         siblings.push(node);
       }
-      if (i === path.length - 1) node.items.push(host);
+      if (host && i === path.length - 1) node.items.push(host);
       siblings = node.children;
     }
+  };
+  for (const host of hosts) {
+    const path = groupPath(host.group_name);
+    if (path.length) add(path, host);
+    else ungrouped.push(host);
   }
+  for (const folder of folders) add(groupPath(folder));
 
   const countTree = (node: HostGroupNode<T>): number => {
     node.count = node.items.length + node.children.reduce((sum, child) => sum + countTree(child), 0);

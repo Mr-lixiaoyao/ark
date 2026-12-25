@@ -16,6 +16,7 @@ mod settings;
 mod sftp;
 mod ssh;
 mod ssh_config;
+mod ssh_groups;
 mod storage;
 mod terminal;
 mod watcher;
@@ -387,6 +388,7 @@ pub fn run() {
             git::git_rename_branch_cmd,
             watcher::watch_project,
             ssh::ssh_hosts_list,
+            ssh_groups::ssh_group_change,
             ssh::ssh_host_save,
             ssh::ssh_host_remove,
             ssh::ssh_hosts_reorder,

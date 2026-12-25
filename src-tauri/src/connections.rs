@@ -69,6 +69,11 @@ impl ConnectionRegistry {
         Self { handle: None, inner: Arc::new(Mutex::new(HashMap::new())) }
     }
 
+    pub fn in_use(&self, ids: &[i64]) -> bool {
+        let map = self.lock();
+        ids.iter().any(|id| map.get(id).is_some_and(|c| c.terminals > 0 || c.holds > 0))
+    }
+
     #[cfg(test)]
     fn test_snapshot(&self, host_id: i64) -> Option<(SshState, usize, usize)> {
         let map = self.lock();
@@ -367,12 +372,15 @@ mod tests {
         let reg = ConnectionRegistry::for_test();
         let h = host();
         reg.terminal_opened(&h);
+        assert!(reg.in_use(&[h.id]));
         assert_eq!(reg.test_snapshot(h.id), Some((SshState::Connecting, 1, 0)));
         reg.hold_opened(h.id).unwrap();
         assert_eq!(reg.test_snapshot(h.id), Some((SshState::Connecting, 1, 1)));
         reg.terminal_exited(h.id);
+        assert!(reg.in_use(&[h.id]));
         assert_eq!(reg.test_snapshot(h.id), Some((SshState::Offline, 0, 1)));
         reg.hold_closed(h.id);
+        assert!(!reg.in_use(&[h.id]));
         assert_eq!(reg.test_snapshot(h.id), Some((SshState::Offline, 0, 0)));
     }
 
