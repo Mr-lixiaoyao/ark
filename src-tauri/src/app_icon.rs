@@ -1,9 +1,9 @@
-//! 主题化 Dock 图标（macOS）：深色 →「折光帆」，浅色 →「浅色纸帆」。
+//! 主题化 Dock 图标（macOS）：深底白帆 / 浅底深帆。
 //!
-//! macOS 的 bundle 图标（ArkSail.icns）不会随外观改变；运行期 Dock / ⌘Tab 显示的是
+//! macOS 的 bundle 图标（ArkTwinSailLight.icns）不会随外观改变；运行期 Dock / ⌘Tab 显示的是
 //! NSApplication.applicationIconImage。前端在 effectiveTheme 变化时调用本命令替换它
 //! （主题设为「跟随系统」时自然随系统明暗切换）。
-//! 只影响当前进程的显示，不写 bundle；退出后回到 bundle 默认的「折光帆」。
+//! 只影响当前进程的显示，不写 bundle；退出后回到 bundle 默认的白底深帆。
 
 use tauri::AppHandle;
 
@@ -44,8 +44,8 @@ fn apply(_theme: Option<&str>) -> bool {
     false
 }
 
-/// 由前端在 effectiveTheme / 开关变化时调用：`light` → 浅色纸帆，`dark` → 折光帆，
-/// null → 恢复默认图标（设置里的「应用图标跟随主题」关闭）。
+/// 由前端在 effectiveTheme / 开关变化时调用：`light` → 浅底深帆，`dark` → 深底白帆，
+/// null → 恢复默认图标（设置里的「Dock 图标跟随主题」关闭）。
 #[tauri::command]
 pub async fn set_app_icon(
     app: AppHandle,
@@ -78,6 +78,13 @@ mod tests {
     const LIGHT: &[u8] = include_bytes!("../icons/theme/light.png");
     const DARK: &[u8] = include_bytes!("../icons/theme/dark.png");
 
+    // 帆和底板的亮度顺序能识别深浅图反接，单查尺寸识别不出来。
+    fn is_light(image: &IconImage) -> bool {
+        let w = image.width() as usize;
+        let red = |x: usize| image.rgba_data()[4 * (w / 2 * w + x)];
+        red(w / 5) > red(w * 2 / 5)
+    }
+
     // 只量非透明底板，PNG 宽高相同也可能在 Dock 或应用列表中显得明显偏大。
     fn check_frame(image: &IconImage, size: u32, inset: u32) {
         assert_eq!((image.width(), image.height()), (size, size));
@@ -99,11 +106,13 @@ mod tests {
 
     #[test]
     fn mac_dock_and_bundle_have_the_same_insets() {
-        for bytes in [LIGHT, DARK] {
-            check_frame(&IconImage::read_png(bytes).unwrap(), 512, 50);
+        for (bytes, light) in [(LIGHT, true), (DARK, false)] {
+            let image = IconImage::read_png(bytes).unwrap();
+            check_frame(&image, 512, 50);
+            assert_eq!(is_light(&image), light);
         }
         assert_ne!(LIGHT, DARK, "浅色与深色必须是两张不同的图");
-        let icns = include_bytes!("../icons/ArkSail.icns");
+        let icns = include_bytes!("../icons/ArkTwinSailLight.icns");
         assert_eq!(&icns[..4], b"icns");
         let mut body = &icns[8..];
         let mut frames = Vec::new();
@@ -116,7 +125,9 @@ mod tests {
                 b"ic10" => Some((1024, 100)),
                 _ => None,
             } {
-                check_frame(&IconImage::read_png(&body[8..len]).unwrap(), size, inset);
+                let image = IconImage::read_png(&body[8..len]).unwrap();
+                check_frame(&image, size, inset);
+                assert!(is_light(&image));
                 frames.push(size);
             }
             body = &body[len..];
@@ -133,6 +144,7 @@ mod tests {
         for entry in dir.entries() {
             let size = entry.width();
             let image = entry.decode().unwrap();
+            assert!(is_light(&image));
             // 1/16 留白在奇数半像素处允许抗锯齿向外取整。
             check_frame(&image, size, (size + 7) / 16);
             sizes.push(size);

@@ -68,7 +68,7 @@
 
 ```text
 ┌────────────────────────────────────┐
-│ 主机                         ＋   ⇣ │
+│ 主机                             ＋ │
 │ ┌────────────────────────────────┐ │
 │ │ 搜索主机名、地址、分组            │ │
 │ └────────────────────────────────┘ │
@@ -83,7 +83,7 @@
 └────────────────────────────────────┘
 ```
 
-- 顶部右侧两个图标按钮：`＋` 新建主机，`⇣` 从 `~/.ssh/config` 导入；tooltip、aria-label 写全。
+- 顶部右侧只保留 `＋` 新建主机。通过空白区右键菜单或空列表按钮导入系统 SSH 配置。
 - 搜索框常驻一行，匹配显示名、地址、分组名；无结果时写「没有匹配的主机」。
 - 分组用 `Collapse.tsx` 折叠，按用户分组顺序排列，未分组固定最后（2026-12-22 再改：命名分组默认折叠，未分组主机不再造文件夹，直接排在一级列表末尾）。**不另造「已连接」重复分组**，连接状态直接标在主机行上。
 - 主机行两行字：第一行状态 + 显示名，第二行 `ssh -G` 解析后的 `user@host:port`（未解析完显示原始 target）。
@@ -92,7 +92,7 @@
 - 单击只选中。双击或回车：未连接 → 连接；已连接 → 打开右侧远程文件栏并切到该主机。悬停时右侧给明确的「连接」/「打开远程文件」图标按钮。
 - 右键：连接 / 打开远程文件（仅已连接）/ 编辑 / 复制 ssh 命令 / 删除。按阶段只显示已实现的项。
 - 空态：一行说明 + 「新建主机」「从 ~/.ssh/config 导入」两个按钮。
-- 新建/编辑主机仍是模态框：label、target、port、identity_file、分组；底部实时显示 `ssh_resolve` 的解析预览（`root@10.0.1.7:22 · 密钥 … · 经 bastion 跳转`）。
+- 新建和编辑共用 `HostModal`。显示名与分组同行，主机地址与端口同行，接着填写用户名和私钥路径。私钥可通过系统文件选择器指定。保存失败时保留输入并在表单内提示。
 
 **连接成功后的落点**：底部面板展开并切到「终端」tab、激活新 SSH 会话；**右侧「远程文件」栏打开**并显示该主机的 SFTP 树（初始目录 = SFTP home）。左侧停留在主机库，不自动把本地「文件浏览」切走——想对照本地文件时点左侧「文件浏览」即可，右栏不动。
 
@@ -267,14 +267,14 @@ app.py ×     nginx.conf  ▣ web-01 ×     README.md ×     ＋
 - **拖入上传**：Tauri `onDragDropEvent` 的物理坐标除 `devicePixelRatio` 后用 `elementFromPoint` 命中 `.remote-sidebar` 或 `.term-pane[data-active-session-id]`：落在远程文件区上传到当前根目录，落在 SSH 终端格上传到该格活动会话 cwd（顺带打开右侧栏并切到该目录）；其他区域仍走原来的「打开文件/加项目」。拖入文件夹暂不支持递归上传，会提示跳过。
 - **远程路径面包屑**：根 crumb 的 label 本身就是 `/`，不再在其后插分隔符（之前渲染成 `// home`）；`/home/deploy` 现在只显示一个开头的 `/`。
 - **WindTerm 导入**：`ssh_import_windterm` 扫描 macOS `~/Library/Application Support/WindTerm/.wind/profiles/*/terminal/user.sessions`（也带 Linux/Windows 候选路径），解析 JSON 数组里 `session.protocol=SSH` 的条目：label（缺失回退 target）、target、port、group。按「label + 主机（去 user@）+ 端口（空按22）」去重，跳过 Ark 已有主机和 WindTerm 内部重复。WindTerm 加密的 autoLogin/密码、proxyPassword、代理/JumpServer 字段不会读取；导入结果返回带代理配置的导入项数量。2026-12-22 对这台机器实际导入：89 条 SSH → 新增 87、跳过 2（已有 10.20.200.14 + WindTerm 内部重复一条），12 条带代理配置。
-- **主机库右键菜单 / 分组联想**：`HostList` 的空白区右键（在行和按钮上不接管）弹出「新建主机」「导入」菜单，导入是子菜单、选 WindTerm 才调用导入；新建/编辑主机的 QuickInput 分组字段可自由输入，同时有输入过滤联想和右侧箭头下拉（全部已有分组），点选回填仍可改。
+- **主机库右键菜单 / 分组联想**：`HostList` 的空白区右键（在行和按钮上不接管）弹出「新建主机」「导入」菜单，导入子菜单提供「系统 SSH 配置…」和「WindTerm…」两个选项；新建/编辑主机的分组字段可自由输入，同时有输入过滤联想和右侧箭头下拉（全部已有分组），点选回填仍可改。
 - **SSH 密码**：`handleConnectHost` 在无内存/已保存密码时弹 QuickInput 密码框（`type=password`）和「永久保存密码」复选框；勾选后 `secretSet('ssh_password_<hostId>')` 写到 `~/.ark/config.json`（0600），不勾选只放 `sshPasswordsRef` 内存，退出即失效。`TerminalPane` 只在第一次 SSH 密码提示（`user@host's password:` 或行首 `Password:`，不匹配 sudo）时自动 `terminalInput` 一次；再次出现密码提示/`Permission denied` 时回调 App 清掉保存密码并 toast，避免错密码一直自动重试。删除主机会清掉对应 secret。密码不写日志。
-- **主机库再改**：命名分组首次载入默认折叠（搜索时强制展开）；未分组主机直接渲染在一级列表、没有「未分组」文件夹；空白右键菜单变成「新建主机 / 导入 ▸ → WindTerm…」子菜单（通用导入入口，后续可加别的工具）；新建/编辑主机分组仍可手填 + 联想 + 下拉。
+- **主机库再改**：命名分组首次载入默认折叠（搜索时强制展开）；未分组主机直接渲染在一级列表、没有「未分组」文件夹；空白右键菜单变成「新建主机 / 导入 ▸ → 系统 SSH 配置… / WindTerm…」子菜单（通用导入入口，后续可加别的工具）；新建/编辑主机分组仍可手填 + 联想 + 下拉。
 - **编辑弹窗（2026-12-22）**：QuickInput 从顶部 command-palette 位置改为屏幕居中的模态卡片（`align-items:center`、宽 500、24px padding、更清晰的 input 边框/标签/标题 16px）；标题下方可带 subtitle，右上角有 × 关闭；主机编辑与首次 SSH 密码弹窗带说明文案。
 - **主机列表（2026-12-22）**：主机行只显示 label（不再显示 target/port 的第二行；target 只留 title 悬停提示）；分组头加文件夹图标，分组内主机缩进；未分组主机仍直接一级显示。
 - **远程文件栏主机行只读（2026-12-22）**：右栏随当前终端会话自动变动后，不再放主机下拉和「管理主机…」入口，只显示状态点和当前 host.label（title 带 target）。App 移除 remoteHostChoices；`RemoteFilesPane` 去掉 hosts/onSelectHost props，空态里的「去主机列表」仍保留。
 - **终端语义高亮（WindTerm 风格）**：`semantic-highlight.ts` 扫描 URL（蓝）、IPv4（黄）、路径（青）、数字/百分比（紫）、ERROR/FAILED/WARN/SUCCESS 等状态词（红/黄/绿）；`terminal-semantic.ts` 用 xterm foreground decoration（因此 xterm options 必须 `allowProposedApi: true`）只给当前 viewport 的普通缓冲区行上色，在 writeParsed/scroll/resize 后 rAF 合并重建。vim/less 的 alternate buffer 跳过，避免覆盖全屏应用自己的 ANSI 配色；不改写 PTY 输出。
-- **SSH 用户名/主机拆分（2026-12-22）**：字段顺序按「显示名 → 主机地址 → 端口 → 用户名 → 私钥 → 分组」，用户名默认 root；`ssh-target.ts` 的 `splitSshTarget` / `joinSshTarget` 把 target 拆为用户名+主机两个字段（数据库仍存 user@host）；新建/编辑表单默认用户名 `root`，可清空用户名回退到 ssh 配置默认用户。现有 87 条 WindTerm 导入的 bare target 已迁移为 `root@host`；`ssh_import_windterm` 以后对没有 @ 的 target 也补 `root@`。
+- **SSH 用户名/主机拆分（2026-12-22）**：字段顺序按「显示名 → 主机地址 → 端口 → 用户名 → 私钥 → 分组」，用户名默认 root；`ssh-target.ts` 的 `splitSshTarget` / `joinSshTarget` 把 target 拆为用户名+主机两个字段（数据库仍存 user@host）；新建表单默认用户名 `root`，编辑纯别名时保留空用户名以使用 SSH 配置。现有 87 条 WindTerm 导入的 bare target 已迁移为 `root@host`；`ssh_import_windterm` 以后对没有 @ 的 target 也补 `root@`。
 - **主机行细节（2026-12-22）**：在线状态点从行首移到名称后，并且只在有在线 SSH 会话时显示（未连接不占位）；主机行纵向 padding 7→4、gap 8→6；左侧导航与主机库标题从「主机 / Hosts」改名为「SSH」，图标换成终端提示符 >_。
 - **WindTerm 分组的 `>` 是子目录（2026-12-22）**：`host-groups.ts` 把 `本地虚拟机>k8s` 拆成 `["本地虚拟机","k8s"]` 并构建嵌套树；HostList 递归渲染子文件夹（父/子各自可折叠，默认都折叠，搜索强制全展开）。父分组计数包含子目录，子文件夹缩进。
 - **项目总览列表（2026-12-22）**：ProjectList 的卡片去掉纸张底/边框/落影，改成与 SSH 主机列表一致的透明扁平行（hover wash、选中 accent-soft）；徽标去边框弱化、名称 13px/500、行间距收紧。

@@ -111,6 +111,25 @@ describe("styles.css", () => {
     expect(rule![0]).toMatch(/position:\s*absolute/);
   });
 
+  it("编辑器和终端贴边对齐，设置按钮上方不单独画分隔线", () => {
+    const rules = [...css.matchAll(/^\.(main-area|bottom-panel)\s*\{([^}]*)\}/gm)];
+    expect(rules).toHaveLength(2);
+    for (const rule of rules) {
+      expect(rule[2]).not.toMatch(/(?:margin(?:-\w+)?|border-radius|box-shadow)\s*:/);
+    }
+    expect(css).not.toMatch(/\.rail-bottom\s*\{[^}]*border-top\s*:/);
+  });
+
+  it("面板拖拽区不占布局高度，悬停和拖拽只高亮中间的细线", () => {
+    const handle = css.match(/\.panel-resizer\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(handle).toMatch(/flex:\s*0 0 8px/);
+    expect(handle).toMatch(/margin:\s*-4px 0/);
+    expect(handle).not.toMatch(/background/);
+    const line = css.match(/\.panel-resizer:hover::after,\s*\.panel-resizer\[data-dragging\]::after\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(line).toMatch(/height:\s*2px/);
+    expect(css).toMatch(/\.panel-resizer\.collapsed\s*\{[^}]*display:\s*none/);
+  });
+
   // 同一个类名在文件里定义两次、且后者改了 display 之类的关键属性，靠"后者胜出"
   // 静默覆盖前一条——.git-file-actions 就这么复发过一次：前面写 display:none +
   // .gv-file:hover 才显形，末尾又补一条 display:flex，结果每行的「放弃/暂存」

@@ -80,6 +80,7 @@ Ark（方舟）是为「本机十几个仓库 + 好几台 SSH 主机」准备的
 ### SSH / SFTP 远程主机
 
 - **主机库**：分组、搜索、拖拽排序、显示名；支持从 WindTerm 一键导入会话
+- **导入系统 SSH 配置**：在 SSH 列表空白处右键选择「导入」→「系统 SSH 配置…」。空列表可直接点击「导入系统 SSH 配置」。新别名默认全选，可取消勾选。读取用户目录下的 `.ssh/config` 和常用 `Include` 路径，跳过通配规则和已有别名。Ark 只保存别名，连接时仍需保留原配置。
 - 目标可以直接填 `user@host`、端口和私钥，也可以用 `~/.ssh/config` 里的别名；系统 OpenSSH 的 ProxyJump、ssh-agent、FIDO、known_hosts 原样生效
 - **SSH 终端**：复用底部终端面板、多格布局、IME、主题；连接成功一次，认证交给 OpenSSH；断开后**原地重连**（回车即可），旧会话不会再多占一个标签
 - **右侧远程文件栏**：SFTP 懒加载目录树、面包屑、上一级、刷新、失败重试；和左侧本地文件树可以同时开着、互相对照
@@ -158,7 +159,7 @@ npm run tauri build      # 产出 src-tauri/target/release/bundle/
 
 安装脚本会把最近两份备份保存在 `~/Library/Application Support/com.ark.manager/Backups.noindex/`，并只刷新 Ark 的 Spotlight 索引。已有进程需要正常退出再打开，才能加载新版本的 Dock 主题图标。
 
-修改桌面图标时，编辑 `src-tauri/icons/icon-source.svg` 和 `src-tauri/icons/theme/light-source.svg`，运行 `npm run icons`，并一起提交生成的资源。macOS 用 `ArkSail.icns` 和深浅两套 Dock PNG，主体占 824/1024。Windows 用 `icon.ico`，按 [Win32 图标尺寸表](https://learn.microsoft.com/windows/apps/design/style/iconography/app-icon-construction) 适配标题栏、任务栏和开始菜单。不要直接用 `tauri icon` 覆盖整个资源目录。
+修改桌面图标时，替换 `src-tauri/icons/theme/` 下的 `dark-source.png` 和 `light-source.png`（正方形原图，底板铺满画布，外沿约 1.7% 会被裁掉），运行 `npm run icons`，并一起提交生成的资源。桌面默认用白底深帆。macOS 用 `ArkTwinSailLight.icns` 和深浅两套 Dock PNG，主体占 824/1024。Windows 用 `icon.ico`，按 [Win32 图标尺寸表](https://learn.microsoft.com/windows/apps/design/style/iconography/app-icon-construction) 适配标题栏、任务栏和开始菜单。不要直接用 `tauri icon` 覆盖整个资源目录。
 
 版本号规则、Apple 签名 secrets 与 GitHub Actions 自动发版步骤见 [docs/releasing.md](docs/releasing.md)。
 

@@ -11,16 +11,24 @@ const icons = fileURLToPath(new URL("../src-tauri/icons/", import.meta.url));
 const work = mkdtempSync(join(tmpdir(), "ark-icons-"));
 const outputs = new Map();
 
-function render(name, source, inset, sizes = []) {
-  const svg = readFileSync(join(icons, source), "utf8");
-  if (!svg.includes('viewBox="0 0 1024 1024"') || !svg.includes("</defs>")) {
-    throw new Error(`请检查 ${source} 的画布和渐变定义`);
-  }
-  const scale = (1024 - 2 * inset) / 1024;
-  const frame = `<g transform="translate(${inset} ${inset}) scale(${scale})">`;
+function render(name, theme, inset, sizes = []) {
+  const png = readFileSync(join(icons, "theme", theme + "-source.png"));
+  if (png.readUInt32BE(16) !== png.readUInt32BE(20)) throw new Error(`${theme} 图标源文件必须为正方形`);
+  // 两张底稿的外沿分别带有灰色背景和透明像素。统一裁到圆角内侧，再按平台留白。
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+      width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs><clipPath id="tile"><path d="M 322 0 H 702
+      C 812 0 863 10 911 38 C 942 56 968 82 986 113 C 1014 161 1024 212 1024 322 V 702
+      C 1024 812 1014 863 986 911 C 968 942 942 968 911 986 C 863 1014 812 1024 702 1024 H 322
+      C 212 1024 161 1014 113 986 C 82 968 56 942 38 911 C 10 863 0 812 0 702 V 322
+      C 0 212 10 161 38 113 C 56 82 82 56 113 38 C 161 10 212 0 322 0 Z"/></clipPath></defs>
+    <g transform="translate(${inset} ${inset}) scale(${(1024 - 2 * inset) / 1024})" clip-path="url(#tile)">
+      <image x="-18" y="-18" width="1060" height="1060" xlink:href="data:image/png;base64,${png.toString("base64")}"/>
+    </g>
+  </svg>`;
   const input = join(work, name + ".svg");
   const output = join(work, name);
-  writeFileSync(input, svg.replace("</defs>", "</defs>" + frame).replace("</svg>", "</g></svg>"));
+  writeFileSync(input, svg);
   execFileSync(process.execPath, [cli, "icon", input, "-o", output,
     ...sizes.flatMap(size => ["--png", String(size)])], { stdio: ["ignore", "ignore", "pipe"] });
   return file => readFileSync(join(output, file));
@@ -45,7 +53,7 @@ function packIco(sizes, png) {
   directory.writeUInt16LE(sizes.length, 4);
   let offset = directory.length;
   const frames = sizes.map((size, i) => {
-    const data = png(size + "x" + size + ".png");
+    const data = png(size);
     const entry = 6 + i * 16;
     directory[entry] = directory[entry + 1] = size === 256 ? 0 : size;
     directory.writeUInt16LE(1, entry + 4);
@@ -59,18 +67,29 @@ function packIco(sizes, png) {
 }
 
 try {
-  // macOS 的图标底板占 824/1024。默认图标与 Dock 深色图标共用同一份矢量源。
-  const mac = render("mac", "icon-source.svg", 100);
-  const light = render("light", "theme/light-source.svg", 100, [512]);
-  outputs.set("ArkSail.icns", stableIcns(mac("icon.icns")));
-  outputs.set("theme/dark.png", mac("icon.png"));
-  outputs.set("theme/light.png", light("512x512.png"));
+  // macOS 默认图标与深浅两套 Dock 图标的底板都占 824/1024。
+  const mac = render("mac", "light", 100);
+  const dark = render("dark", "dark", 100, [512]);
+  outputs.set("ArkTwinSailLight.icns", stableIcns(mac("icon.icns")));
+  outputs.set("theme/dark.png", dark("512x512.png"));
+  outputs.set("theme/light.png", mac("icon.png"));
 
   // Windows 每边留 1/16，16px 时保留 14px 主体，避免直接沿用 Mac 的大留白。
   const sizes = [32, 16, 20, 24, 30, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256];
   const logos = [30, 44, 71, 89, 107, 142, 150, 284, 310];
-  const win = render("win", "icon-source.svg", 64, [...new Set([...sizes, ...logos, 50])]);
-  outputs.set("icon.ico", packIco(sizes, win));
+  const win = render("win", "light", 64, [...new Set([...sizes, ...logos, 50, 512])]);
+  outputs.set("icon.ico", packIco(sizes, size => {
+    // 24/40/72px 的留白恰好落在半像素，先按目标尺寸取整，避免两侧各缩掉一列。
+    const inset = size / 16;
+    const frame = inset % 1 === 0.5
+      ? render("win-" + size, "light", Math.floor(inset) * 1024 / size, [size])
+      : win;
+    return frame(`${size}x${size}.png`);
+  }));
+  for (const n of [32, 64, 128]) outputs.set(`${n}x${n}.png`, win(`${n}x${n}.png`));
+  outputs.set("128x128@2x.png", win("256x256.png"));
+  outputs.set("icon.png", win("512x512.png"));
+  outputs.set("../../public/favicon.png", win("128x128.png"));
   for (const n of logos) outputs.set(`Square${n}x${n}Logo.png`, win(`${n}x${n}.png`));
   outputs.set("StoreLogo.png", win("50x50.png"));
 

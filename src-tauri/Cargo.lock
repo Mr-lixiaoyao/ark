@@ -70,12 +70,13 @@ dependencies = [
 
 [[package]]
 name = "ark"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "block2",
  "chrono",
  "futures-util",
  "git2",
+ "glob",
  "ico",
  "ignore",
  "keyring",
@@ -90,6 +91,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "shlex",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

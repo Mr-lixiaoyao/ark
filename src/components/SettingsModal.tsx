@@ -1,5 +1,6 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useId, useState, type ReactNode } from "react";
 import { aiListModels } from "../api";
+import { Modal } from "./Modal";
 import { Select } from "./Select";
 import { useT, type Lang } from "../i18n";
 import type { SortKey } from "../tree-sort";
@@ -9,7 +10,7 @@ export type LspMode = "off" | "balanced" | "full";
 
 export interface AppSettings {
   theme: Theme;
-  /** Dock 图标是否随主题切换（浅色纸帆 / 深色折光帆） */
+  /** Dock 图标是否随主题切换（浅底深帆 / 深底白帆） */
   themeIcon: boolean;
   language: Lang;
   pollInterval: number;
@@ -132,68 +133,62 @@ function Switch({ on, onToggle, label }: { on: boolean; onToggle: () => void; la
   );
 }
 
+const sections = [
+  { id: "appearance", label: "set.appearance", icon: "M21 12a9 9 0 1 0-9 9h1a2 2 0 0 0 1.5-3.4A2.2 2.2 0 0 1 16 14h3a2 2 0 0 0 2-2ZM7.5 11h.1M11 7.5h.1M16 9h.1" },
+  { id: "editor", label: "set.editor", icon: "m8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16" },
+  { id: "remote", label: "set.remoteNav", icon: "M20 11a8 8 0 0 0-14-4L4 9m0-5v5h5m-5 4a8 8 0 0 0 14 4l2-2m0 5v-5h-5" },
+  { id: "ai", label: "set.aiNav", icon: "M10 4c1 6 2 8 8 9-6 1-7 3-8 9-1-6-2-8-8-9 6-1 7-3 8-9Zm8-2v6m-3-3h6" },
+] as const;
+
+function Row({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
+  return (
+    <div className="modal-row" role="group" aria-label={label}>
+      <div className="modal-label">{label}</div>
+      {children}
+      {hint && <div className="modal-hint">{hint}</div>}
+    </div>
+  );
+}
+
+function Segments<T extends string | number>({ value, choices, onSelect }: {
+  value: T;
+  choices: { value: T; label: ReactNode }[];
+  onSelect: (value: T) => void;
+}) {
+  return (
+    <div className="segmented">
+      {choices.map((o) => (
+        <button
+          key={o.value}
+          className={`segmented-item ${value === o.value ? "active" : ""}`}
+          aria-pressed={value === o.value}
+          onClick={() => onSelect(o.value)}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export const SettingsModal = memo(function SettingsModal({ open, settings, onClose, onChange }: Props) {
   const t = useT();
-  const modalRef = useRef<HTMLDivElement>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-  // 模型自动获取：null = 手填模式；列表非空则显示下拉（主流 OpenAI 兼容服务都
-  // 实现 /models；失败回落手填，见 fetchModels）
+  const [section, setSection] = useState(0);
+  const id = useId();
   const [models, setModels] = useState<string[] | null>(null);
   const [fetching, setFetching] = useState(false);
   const [fetchErr, setFetchErr] = useState<string | null>(null);
-  // Esc 关闭（hook 需在 early return 之前无条件调用）
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  // 打开时把键盘焦点移入弹窗，关闭后交还给触发控件。
-  useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const modal = modalRef.current;
-    const first = modal?.querySelector<HTMLElement>('button, input, select, textarea, [tabindex]:not([tabindex="-1"])');
-    (first ?? modal)?.focus();
-    return () => {
-      previousFocusRef.current?.focus();
-      previousFocusRef.current = null;
-    };
-  }, [open]);
   if (!open) return null;
 
-  const trapTab = (e: React.KeyboardEvent) => {
-    if (e.key !== "Tab") return;
-    const modal = modalRef.current;
-    if (!modal) return;
-    const focusables = modal.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
-    );
-    if (focusables.length === 0) {
-      e.preventDefault();
-      modal.focus();
-      return;
-    }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  };
-
+  const page = sections[section].id;
+  const preset = AI_PRESETS.find((p) =>
+    settings.aiBaseUrl.trim().replace(/\/+$/, "") === p.baseUrl && settings.aiModel === p.model,
+  );
   const fetchModels = async () => {
     setFetching(true);
     setFetchErr(null);
     try {
-      const list = await aiListModels(settings.aiBaseUrl, settings.aiApiKey);
-      setModels(list);
+      setModels(await aiListModels(settings.aiBaseUrl, settings.aiApiKey));
     } catch (e) {
       setModels(null);
       setFetchErr(String(e));
@@ -201,254 +196,185 @@ export const SettingsModal = memo(function SettingsModal({ open, settings, onClo
       setFetching(false);
     }
   };
+
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div
-        ref={modalRef}
-        className="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("set.title")}
-        tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={trapTab}
-      >
-        <div className="modal-header">
-          <span className="modal-title">{t("set.title")}</span>
-          <button className="icon-btn" title={t("set.close")} aria-label={t("set.close")} onClick={onClose}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M6 6l12 12M18 6 6 18" />
-            </svg>
-          </button>
+    <Modal className="settings-modal" title={t("set.title")} onClose={onClose}>
+      <div className="settings-layout">
+        <div className="settings-nav" role="tablist" aria-label={t("set.title")} aria-orientation="vertical">
+          {sections.map((item, index) => (
+            <button
+              key={item.id}
+              role="tab"
+              id={`${id}-${item.id}`}
+              aria-selected={section === index}
+              aria-controls={`${id}-panel`}
+              tabIndex={section === index ? 0 : -1}
+              onClick={() => setSection(index)}
+              onKeyDown={(e) => {
+                let next = index;
+                if (e.key === "ArrowDown") next = (index + 1) % sections.length;
+                else if (e.key === "ArrowUp") next = (index + sections.length - 1) % sections.length;
+                else if (e.key === "Home") next = 0;
+                else if (e.key === "End") next = sections.length - 1;
+                else return;
+                e.preventDefault();
+                setSection(next);
+                document.getElementById(`${id}-${sections[next].id}`)?.focus();
+              }}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d={item.icon} />
+              </svg>
+              {t(item.label)}
+            </button>
+          ))}
         </div>
-
-        <div className="modal-body">
-          <div className="modal-section">
-            <div className="modal-section-title">{t("set.appearance")}</div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.theme")}</span>
-              <div className="segmented">
+        <div key={page} className="modal-body" role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${page}`}>
+          <div className="modal-section-title">{t(`set.${page}`)}</div>
+          {page === "appearance" && (
+            <>
+              <div className="theme-options" role="group" aria-label={t("set.theme")}>
                 {THEME_OPTIONS.map((o) => (
-                  <button
-                    key={o.value}
-                    className={`segmented-item ${settings.theme === o.value ? "active" : ""}`}
-                    aria-pressed={settings.theme === o.value}
-                    onClick={() => onChange({ theme: o.value })}
-                  >
+                  <button key={o.value} aria-pressed={settings.theme === o.value} onClick={() => onChange({ theme: o.value })}>
+                    <span className="theme-sample" data-mode={o.value} aria-hidden="true">
+                      <span /><span />
+                    </span>
                     {t(o.label)}
                   </button>
                 ))}
               </div>
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.lang")}</span>
-              <div className="segmented">
-                {LANG_OPTIONS.map((o) => (
-                  <button
-                    key={o.value}
-                    className={`segmented-item ${settings.language === o.value ? "active" : ""}`}
-                    aria-pressed={settings.language === o.value}
-                    onClick={() => onChange({ language: o.value })}
-                  >
-                    {t(o.label)}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.sidebarCollapsed")}</span>
-              <Switch
-                on={settings.sidebarCollapsed}
-                onToggle={() => onChange({ sidebarCollapsed: !settings.sidebarCollapsed })}
-                label={t("set.sidebarCollapsed")}
-              />
-            </div>
-            <div className="modal-hint">{t("set.sidebarHint")}</div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.themeIcon")}</span>
-              <Switch
-                on={settings.themeIcon}
-                onToggle={() => onChange({ themeIcon: !settings.themeIcon })}
-                label={t("set.themeIcon")}
-              />
-            </div>
-            <div className="modal-hint">{t("set.themeIconHint")}</div>
-          </div>
-
-          <div className="modal-section">
-            <div className="modal-section-title">{t("set.editor")}</div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.fontSize")}</span>
-              <div className="segmented">
-                {FONT_SIZE_OPTIONS.map((s) => (
-                  <button
-                    key={s}
-                    className={`segmented-item ${settings.fontSize === s ? "active" : ""}`}
-                    aria-pressed={settings.fontSize === s}
-                    onClick={() => onChange({ fontSize: s })}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.tabSize")}</span>
-              <div className="segmented">
-                {TAB_SIZE_OPTIONS.map((s) => (
-                  <button
-                    key={s}
-                    className={`segmented-item ${settings.tabSize === s ? "active" : ""}`}
-                    aria-pressed={settings.tabSize === s}
-                    onClick={() => onChange({ tabSize: s })}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.minimap")}</span>
-              <Switch
-                on={settings.minimap}
-                onToggle={() => onChange({ minimap: !settings.minimap })}
-                label={t("set.minimap")}
-              />
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.wordWrap")}</span>
-              <Switch
-                on={settings.wordWrap}
-                onToggle={() => onChange({ wordWrap: !settings.wordWrap })}
-                label={t("set.wordWrap")}
-              />
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.lspMode")}</span>
-              <div className="segmented">
-                {(["off", "balanced", "full"] as const).map((value) => (
-                  <button
-                    key={value}
-                    className={`segmented-item ${settings.lspMode === value ? "active" : ""}`}
-                    aria-pressed={settings.lspMode === value}
-                    onClick={() => onChange({ lspMode: value })}
-                  >
-                    {t(`set.lsp.${value}`)}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="modal-hint">{t("set.lspHint")}</div>
-          </div>
-
-          <div className="modal-section">
-            <div className="modal-section-title">{t("set.remote")}</div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.pollInterval")}</span>
+              <Row label={t("set.lang")}>
+                <Segments value={settings.language} choices={LANG_OPTIONS.map((o) => ({ ...o, label: t(o.label) }))} onSelect={(language) => onChange({ language })} />
+              </Row>
+              <Row label={t("set.sidebarCollapsed")} hint={t("set.sidebarHint")}>
+                <Switch on={settings.sidebarCollapsed} onToggle={() => onChange({ sidebarCollapsed: !settings.sidebarCollapsed })} label={t("set.sidebarCollapsed")} />
+              </Row>
+              <Row label={t("set.themeIcon")} hint={t("set.themeIconHint")}>
+                <Switch on={settings.themeIcon} onToggle={() => onChange({ themeIcon: !settings.themeIcon })} label={t("set.themeIcon")} />
+              </Row>
+            </>
+          )}
+          {page === "editor" && (
+            <>
+              <Row label={t("set.fontSize")}>
+                <Segments value={settings.fontSize} choices={FONT_SIZE_OPTIONS.map((value) => ({ value, label: value }))} onSelect={(fontSize) => onChange({ fontSize })} />
+              </Row>
+              <Row label={t("set.tabSize")}>
+                <Segments value={settings.tabSize} choices={TAB_SIZE_OPTIONS.map((value) => ({ value, label: value }))} onSelect={(tabSize) => onChange({ tabSize })} />
+              </Row>
+              <Row label={t("set.minimap")}>
+                <Switch on={settings.minimap} onToggle={() => onChange({ minimap: !settings.minimap })} label={t("set.minimap")} />
+              </Row>
+              <Row label={t("set.wordWrap")}>
+                <Switch on={settings.wordWrap} onToggle={() => onChange({ wordWrap: !settings.wordWrap })} label={t("set.wordWrap")} />
+              </Row>
+              <Row label={t("set.lspMode")} hint={t("set.lspHint")}>
+                <Segments
+                  value={settings.lspMode}
+                  choices={(["off", "balanced", "full"] as const).map((value) => ({ value, label: t(`set.lsp.${value}`) }))}
+                  onSelect={(lspMode) => onChange({ lspMode })}
+                />
+              </Row>
+            </>
+          )}
+          {page === "remote" && (
+            <Row label={t("set.pollInterval")} hint={t("set.pollHint")}>
               <Select
                 className="modal-select"
                 value={String(settings.pollInterval)}
                 options={POLL_OPTIONS.map((o) => ({ value: String(o.value), label: t(o.label) }))}
                 onChange={(v) => onChange({ pollInterval: Number(v) })}
               />
+            </Row>
+          )}
+          {page === "ai" && (
+            <div className="ai-settings">
+              <Row label={t("set.aiProvider")}>
+                <Select
+                  className="modal-select"
+                  value={preset?.id ?? AI_CUSTOM}
+                  options={[
+                    ...AI_PRESETS.map((p) => ({ value: p.id, label: p.label })),
+                    { value: AI_CUSTOM, label: t("set.aiCustom") },
+                  ]}
+                  onChange={(v) => {
+                    const p = AI_PRESETS.find((x) => x.id === v);
+                    if (p) {
+                      setModels(null);
+                      setFetchErr(null);
+                      onChange({ aiBaseUrl: p.baseUrl, aiModel: p.model });
+                    }
+                  }}
+                />
+              </Row>
+              <Row label={t("set.aiBaseUrl")}>
+                <input
+                  className="settings-input"
+                  aria-label={t("set.aiBaseUrl")}
+                  value={settings.aiBaseUrl}
+                  onChange={(e) => {
+                    setModels(null);
+                    setFetchErr(null);
+                    onChange({ aiBaseUrl: e.target.value });
+                  }}
+                  placeholder="https://api.openai.com/v1"
+                  spellCheck={false}
+                />
+              </Row>
+              <Row label={t("set.aiApiKey")}>
+                <input
+                  className="settings-input"
+                  aria-label={t("set.aiApiKey")}
+                  type="password"
+                  value={settings.aiApiKey}
+                  onChange={(e) => onChange({ aiApiKey: e.target.value })}
+                  placeholder="sk-..."
+                />
+              </Row>
+              <Row label={t("set.aiModel")}>
+                <div className="ai-model-row">
+                  {models ? (
+                    <Select
+                      className="modal-select ai-model-select"
+                      value={settings.aiModel}
+                      options={[
+                        ...(models.includes(settings.aiModel) || !settings.aiModel
+                          ? []
+                          : [{ value: settings.aiModel, label: settings.aiModel }]),
+                        ...models.map((m) => ({ value: m, label: m })),
+                        { value: AI_MODEL_MANUAL, label: t("set.aiManual") },
+                      ]}
+                      onChange={(v) => {
+                        if (v === AI_MODEL_MANUAL) {
+                          setModels(null);
+                          setFetchErr(null);
+                        } else {
+                          onChange({ aiModel: v });
+                        }
+                      }}
+                    />
+                  ) : (
+                    <input
+                      className="settings-input"
+                      aria-label={t("set.aiModel")}
+                      value={settings.aiModel}
+                      onChange={(e) => onChange({ aiModel: e.target.value })}
+                      placeholder="gpt-4o-mini"
+                      spellCheck={false}
+                    />
+                  )}
+                  <button className="btn small ai-fetch-btn" disabled={fetching} title={t("set.aiFetchTitle")} onClick={() => void fetchModels()}>
+                    <RefreshIcon spinning={fetching} />
+                    {t("set.aiFetch")}
+                  </button>
+                </div>
+              </Row>
+              {fetchErr && <div className="modal-error" role="alert">{fetchErr}</div>}
+              <div className="modal-hint">{t("set.aiHint")}</div>
             </div>
-            <div className="modal-hint">{t("set.pollHint")}</div>
-          </div>
-
-          <div className="modal-section">
-            <div className="modal-section-title">{t("set.ai")}</div>
-            <div className="modal-row">
-              <span className="modal-label">{t("set.aiProvider")}</span>
-              {(() => {
-                // 当前配置匹配到预设则选中它；手动改过 URL/模型则回落到"自定义"
-                const matched = AI_PRESETS.find(
-                  (p) =>
-                    settings.aiBaseUrl.trim().replace(/\/+$/, "") === p.baseUrl && settings.aiModel === p.model,
-                );
-                return (
-                  <Select
-                    className="modal-select"
-                    value={matched?.id ?? AI_CUSTOM}
-                    options={[
-                      ...AI_PRESETS.map((p) => ({ value: p.id, label: p.label })),
-                      { value: AI_CUSTOM, label: t("set.aiCustom") },
-                    ]}
-                    onChange={(v) => {
-                      const p = AI_PRESETS.find((x) => x.id === v);
-                      if (p) onChange({ aiBaseUrl: p.baseUrl, aiModel: p.model });
-                      // 选"自定义"不改值，直接在下方输入框填写
-                    }}
-                  />
-                );
-              })()}
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">Base URL</span>
-              <input
-                className="settings-input"
-                value={settings.aiBaseUrl}
-                onChange={(e) => onChange({ aiBaseUrl: e.target.value })}
-                placeholder="https://api.openai.com/v1"
-              />
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">API Key</span>
-              <input
-                className="settings-input"
-                type="password"
-                value={settings.aiApiKey}
-                onChange={(e) => onChange({ aiApiKey: e.target.value })}
-                placeholder="sk-..."
-              />
-            </div>
-            <div className="modal-row">
-              <span className="modal-label">Model</span>
-              <div className="ai-model-row">
-                {models ? (
-                  <Select
-                    className="modal-select ai-model-select"
-                    value={settings.aiModel}
-                    options={[
-                      // 当前手填值不在列表时补一项，避免下拉显示"请选择"
-                      ...(models.includes(settings.aiModel) || !settings.aiModel
-                        ? []
-                        : [{ value: settings.aiModel, label: settings.aiModel }]),
-                      ...models.map((m) => ({ value: m, label: m })),
-                      { value: AI_MODEL_MANUAL, label: t("set.aiManual") },
-                    ]}
-                    onChange={(v) => {
-                      if (v === AI_MODEL_MANUAL) {
-                        setModels(null);
-                        setFetchErr(null);
-                      } else {
-                        onChange({ aiModel: v });
-                      }
-                    }}
-                  />
-                ) : (
-                  <input
-                    className="settings-input"
-                    value={settings.aiModel}
-                    onChange={(e) => onChange({ aiModel: e.target.value })}
-                    placeholder="gpt-4o-mini"
-                  />
-                )}
-                <button
-                  className="btn small ai-fetch-btn"
-                  disabled={fetching}
-                  title={t("set.aiFetchTitle")}
-                  onClick={() => void fetchModels()}
-                >
-                  {fetching ? <RefreshIcon spinning /> : <RefreshIcon />}
-                  {t("set.aiFetch")}
-                </button>
-              </div>
-            </div>
-            {fetchErr && <div className="modal-hint modal-hint-err">{fetchErr}</div>}
-            <div className="modal-hint">{t("set.aiHint")}</div>
-          </div>
+          )}
         </div>
       </div>
-    </div>
+    </Modal>
   );
 });

@@ -14,7 +14,8 @@
   color-scheme: light;
 
   /* 浅色：冷调中性灰。原来整套偏暖的 #f3f3f3/#e5e5e5 显闷，统一往蓝偏 2~3 度做"清新" */
-  --bg: #ffffff;
+  --light-surface: #ffffff;
+  --bg: var(--light-surface);
   --bg-sidebar: #f7f8fa;
   --bg-subtle: #eef1f5;
   --bg-hover: #e9edf3;
@@ -1167,13 +1168,16 @@ body[data-platform="macos"] .title-bar {
   cursor: col-resize;
   position: relative;
   z-index: 10;
-  background: transparent;
-  transition: background-color 0.12s ease;
 }
 
-.drag-handle:hover,
-.drag-handle[data-dragging="true"] {
+.drag-handle:hover::before,
+.drag-handle[data-dragging="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 2px;
   background: var(--accent);
+  opacity: 0.55;
 }
 
 /* 折叠态只剩活动栏；展开态活动栏仍常驻，右侧内容面板才是展开/收起的那部分。 */
@@ -1213,8 +1217,6 @@ body[data-platform="macos"] .title-bar {
 
 .rail-bottom {
   margin-top: auto;
-  border-top: 1px solid var(--border);
-  padding-top: 8px;
 }
 
 .rail-nav {
@@ -3232,17 +3234,16 @@ body[data-platform="macos"] .title-bar {
   color: #d9a066;
 }
 
-/* ---------- 设置弹窗（毛玻璃遮罩 + 卡片浮层） ---------- */
+/* ---------- 主机与设置共用的弹窗 ---------- */
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(16, 16, 20, 0.28);
-  backdrop-filter: saturate(180%) blur(14px);
-  -webkit-backdrop-filter: saturate(180%) blur(14px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 200;
+  z-index: 400;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--panel-bg) 22%, transparent);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
   animation: fade-in var(--ease);
 }
 @keyframes fade-in {
@@ -3250,19 +3251,16 @@ body[data-platform="macos"] .title-bar {
   to { opacity: 1; }
 }
 .modal {
-  width: 460px;
-  max-width: calc(100vw - 48px);
-  max-height: calc(100vh - 96px);
-  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
-  backdrop-filter: saturate(180%) blur(24px);
-  -webkit-backdrop-filter: saturate(180%) blur(24px);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
+  max-width: calc(100vw - 40px);
+  max-height: calc(100vh - 40px);
   overflow: hidden;
-  animation: modal-in 0.18s cubic-bezier(0.34, 1.3, 0.64, 1);
+  background: var(--bg-elevated);
+  border: 1px solid var(--paper-edge);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  animation: modal-in 0.14s ease-out;
 }
 @keyframes modal-in {
   from { opacity: 0; transform: translateY(8px) scale(0.98); }
@@ -3274,98 +3272,332 @@ body[data-platform="macos"] .title-bar {
 }
 .modal-header {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 18px 10px;
+  padding: 11px 14px 11px 20px;
+  border-bottom: 1px solid var(--border);
 }
 .modal-title {
-  font-size: 16px;
-  font-weight: 700;
+  font-size: 15px;
+  font-weight: 600;
 }
-.modal-body {
-  padding: 6px 18px 18px;
+.modal-hint,
+.modal-error {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fg-secondary);
+  overflow-wrap: anywhere;
+}
+.modal-error {
+  color: color-mix(in srgb, var(--red) 84%, var(--fg));
+}
+.modal input,
+.modal .select-btn {
+  min-width: 0;
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  font-weight: 400;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  font-size: 13px;
+  color: var(--fg);
+  box-shadow: none;
+}
+.modal input::placeholder {
+  color: color-mix(in srgb, var(--fg-secondary) 60%, var(--fg-muted));
+}
+.modal input:focus,
+.modal .select-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.modal input[aria-invalid="true"] {
+  border-color: var(--red);
+  box-shadow: 0 0 0 2px var(--red-soft);
+}
+.modal .btn {
+  height: 32px;
+  border-radius: var(--radius);
+  font-size: 13px;
+  padding: 0 14px;
+}
+
+/* ---------- SSH 主机 ---------- */
+.host-modal {
+  width: 500px;
+}
+.host-form {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  min-height: 0;
+}
+.host-fields {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  margin: 0;
+  padding: 18px 20px 16px;
+  border: none;
   overflow-y: auto;
 }
-.modal-section {
+.host-meta,
+.host-address {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 14px;
+}
+.host-meta {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.host-address {
+  grid-template-columns: minmax(0, 1fr) 100px;
+}
+.host-field {
+  min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.host-field span[aria-hidden="true"] {
+  color: var(--accent);
+}
+.host-identity {
+  position: relative;
+}
+.host-identity input {
+  padding-right: 36px;
+}
+.host-identity .icon-btn {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+}
+.host-fields .modal-error {
+  grid-column: 1 / -1;
+  margin-top: -9px;
+}
+.host-form-actions {
+  display: flex;
+  justify-content: flex-end;
   gap: 8px;
+  padding: 13px 20px;
+  border-top: 1px solid var(--border);
 }
-.modal-section-title {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  color: var(--fg-muted);
-  text-transform: uppercase;
+.host-form-actions .btn {
+  min-width: 72px;
 }
-.modal-row {
+
+/* ---------- 设置 ---------- */
+.settings-modal {
+  width: 660px;
+  height: 440px;
+}
+.settings-layout {
+  display: grid;
+  grid-template-columns: 158px minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 10px;
+  overflow-y: auto;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+}
+.settings-nav button {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 28px;
+  flex: none;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+.settings-nav button:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.settings-nav button[aria-selected="true"] {
+  background: var(--bg-active);
+  color: var(--accent);
+  font-weight: 600;
+}
+.modal-body {
+  padding: 20px 24px;
+  overflow-y: auto;
+}
+.modal-section-title {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.modal-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 14px;
+  align-items: center;
+  min-height: 54px;
+  padding: 11px 0;
+}
+.modal-row + .modal-row {
+  border-top: 1px solid var(--border);
 }
 .modal-label {
   font-size: 13px;
+  font-weight: 500;
+}
+.modal-row .modal-hint {
+  grid-column: 1 / -1;
 }
 .modal-select {
-  flex: 0 0 auto;
-  width: 150px;
+  width: 166px;
 }
-/* AI 模型行：下拉/输入框 + 获取按钮 */
+.ai-settings .modal-row {
+  grid-template-columns: 104px minmax(0, 1fr);
+  border: 0;
+  min-height: 48px;
+  padding: 8px 0;
+}
+.ai-settings .modal-hint {
+  margin-top: 10px;
+}
+.ai-settings .modal-select,
+.settings-input {
+  width: 100%;
+  min-width: 0;
+}
 .ai-model-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
-.ai-model-select {
-  width: 230px;
-}
-/* 模型 ID 往往比触发按钮宽（deepseek-ai/… 、LoRA/Qwen/…），弹层按内容伸缩，
-   否则各项都被截成同一个前缀没法区分。靠右对齐（而非默认的左对齐）是必须的：
-   弹层一旦比触发按钮宽，左对齐会顶到设置弹窗右边界，被 modal-body 裁掉半截。
-   上限 320px 保证仍在弹窗内。 */
+/* 长模型名的弹层向左扩展，避免被滚动容器右侧裁掉。 */
 .ai-model-select .select-popup {
   left: auto;
   right: 0;
   width: max-content;
   min-width: 100%;
-  max-width: 320px;
+  max-width: 360px;
 }
-.ai-fetch-btn {
+.ai-model-select .select-option-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.modal .ai-fetch-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex: 0 0 auto;
+  flex: none;
+  padding: 0 10px;
 }
-.modal-hint-err {
-  color: var(--red);
+.theme-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  padding: 6px 0 12px;
 }
-.modal-hint {
-  font-size: 11px;
-  color: var(--fg-muted);
-  line-height: 1.5;
+.theme-options button {
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--fg-secondary);
+  cursor: pointer;
+  font-size: 12px;
+  border-radius: var(--radius);
+}
+.theme-options button[aria-pressed="true"] {
+  color: var(--accent);
+  font-weight: 600;
+}
+.theme-sample {
+  position: relative;
+  display: block;
+  margin: 3px 3px 8px;
+  height: 62px;
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+.theme-options button:hover .theme-sample {
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.theme-options button[aria-pressed="true"] .theme-sample {
+  box-shadow: 0 0 0 2px var(--bg-elevated), 0 0 0 4px var(--accent);
+}
+/* 两层相同的编辑器缩略图，跟随系统时各露出一半。 */
+.theme-sample > span {
+  position: absolute;
+  inset: 0;
+  --sample-bg: var(--panel-btn-fg);
+  --sample-pane: var(--panel-fg);
+  --sample-editor: var(--light-surface);
+  --sample-code: var(--panel-fg-muted);
+  background: var(--sample-bg);
+}
+.theme-sample > span + span {
+  --sample-bg: var(--panel-bg);
+  --sample-pane: var(--panel-btn-bg);
+  --sample-editor: var(--panel-border);
+  --sample-code: var(--panel-fg-faint);
+}
+.theme-sample[data-mode="light"] > span + span {
+  display: none;
+}
+.theme-sample[data-mode="system"] > span + span {
+  clip-path: inset(0 0 0 50%);
+}
+.theme-sample > span::before {
+  content: "";
+  position: absolute;
+  inset: 10px 10% 0;
+  border-radius: 4px 4px 0 0;
+  background: linear-gradient(to right, var(--sample-pane) 27%, var(--sample-editor) 27%);
+  box-shadow: var(--shadow-sm);
+}
+.theme-sample > span::after {
+  content: "";
+  position: absolute;
+  top: 22px;
+  left: 40%;
+  width: 24%;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 8px 9px var(--sample-code), 8px 18px var(--sample-code), 0 27px var(--sample-code);
 }
 .segmented {
   display: flex;
-  background: var(--bg-active);
-  border-radius: 8px;
-  padding: 2px;
+  height: 32px;
+  background: var(--bg-subtle);
+  border-radius: 7px;
+  padding: 3px;
   gap: 2px;
 }
 .segmented-item {
+  min-width: 40px;
+  padding: 0 13px;
   border: none;
   background: none;
   color: var(--fg-secondary);
   font-size: 12px;
-  padding: 4px 14px;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
 }
 .segmented-item:hover {
   color: var(--fg);
@@ -3374,7 +3606,7 @@ body[data-platform="macos"] .title-bar {
   background: var(--bg-elevated);
   color: var(--fg);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(16, 16, 20, 0.1);
+  box-shadow: var(--ctl-shadow);
 }
 
 /* 开关 */
@@ -3403,7 +3635,7 @@ body[data-platform="macos"] .title-bar {
   transition: transform 0.18s cubic-bezier(0.34, 1.3, 0.64, 1);
 }
 .switch.on {
-  background: var(--green);
+  background: var(--ctl-primary);
 }
 .switch.on::after {
   transform: translateX(15px);
@@ -4176,6 +4408,10 @@ select.qi-input {
 }
 .qi-suggest-option {
   display: block;
+  flex: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   width: 100%;
   padding: 6px 8px;
   border: none;
@@ -4210,23 +4446,33 @@ select.qi-input {
   margin: 2px 0 0;
   accent-color: var(--accent);
 }
-
-/* ---------- 设置弹窗文本输入 ---------- */
-.settings-input {
-  flex: 0 0 auto;
-  width: 250px;
-  background: var(--bg-subtle);
-  border: 1px solid transparent;
+.qi-choices {
+  border: 1px solid var(--border);
   border-radius: var(--radius);
-  color: var(--fg);
-  font-size: var(--font-body);
-  padding: 5px 10px;
-  outline: none;
-  transition: border-color var(--ease), box-shadow var(--ease);
+  overflow: hidden;
 }
-.settings-input:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+.qi-choice-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  font-size: var(--font-caption);
+  color: var(--fg-secondary);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+}
+.qi-choice-list {
+  max-height: min(42vh, 360px);
+  overflow-y: auto;
+}
+.qi-choice-list .qi-checkbox {
+  padding: 6px 12px;
+  color: var(--fg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.qi-choice-list .qi-checkbox:hover {
+  background: var(--bg-hover);
 }
 
 /* 状态栏弹层的透明遮罩（点击外部关闭） */
@@ -4440,8 +4686,8 @@ select.qi-input {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  /* 工作面是被压在机箱里的：顶部一道极浅的内阴影就够，别在代码区做纹理 */
-  box-shadow: inset 0 3px 6px -4px rgba(16, 20, 28, 0.3);
+  background: var(--bg);
+  overflow: hidden;
 }
 
 /* ---------- 底部面板（终端 / 日志 / 搜索） ---------- */
@@ -4453,12 +4699,9 @@ select.qi-input {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  /* 纸栈：底部面板是一块浮起来的深色石板，四角圆开 */
-  margin: 0 8px 6px;
-  border-radius: 10px;
   overflow: hidden;
   background: var(--panel-bg);
-  box-shadow: var(--sheet-lift), var(--sheet-edge);
+  border-top: 1px solid var(--panel-border);
   transition: height 0.18s ease;
 }
 .bottom-panel.dragging {
@@ -4467,18 +4710,28 @@ select.qi-input {
 .bottom-panel.collapsed {
   display: none;
 }
-/* 顶部拖拽手柄 */
+/* 命中区覆盖分界线上下各 4px，不挤占编辑器或终端的布局高度。 */
 .panel-resizer {
-  flex: 0 0 5px;
+  flex: 0 0 8px;
+  margin: -4px 0;
   cursor: row-resize;
-  background: transparent;
   position: relative;
   z-index: 5;
 }
-.panel-resizer:hover,
-.panel-resizer[data-dragging] {
+.panel-resizer.collapsed {
+  display: none;
+}
+.panel-resizer:hover::after,
+.panel-resizer[data-dragging]::after {
+  content: "";
+  position: absolute;
+  inset: 50% 0 auto;
+  transform: translateY(-50%);
+  height: 2px;
+  border-radius: 1px;
   background: var(--panel-accent);
   opacity: 0.55;
+  pointer-events: none;
 }
 .panel-bar {
   position: relative;
@@ -4568,9 +4821,15 @@ select.qi-input {
 .main-col.panel-max .main-area {
   display: none;
 }
+/* 最大化时没有间隙，保留顶部拖拽还原的入口，避免挤占终端高度。 */
+.main-col.panel-max .panel-resizer {
+  flex-basis: 5px;
+  margin: 0 0 -5px;
+}
 .main-col.panel-max .bottom-panel {
   flex: 1 1 auto;
   max-height: none;
+  border-top: none;
 }
 .panel-body {
   flex: 1;
@@ -5005,8 +5264,7 @@ select.qi-input {
 
 /* 浮层统一成纸片：实心纸 + 1px 纸边 + 落影 */
 .select-popup,
-.status-popup,
-.modal {
+.status-popup {
   background: var(--paper);
   border: 1px solid var(--paper-edge);
   box-shadow: 0 1px 1px rgba(16, 20, 28, 0.12), 0 12px 32px rgba(16, 20, 28, 0.22),
@@ -5020,17 +5278,6 @@ select.qi-input {
   background: var(--key-top);
   box-shadow: var(--key-edge);
   color: var(--fg);
-}
-
-/* 工作面＝摊在工作台上的一页纸：四周露出一圈机箱，圆角与落影把它抬起来。
-   只给容器加材质，纸面本身保持纯平（Monaco 与预览都在里面）。 */
-.main-area {
-  /* 纸栈：工作面是一张浮在桌面上的纸，只靠落影与桌面分开 */
-  margin: 0 8px 8px;
-  border-radius: 10px;
-  background: var(--bg);
-  box-shadow: var(--sheet-lift), var(--sheet-edge);
-  overflow: hidden;
 }
 
 /* 首页两个入口卡也是纸片，别让它们在白底上"消失" */
@@ -5123,22 +5370,8 @@ select.qi-input {
   border-top: 1px solid var(--seam);
 }
 
-/* 设置弹窗内页：分段控件是机身里的凹槽 + 抬起的一段 */
-.segmented {
-  background: color-mix(in srgb, var(--bg-active) 88%, #000);
-  box-shadow: var(--well-soft);
-}
-.segmented-item.active {
-  background: var(--key-top);
-  border: 1px solid var(--key-border);
-  box-shadow: var(--paper-lift);
-}
-.settings-input,
 .select-btn {
   border: 1px solid var(--key-border);
-  box-shadow: inset 0 1px 2px rgba(16, 20, 28, 0.12);
-}
-.select-btn {
   background: var(--key-top);
   box-shadow: 0 1px 1px rgba(16, 20, 28, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.5);
 }
@@ -5186,19 +5419,12 @@ select.qi-input {
     inset 0 0 0 1px rgba(16, 20, 28, 0.06);
 }
 
-/* 侧栏/面板的拖拽手柄只有 5~6px，手指够不着：用伪元素把命中区各加宽 3px，
-   视觉宽度不变（悬停高亮跟着伪元素一起触发）。 */
-.drag-handle::after,
-.panel-resizer::after {
+/* 侧栏拖拽手柄左右各扩展 3px 命中区，不加粗高亮。 */
+.drag-handle::after {
   content: "";
   position: absolute;
   z-index: 1;
-}
-.drag-handle::after {
   inset: 0 -3px;
-}
-.panel-resizer::after {
-  inset: -3px 0;
 }
 
 /* ============================================================
@@ -5415,6 +5641,7 @@ select.qi-input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  padding: 0;
   width: 24px;
   height: 24px;
   border: none;
@@ -5466,8 +5693,11 @@ select.qi-input {
   gap: 18px;
 }
 .ctx-submenu-arrow {
-  color: var(--fg-muted);
-  font-size: 11px;
+  color: var(--fg-secondary);
+}
+.ctx-item-submenu:hover .ctx-submenu-arrow,
+.ctx-item-submenu[aria-expanded="true"] .ctx-submenu-arrow {
+  color: var(--fg);
 }
 .ctx-menu.ctx-submenu {
   position: absolute;

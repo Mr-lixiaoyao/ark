@@ -158,7 +158,7 @@ CREATE TABLE settings (
 - **侧栏**：品牌头（折叠按钮）、导航（项目总览/文件浏览）、"项目"分区（紧凑行：图标 + 名称 + 分支/脏文件副标题，悬停显示访达/移除）、底部栏（设置 + 检查远程更新）；**⌘B 或按钮折叠**，折叠后左上角浮动按钮重开，折叠状态持久化；
 - **项目行徽标**：远程更新橙色圆点（脉动）、分支名、脏文件数、路径不存在红字；
 - **文件树**：遵循 .gitignore，git 状态着色（A/M/D/C），懒加载（展开目录才读一层）、文件名搜索（后端递归遍历）、右键菜单、全部折叠；
-- **设置弹窗**：外观（主题/默认折叠侧栏）、编辑器（字号/Tab 宽度/小地图/自动换行）、远程提醒间隔，全部存 settings 表；
+- **设置弹窗**：左侧切换外观、编辑器、远程更新和 AI 提交，右侧展示当前分类，修改即时生效。与新建和编辑主机共用 `Modal` 的标题栏和焦点管理。
 - **主题**：浅色（冷白纸面 + 冷灰侧栏 + 发丝边框）/ 深色（One Dark 系冷蓝灰：编辑器 #282c34、侧栏 #21252b）/ 跟随系统，全部由 styles.css 的 CSS 变量驱动；编辑器语法色在同色系的 `src/monaco-theme.ts` 里定义，改配色时两处一起改。
 
 ---
@@ -182,6 +182,8 @@ CREATE TABLE settings (
 | `hot_exit_save` | `drafts, consumed?` | `()` | 退出时按文件路径合并草稿；启动恢复仅移除与 consumed 完全一致的记录 |
 | `append_git_ignore` | `root, file` | `bool` | 检查重复后仅追加至 .gitignore，返回是否新增规则 |
 | `watch_project` | `path: string` | `()` | 按窗口切换 notify 监听，窗口销毁时释放 |
+| `ssh_config_preview` | – | `string[]` | 用户主动预览 OpenSSH 配置中尚未导入的具体 Host 别名 |
+| `ssh_import_config` | `selected: string[]` | `number` | 重新核对所选别名，事务内去重并添加到主机库，返回新增数量 |
 | `git_status_cmd` | `path` | `GitStatus` | 分支/上游/领先落后/变更文件列表（部分暂存时 kind 表示暂存侧，worktree_kind 表示工作区侧） |
 | `git_file_at_head_cmd` | `path, file` | `string?` | HEAD 中的文件内容（diff 原始侧；新文件 null） |
 | `git_diff_file_cmd` | `file`（文件绝对路径） | `GitGutterLine[]` | 编辑器左侧 git 改动标记的行区间；仓库由文件自己 discover，`context_lines(0)` |

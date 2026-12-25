@@ -15,6 +15,7 @@ mod secrets;
 mod settings;
 mod sftp;
 mod ssh;
+mod ssh_config;
 mod storage;
 mod terminal;
 mod watcher;
@@ -392,6 +393,8 @@ pub fn run() {
             ssh::ssh_host_touch,
             ssh::ssh_resolve,
             ssh::ssh_import_windterm,
+            ssh_config::ssh_config_preview,
+            ssh_config::ssh_import_config,
             connections::ssh_wait_online,
             connections::sftp_hold,
             connections::sftp_release,

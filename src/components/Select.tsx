@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useT } from "../i18n";
 import { CheckIcon } from "./Chevron";
 
@@ -75,6 +75,7 @@ export function Select({ value, options, onChange, disabled, placeholder, classN
   const t = useT();
   const [open, setOpen] = useState(false);
   const [direction, setDirection] = useState<"down" | "up">("down");
+  const [maxHeight, setMaxHeight] = useState(POPUP_MAX_HEIGHT);
   // 键盘高亮项：打开时对准当前值，↑/↓ 移动，回车选中。鼠标走 hover 不变
   const [activeIndex, setActiveIndex] = useState(0);
   const ref = useRef<HTMLDivElement>(null);
@@ -90,16 +91,18 @@ export function Select({ value, options, onChange, disabled, placeholder, classN
   }, [open]);
 
   // 展开时按可用空间定方向；容器滚动/窗口缩放后重算，避免弹层一直被裁着不动
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     const update = () => {
-      if (placement !== "auto") {
-        setDirection(placement);
-        return;
-      }
       const el = ref.current;
       if (!el) return;
-      setDirection(pickDirection(el.getBoundingClientRect(), clipBounds(el), options.length));
+      const trigger = el.getBoundingClientRect();
+      const clip = clipBounds(el);
+      const side = placement === "auto" ? pickDirection(trigger, clip, options.length) : placement;
+      setDirection(side);
+      // 两侧都容不下整份列表时，让列表内部滚动，避免首尾选项被裁掉。
+      const space = side === "up" ? trigger.top - clip.top : clip.bottom - trigger.bottom;
+      setMaxHeight(Math.max(0, Math.min(POPUP_MAX_HEIGHT, Math.floor(space) - POPUP_GAP)));
     };
     update();
     window.addEventListener("resize", update);
@@ -109,6 +112,17 @@ export function Select({ value, options, onChange, disabled, placeholder, classN
       window.removeEventListener("scroll", update, true);
     };
   }, [open, placement, options.length]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const item = ref.current?.querySelector<HTMLElement>(".keyboard-active");
+    const list = item?.parentElement;
+    if (!list || !item) return;
+    if (item.offsetTop < list.scrollTop) list.scrollTop = item.offsetTop;
+    else if (item.offsetTop + item.offsetHeight > list.scrollTop + list.clientHeight) {
+      list.scrollTop = item.offsetTop + item.offsetHeight - list.clientHeight;
+    }
+  }, [open, activeIndex, maxHeight]);
 
   const current = options.find((o) => o.value === value);
   const currentLabel = typeof current?.label === "string" ? current.label : undefined;
@@ -179,6 +193,7 @@ export function Select({ value, options, onChange, disabled, placeholder, classN
       {open && (
         <div
           className={`select-popup ${direction === "up" ? "up" : ""}`}
+          style={{ maxHeight }}
           id={listId}
           role="listbox"
           aria-label={currentLabel}

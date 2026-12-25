@@ -4,6 +4,25 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-25
+
+### 新增
+
+- 支持按需导入系统 SSH 配置。在主机列表空白处右键选择「导入」→「系统 SSH 配置…」，勾选要导入的主机。空列表可直接点击「导入系统 SSH 配置」。
+- 支持读取 `~/.ssh/config` 和常用 `Include` 路径，自动跳过已有别名和通配规则。Ark 只保存选中的别名，连接时仍由 OpenSSH 读取原配置。
+
+### 改进
+
+- 新建和编辑主机时，显示名与分组、地址与端口分别同行。私钥路径支持通过文件选择器填写，保存失败后保留输入并显示错误。
+- 设置按外观、编辑器、远程更新和 AI 提交分区，新增主题预览，支持用方向键切换分类。
+- 更新双帆图标，默认使用浅色版本。macOS 的 Dock 图标可跟随主题切换。
+- 调整侧栏、编辑器和底部面板的间距与对齐，拖动分隔线不再额外占用面板间距。
+
+### 修复
+
+- 修复小窗口下主机分组和模型下拉列表被裁切的问题，长模型名支持换行显示。
+- 编辑仅含 SSH 别名的主机时保留空用户名，避免覆盖系统 SSH 配置指定的用户。
+
 ## [0.2.2] - 2026-12-25
 
 本版包含自 v0.2.0 以来的更新。v0.2.1 未发布安装包，v0.2.2 修正了 Rust 1.101 下的构建检查问题。
@@ -69,5 +88,6 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 - release workflow 在 tag 上先跑 `npm run check`，校验 tag 与版本一致，再在 `macos-15-intel` runner 上构建 universal（Apple Silicon + Intel）`.app` + `.dmg` 并生成 draft release。
 - 无 Apple 证书时自动使用 ad-hoc 签名并标记 pre-release；配置证书后可走正式签名与公证。
 
+[0.2.3]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.2
 [0.2.0]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.0

@@ -65,11 +65,46 @@ describe("SettingsModal 主题图标开关", () => {
         </LangProvider>,
       ),
     );
-    const sw = host.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="应用图标跟随主题"]');
+    const sw = host.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Dock 图标跟随主题"]');
     expect(sw).not.toBeNull();
     expect(sw!.getAttribute("aria-checked")).toBe("true");
     await act(async () => sw!.click());
     expect(onChange).toHaveBeenCalledWith({ themeIcon: false });
     await act(async () => root.unmount());
   });
+});
+
+it("切换设置分区时只呈现当前页，键盘切换分区，Esc 优先收起下拉", async () => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const onChange = vi.fn();
+  const onClose = vi.fn();
+  await act(async () => root.render(
+    <LangProvider lang="zh">
+      <SettingsModal open settings={DEFAULT_SETTINGS} onClose={onClose} onChange={onChange} />
+    </LangProvider>,
+  ));
+  const tabs = host.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  expect(tabs).toHaveLength(4);
+  expect(host.querySelector('input[type="password"]')).toBeNull();
+  const key = (el: HTMLElement, key: string) => act(() => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  });
+  key(tabs[0], "ArrowDown");
+  expect(document.activeElement).toBe(tabs[1]);
+  expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+  act(() => host.querySelector<HTMLButtonElement>(".segmented-item")!.click());
+  expect(onChange).toHaveBeenCalledWith({ fontSize: 12 });
+  key(tabs[1], "ArrowDown");
+  const button = host.querySelector<HTMLButtonElement>(".select-btn")!;
+  act(() => button.click());
+  key(button, "Escape");
+  expect(host.querySelector('[role="listbox"]')).toBeNull();
+  expect(onClose).not.toHaveBeenCalled();
+  act(() => tabs[3].click());
+  expect(host.querySelector('input[type="password"]')).not.toBeNull();
+  key(tabs[3], "Escape");
+  expect(onClose).toHaveBeenCalledOnce();
+  act(() => root.unmount());
 });

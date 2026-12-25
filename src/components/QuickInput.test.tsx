@@ -61,6 +61,27 @@ describe("QuickInput 分组联想", () => {
 });
 
 describe("QuickInput 密码与勾选字段", () => {
+  it("多选默认全选，清空后禁止导入，支持只选部分和取消", () => {
+    const onResolve = vi.fn();
+    const config = { title: "导入", choices: ["web", "db"] };
+    act(() => {
+      root.render(<LangProvider lang="zh"><QuickInput config={config} onResolve={onResolve} /></LangProvider>);
+    });
+    const [all, web, db] = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    const submit = container.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    expect(all.checked && web.checked && db.checked).toBe(true);
+    act(() => submit.click());
+    expect(onResolve).toHaveBeenLastCalledWith(["web", "db"]);
+    act(() => all.click());
+    expect(submit.disabled).toBe(true);
+    act(() => db.click());
+    expect(all.indeterminate).toBe(true);
+    expect(container.textContent).toContain("已选 1 / 2");
+    act(() => submit.click());
+    expect(onResolve).toHaveBeenLastCalledWith(["db"]);
+    act(() => { db.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(onResolve).toHaveBeenLastCalledWith(null);
+  });
   it("密码字段不明文显示，勾选结果以 1/空串提交", () => {
     const onResolve = vi.fn();
     const config: AskConfig = {

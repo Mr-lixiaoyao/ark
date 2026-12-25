@@ -6,7 +6,7 @@ export const hotExitSave = (drafts: HotExitDraft[], consumed?: HotExitDraft[]) =
   invoke<void>("hot_exit_save", { drafts, consumed });
 export const hotExitLoad = () => invoke<HotExitDraft[]>("hot_exit_load");
 export const hotExitClear = () => invoke<void>("hot_exit_clear");
-/** 按当前生效主题切换 macOS Dock 图标（深色「折光帆」/ 浅色「浅色纸帆」） */
+/** 按当前生效主题切换 macOS Dock 图标（深底白帆 / 浅底深帆） */
 export const setAppIcon = (theme: "light" | "dark" | null) => invoke<void>("set_app_icon", { theme });
 
 export interface GitInfo {
@@ -429,6 +429,8 @@ export const sshHostsReorder = (ids: number[]) => invoke<void>("ssh_hosts_reorde
 export const sshHostTouch = (id: number) => invoke<void>("ssh_host_touch", { id });
 export const sshResolve = (host: SshHostInput) => invoke<SshResolved>("ssh_resolve", { host });
 export const sshImportWindterm = () => invoke<WindtermImportSummary>("ssh_import_windterm");
+export const sshConfigPreview = () => invoke<string[]>("ssh_config_preview");
+export const sshImportConfig = (selected: string[]) => invoke<number>("ssh_import_config", { selected });
 
 // 新开一个走系统 ssh 的终端会话；rows/cols 是初始 PTY 尺寸
 export const terminalOpenSsh = (hostId: number, rows?: number, cols?: number) =>

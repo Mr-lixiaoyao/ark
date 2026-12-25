@@ -51,6 +51,8 @@ import {
   sshHostsList,
   sshHostsReorder,
   sshImportWindterm,
+  sshConfigPreview,
+  sshImportConfig,
   sshHostTouch,
   terminalInput,
   touchProject,
@@ -108,7 +110,7 @@ import { remoteBaseName, remoteJoin, remoteParent, remoteTabId } from "./remote-
 import { remoteCdCommand, remoteEmitCwdCommand, resolveCdPath } from "./terminal-cwd";
 import { clampRemotePaneWidth, clampRemoteTransferHeight, remotePaneHasRoom } from "./remote-layout";
 import { resolveDropUploadTarget, type DropUploadTarget } from "./drop-upload-target";
-import { joinSshTarget, splitSshTarget } from "./ssh-target";
+import { HostModal } from "./components/HostModal";
 import { QuickInput, type AskConfig, type AskFn } from "./components/QuickInput";
 import { SearchPane } from "./components/SearchPane";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
@@ -517,65 +519,35 @@ export default function App() {
     void refreshHosts();
   }, [refreshHosts]);
 
-  /// 新建/编辑主机都复用 QuickInput 的多字段表单；端口留空 = 交给 ~/.ssh/config。
-  const openHostForm = useCallback(
-    async (host?: SshHost) => {
-      const groupOptions = [...new Set(hosts.map((h) => h.group_name?.trim() ?? "").filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh"));
-      const targetParts = splitSshTarget(host?.target ?? "");
-      const vals = await ask({
-        title: host ? tr("hosts.editTitle") : tr("hosts.addTitle"),
-        subtitle: host ? tr("hosts.formSubtitleEdit") : tr("hosts.formSubtitleNew"),
-        okText: tr("hosts.save"),
-        fields: [
-          { label: tr("hosts.fieldLabel"), initial: host?.label ?? "" },
-          { label: tr("hosts.fieldHost"), initial: targetParts.host, placeholder: tr("hosts.hostPlaceholder") },
-          {
-            label: tr("hosts.fieldPort"),
-            initial: host?.port?.toString() ?? "",
-            placeholder: tr("hosts.portPlaceholder"),
-          },
-          { label: tr("hosts.fieldUser"), initial: targetParts.user, placeholder: tr("hosts.userPlaceholder") },
-          {
-            label: tr("hosts.fieldIdentity"),
-            initial: host?.identity_file ?? "",
-            placeholder: tr("hosts.identityPlaceholder"),
-          },
-          { label: tr("hosts.fieldGroup"), initial: host?.group_name ?? "", suggestions: groupOptions },
-        ],
-      });
-      if (!vals) return;
-      const [label, hostname, portText, user, identity, group] = vals.map((v) => v.trim());
-      if (user && /[\s@]/.test(user)) {
-        showError(tr("hosts.invalidUser"));
-        return;
-      }
-      if (!hostname || /[\s@]/.test(hostname)) {
-        showError(tr("hosts.invalidHost"));
-        return;
-      }
-      const target = joinSshTarget(user, hostname);
-      const port = portText ? Number(portText) : null;
-      if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
-        showError(tr("hosts.invalidPort"));
-        return;
-      }
-      try {
-        const saved = await sshHostSave({
-          id: host?.id ?? null,
-          label,
-          target,
-          port,
-          identity_file: identity || null,
-          group_name: group || null,
-        });
+  const [hostForm, setHostForm] = useState<{ host: SshHost | null; groups: string[] } | null>(null);
+  const openHostForm = (host: SshHost | null) => {
+    const names = hosts.map((h) => h.group_name?.trim() ?? "").filter(Boolean);
+    setHostForm({ host, groups: [...new Set(names)].sort((a, b) => a.localeCompare(b, "zh")) });
+  };
+
+  const handleImportConfig = useCallback(async () => {
+    try {
+      const choices = await sshConfigPreview();
+      if (!choices.length) {
         await refreshHosts();
-        showToast(tr(host ? "hosts.saved" : "hosts.added", { label: saved.label }), "success");
-      } catch (e) {
-        showError(String(e));
+        showToast(tr("hosts.configExists"), "info");
+        return;
       }
-    },
-    [ask, tr, refreshHosts, showError, showToast, hosts],
-  );
+      const selected = await ask({
+        title: tr("hosts.configTitle"),
+        subtitle: tr("hosts.configHint"),
+        choices,
+        okText: tr("hosts.menuImport"),
+      });
+      if (!selected?.length) return;
+      const n = await sshImportConfig(selected);
+      void logAdd("info", "ssh", tr("hosts.configDone", { n }));
+      await refreshHosts();
+      showToast(n ? tr("hosts.configDone", { n }) : tr("hosts.configExists"), n ? "success" : "info");
+    } catch (e) {
+      showError(tr(String(e)));
+    }
+  }, [ask, refreshHosts, showError, showToast, tr]);
 
   const handleImportWindterm = useCallback(async () => {
     showToast(tr("hosts.importing"), "info", 2500);
@@ -1780,7 +1752,7 @@ export default function App() {
   }, [settings.theme]);
 
   // Dock 图标跟随当前生效主题（「跟随系统」时系统明暗一变就跟着变）：
-  // 深色「折光帆」/ 浅色「浅色纸帆」；设置里的「应用图标跟随主题」可关掉（→ 恢复默认图标）。
+  // 深底白帆 / 浅底深帆；设置里的「Dock 图标跟随主题」可关掉（→ 恢复默认图标）。
   // 等 sessionReady 再调：否则已保存的 false 还没读回来，会先按默认 true 闪一下浅色图标。
   useEffect(() => {
     if (!sessionReady) return;
@@ -2976,11 +2948,13 @@ export default function App() {
     if (!panelResizing) return;
     window.addEventListener("mousemove", movePanelResize);
     window.addEventListener("mouseup", endPanelResize);
+    window.addEventListener("blur", endPanelResize);
     document.body.style.userSelect = "none";
     document.body.style.cursor = "row-resize";
     return () => {
       window.removeEventListener("mousemove", movePanelResize);
       window.removeEventListener("mouseup", endPanelResize);
+      window.removeEventListener("blur", endPanelResize);
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
     };
@@ -3071,9 +3045,9 @@ export default function App() {
               loaded={hostsLoaded}
               terminalCounts={hostTerminalCounts}
               onConnect={handleConnectHost}
-              onAdd={() => void openHostForm()}
-              onImport={() => void handleImportWindterm()}
-              onEdit={(host) => void openHostForm(host)}
+              onAdd={() => openHostForm(null)}
+              onImport={(source) => void (source === "config" ? handleImportConfig() : handleImportWindterm())}
+              onEdit={openHostForm}
               onDelete={(host) => void handleDeleteHost(host)}
               onReorderHosts={handleReorderHosts}
             />
@@ -3187,13 +3161,16 @@ export default function App() {
               </Suspense>
             )}
           </div>
+          <span
+            className={`panel-resizer ${panelCollapsed ? "collapsed" : ""}`}
+            onMouseDown={startPanelResize}
+            data-dragging={panelResizing || undefined}
+          />
           <div
             ref={panelWrapRef}
             className={`bottom-panel ${panelCollapsed ? "collapsed" : ""} ${panelResizing ? "dragging" : ""}`}
             style={{ height: settings.panelHeight }}
           >
-            {/* 顶部拖拽手柄：向上拉高/向下收矮底部面板 */}
-            <span className="panel-resizer" onMouseDown={startPanelResize} data-dragging={panelResizing || undefined} />
             <div className="panel-bar">
               <div className="panel-tabs">
                 <button
@@ -3485,6 +3462,18 @@ export default function App() {
         onToast={showToast}
         onGitChanged={handleBranchSwitched}
       />
+      {hostForm && (
+        <HostModal
+          host={hostForm.host}
+          groups={hostForm.groups}
+          onClose={() => setHostForm(null)}
+          onSave={async (input) => {
+            const saved = await sshHostSave(input);
+            await refreshHosts();
+            showToast(tr(hostForm.host ? "hosts.saved" : "hosts.added", { label: saved.label }), "success");
+          }}
+        />
+      )}
       <SettingsModal
         open={settingsOpen}
         settings={settings}

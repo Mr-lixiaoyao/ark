@@ -147,6 +147,11 @@ describe("Select popup placement", () => {
       expect(popup).not.toBeNull();
       // 被 modal-body 这类容器裁掉正是「获取模型后列表显示不全」的表现
       expect(popup!.classList.contains("up")).toBe(true);
+
+      rects.set(scroller!, makeRect(280, 400));
+      await act(async () => { window.dispatchEvent(new Event("resize")); });
+      expect(popup!.style.maxHeight).toBe("71px");
+      await act(async () => root.unmount());
     } finally {
       Element.prototype.getBoundingClientRect = original;
     }

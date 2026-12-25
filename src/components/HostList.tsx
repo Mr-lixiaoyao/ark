@@ -23,7 +23,7 @@ interface Props {
   terminalCounts: Record<number, number>;
   onConnect: (host: SshHost) => void;
   onAdd: () => void;
-  onImport: () => void;
+  onImport: (source: "config" | "windterm") => void;
   onEdit: (host: SshHost) => void;
   onDelete: (host: SshHost) => void;
   /** 同一分组的主机 id 新顺序（0..n） */
@@ -45,6 +45,8 @@ type DragSession = {
 };
 
 type DropHint = { kind: "group" | "host"; key: string; after: boolean };
+
+type HostMenu = { x: number; y: number; submenu?: boolean };
 
 function readGroupOrder(): string[] {
   try {
@@ -82,7 +84,7 @@ const HostIcon = () => (
 );
 
 const PlusIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" {...stroke} aria-hidden="true">
+  <svg width="16" height="16" viewBox="0 0 16 16" {...stroke} aria-hidden="true">
     <path d="M8 3v10M3 8h10" />
   </svg>
 );
@@ -121,7 +123,7 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
     loaded ? new Set(allHostGroupKeys(hosts)) : new Set(),
   );
   const collapsedInitRef = useRef(loaded && hosts.length > 0);
-  const [menu, setMenu] = useState<{ x: number; y: number; submenu?: boolean } | null>(null);
+  const [menu, setMenu] = useState<HostMenu | null>(null);
 
   // 首次载入主机后默认把所有命名分组收起；用户手动展开/收起后不再被数据刷新重置。
   useEffect(() => {
@@ -142,7 +144,6 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
     });
   }, [hosts, loaded]);
 
-  // 右键空白菜单：点外面 / Esc / resize 关闭（与远程文件右键菜单同规矩）
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
@@ -151,10 +152,12 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
     };
     window.addEventListener("mousedown", close);
     window.addEventListener("resize", close);
+    window.addEventListener("blur", close);
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("mousedown", close);
       window.removeEventListener("resize", close);
+      window.removeEventListener("blur", close);
       window.removeEventListener("keydown", onKey);
     };
   }, [menu]);
@@ -400,6 +403,39 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
     );
   };
 
+  const importMenu = menu?.submenu && (
+    <div
+      className="ctx-menu ctx-submenu"
+      role="menu"
+      aria-label={t("hosts.importHosts")}
+      onMouseDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+        e.preventDefault();
+        const items = [...e.currentTarget.querySelectorAll("button")];
+        const index = items.indexOf(e.target as HTMLButtonElement);
+        items[(index + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
+      }}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className="ctx-item"
+        onClick={() => { setMenu(null); onImport("config"); }}
+      >
+        {t("hosts.menuImportConfig")}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="ctx-item"
+        onClick={() => { setMenu(null); onImport("windterm"); }}
+      >
+        {t("hosts.menuImportWindterm")}
+      </button>
+    </div>
+  );
+
   return (
     <div className="host-pane">
       <div className="host-pane-head">
@@ -435,6 +471,9 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
             <button type="button" className="hosts-empty-btn" onClick={onAdd}>
               {t("hosts.add")}
             </button>
+            <button type="button" className="hosts-empty-btn" onClick={() => onImport("config")}>
+              {t("hosts.configTitle")}
+            </button>
           </div>
         ) : visibleCount === 0 ? (
           <div className="hosts-empty">{t("hosts.noMatch")}</div>
@@ -450,7 +489,7 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
           className="ctx-menu host-blank-menu"
           role="menu"
           style={{
-            left: Math.max(8, Math.min(menu.x, window.innerWidth - 210)),
+            left: Math.max(8, Math.min(menu.x, window.innerWidth - 380)),
             top: Math.max(8, Math.min(menu.y, window.innerHeight - 180)),
           }}
           onMouseDown={(e) => e.stopPropagation()}
@@ -460,7 +499,7 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
           </button>
           <div
             className="ctx-submenu-wrap"
-            onMouseEnter={() => setMenu((prev) => (prev && !prev.submenu ? { ...prev, submenu: true } : prev))}
+            onMouseEnter={() => { if (!menu.submenu) setMenu({ ...menu, submenu: true }); }}
           >
             <button
               type="button"
@@ -468,23 +507,12 @@ export function HostList({ hosts, loaded, terminalCounts, onConnect, onAdd, onIm
               aria-haspopup="menu"
               aria-expanded={!!menu.submenu}
               className="ctx-item ctx-item-submenu"
-              onClick={() => setMenu((prev) => (prev ? { ...prev, submenu: !prev.submenu } : prev))}
+              onClick={() => setMenu({ ...menu, submenu: true })}
             >
               <span>{t("hosts.menuImport")}</span>
-              <span className="ctx-submenu-arrow" aria-hidden="true">▸</span>
+              <Chevron size={16} className="ctx-submenu-arrow" />
             </button>
-            {menu.submenu && (
-              <div className="ctx-menu ctx-submenu" role="menu" onMouseDown={(e) => e.stopPropagation()}>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="ctx-item"
-                  onClick={() => { setMenu(null); onImport(); }}
-                >
-                  {t("hosts.menuImportWindterm")}
-                </button>
-              </div>
-            )}
+            {importMenu}
           </div>
         </div>
       )}

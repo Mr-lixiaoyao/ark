@@ -203,21 +203,44 @@ describe("HostList 嵌套分组", () => {
   });
 });
 
+describe("HostList 标题栏", () => {
+  it("只保留新建主机的加号按钮", () => {
+    const { onAdd, onImport } = render();
+    const buttons = container.querySelectorAll<HTMLButtonElement>(".host-pane-head button");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].getAttribute("aria-label")).toBe("新建主机");
+    expect(buttons[0].textContent).toBe("");
+    expect(buttons[0].querySelector("svg")).not.toBeNull();
+    act(() => buttons[0].click());
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(onImport).not.toHaveBeenCalled();
+  });
+});
+
 describe("HostList 空白右键菜单", () => {
-  it("右键空白处弹出新建/导入菜单，导入是子菜单，选 WindTerm 才调用 onImport", () => {
+  it.each([["系统 SSH 配置…", "config"], ["WindTerm…", "windterm"]])("右键导入只调用所选来源 %s", (label, source) => {
     const { onImport } = render();
     const body = container.querySelector(".host-list-body")!;
     act(() => {
       body.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 20, clientY: 30 }));
     });
     const items = [...container.querySelectorAll<HTMLButtonElement>(".host-blank-menu .ctx-item")];
-    expect(items.map((b) => b.textContent)).toEqual(["新建主机", "导入▸"]);
+    expect(items.map((b) => b.textContent)).toEqual(["新建主机", "导入"]);
+    expect(items[1].querySelector("svg.ctx-submenu-arrow")).not.toBeNull();
     act(() => items[1].click());
     const submenu = container.querySelector(".ctx-submenu")!;
-    expect(submenu.textContent).toContain("WindTerm…");
-    act(() => (submenu.querySelector(".ctx-item") as HTMLButtonElement).click());
+    expect(onImport).not.toHaveBeenCalled();
+    const button = [...submenu.querySelectorAll<HTMLButtonElement>(".ctx-item")].find((b) => b.textContent === label)!;
+    act(() => button.click());
     expect(onImport).toHaveBeenCalledTimes(1);
+    expect(onImport).toHaveBeenCalledWith(source);
     expect(container.querySelector(".host-blank-menu")).toBeNull();
+  });
+  it("空主机库可直接打开系统 SSH 配置导入", () => {
+    const { onImport } = render({ hosts: [] });
+    const button = [...container.querySelectorAll<HTMLButtonElement>(".hosts-empty-btn")].find((b) => b.textContent === "导入系统 SSH 配置")!;
+    act(() => button.click());
+    expect(onImport).toHaveBeenCalledWith("config");
   });
   it("在主机行上右键不会弹出空白菜单", () => {
     render();
