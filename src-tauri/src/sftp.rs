@@ -493,7 +493,7 @@ async fn download_transfer(
         let total = meta.len().unwrap_or(0);
         let reader: TokioCompatFile = sftp.open(remote_path).await.map_err(plain_error)?.into();
         // TokioCompatFile 内部有 !Unpin 的取消 future，必须钉住后才能 AsyncRead
-        let mut reader = Box::pin(reader);
+        let mut reader = std::pin::pin!(reader);
         let mut local = tokio::fs::File::create(&temp_local)
             .await
             .map_err(|e| format!("无法创建本地文件：{e}"))?;

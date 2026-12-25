@@ -82,7 +82,9 @@ mod tests {
     fn check_frame(image: &IconImage, size: u32, inset: u32) {
         assert_eq!((image.width(), image.height()), (size, size));
         let mut bounds = [size, size, 0, 0];
-        for (i, pixel) in image.rgba_data().chunks_exact(4).enumerate() {
+        let (pixels, remainder) = image.rgba_data().as_chunks::<4>();
+        assert!(remainder.is_empty());
+        for (i, pixel) in pixels.iter().enumerate() {
             if pixel[3] < 128 {
                 continue;
             }
