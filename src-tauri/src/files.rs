@@ -177,6 +177,13 @@ fn list_dir_with_status(
     status_map: &HashMap<String, String>,
 ) -> Result<Vec<TreeNode>, String> {
     let builder = tree_walker(dir, Some(1));
+    // git2 返回真实仓库根，但树必须保留用户打开的路径。每个目录只解析一次，
+    // 文件名保留原样，避免把已跟踪的符号链接误算成它指向的文件。
+    let repo_relative_dir = repo_root.filter(|_| !status_map.is_empty()).and_then(|root| {
+        let real_dir = dir.canonicalize().ok()?;
+        let real_root = root.canonicalize().ok()?;
+        real_dir.strip_prefix(real_root).ok().map(Path::to_path_buf)
+    });
 
     let mut nodes = Vec::new();
     for entry in builder.build() {
@@ -195,9 +202,9 @@ fn list_dir_with_status(
         let status = if is_dir {
             None
         } else {
-            repo_root
-                .and_then(|r| ep.strip_prefix(r).ok())
-                .and_then(|r| status_map.get(&r.to_string_lossy().into_owned()).cloned())
+            repo_relative_dir.as_ref().and_then(|prefix| {
+                status_map.get(prefix.join(rel).to_string_lossy().as_ref()).cloned()
+            })
         };
         nodes.push(TreeNode {
             name: name.into_owned(),
@@ -363,6 +370,7 @@ pub async fn list_dirs(paths: Vec<String>, force: Option<bool>) -> Result<Vec<Di
 
 #[tauri::command]
 pub async fn search_files(
+    window: tauri::WebviewWindow,
     path: String,
     query: String,
     limit: Option<usize>,
@@ -370,7 +378,7 @@ pub async fn search_files(
     generation: Option<u64>,
 ) -> Result<Vec<TreeNode>, String> {
     let cancellation = scope.zip(generation).map(|(scope, generation)| {
-        (grep_generation(&format!("{path}\0{scope}"), generation), generation)
+        (grep_generation(window.label(), &path, &scope, generation), generation)
     });
     tauri::async_runtime::spawn_blocking(move || {
         search_files_inner(&path, &query, limit.unwrap_or(200), cancellation)
@@ -389,21 +397,23 @@ const MATCH_PAD_CHARS: usize = 40;
 /// 同一搜索入口的新请求会使旧扫描尽快退出，避免连续输入时多个全仓扫描叠加。
 static GREP_GENERATIONS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
 
-/// 每个搜索入口最多保留这么多代令牌。令牌以「路径 + scope」为键，用户随手点几个
+/// 每个搜索入口最多保留这么多代令牌。令牌以「窗口 + 路径 + scope」为键，用户随手点几个
 /// 不同目录、不同输入框就会各占一条，而旧条目永远不会被回收——一次会话下来
 /// HashMap 只增不减（虽然量级不大，但这是个只写不读的泄漏）
 const MAX_GREP_GENERATIONS: usize = 64;
 
-fn grep_generation(scope: &str, generation: u64) -> Arc<AtomicU64> {
+fn grep_generation(window: &str, path: &str, scope: &str, generation: u64) -> Arc<AtomicU64> {
+    // 各窗口独立计数，同项目的并发查询不能相互取消。
+    let key = format!("{window}\0{path}\0{scope}");
     let mut all = GREP_GENERATIONS.get_or_init(Default::default).lock().unwrap();
-    if !all.contains_key(scope) && all.len() >= MAX_GREP_GENERATIONS {
+    if !all.contains_key(&key) && all.len() >= MAX_GREP_GENERATIONS {
         // 正在进行中的扫描各自持有 Arc 克隆，把映射条目删掉不会打断它（只是那条
         // 扫描失去取消通道，跑完自然结束）；之后同名 scope 再来会重新建令牌。
         // 与其为了保住取消能力让 HashMap 无限增长，不如在这个上限上直接清空
         all.clear();
     }
     let token = all
-        .entry(scope.to_string())
+        .entry(key)
         .or_insert_with(|| Arc::new(AtomicU64::new(generation)))
         .clone();
     token.store(generation, Ordering::Release);
@@ -588,26 +598,34 @@ fn grep_files_inner(
     Ok(out)
 }
 
-#[tauri::command]
-pub async fn grep_files(
-    path: String,
-    query: String,
-    limit: Option<usize>,
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GrepOptions {
     scope: Option<String>,
     generation: Option<u64>,
     max_matches_per_file: Option<usize>,
     complete: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn grep_files(
+    window: tauri::WebviewWindow,
+    path: String,
+    query: String,
+    limit: Option<usize>,
+    options: Option<GrepOptions>,
 ) -> Result<Vec<GrepMatch>, String> {
-    let cancellation = scope.zip(generation).map(|(scope, generation)| {
-        (grep_generation(&format!("{path}\0{scope}"), generation), generation)
+    let options = options.unwrap_or_default();
+    let cancellation = options.scope.zip(options.generation).map(|(scope, generation)| {
+        (grep_generation(window.label(), &path, &scope, generation), generation)
     });
     tauri::async_runtime::spawn_blocking(move || {
         grep_files_inner(
             &path,
             &query,
             limit.unwrap_or(500),
-            max_matches_per_file.unwrap_or(usize::MAX).max(1),
-            complete.unwrap_or(false),
+            options.max_matches_per_file.unwrap_or(usize::MAX).max(1),
+            options.complete.unwrap_or(false),
             cancellation,
         )
     })
@@ -806,40 +824,49 @@ pub fn allow_asset_file(app: AppHandle, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn read_file(path: String) -> Result<FileContent, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件：{e}"))?;
-        if !meta.is_file() {
-            return Err("不是文件".to_string());
+pub async fn read_file(path: String, allow_missing: Option<bool>) -> Result<FileContent, String> {
+    tauri::async_runtime::spawn_blocking(move || read_text_file(&path, allow_missing.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn read_text_file(path: &str, allow_missing: bool) -> Result<FileContent, String> {
+    // 只有工作区 diff 允许把删除表示为空右侧，其余读取错误仍需提示。
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FileContent { binary: false, content: String::new(), stamp: String::new() });
         }
-        if meta.len() > MAX_PREVIEW_BYTES {
-            return Err(format!(
-                "文件过大（{} MB），编辑器最多打开 {} MB 的文件",
-                meta.len() / 1024 / 1024,
-                MAX_PREVIEW_BYTES / 1024 / 1024
-            ));
-        }
-        // 戳取「读之前」的 metadata：万一读的瞬间文件又被外部改写，戳会偏旧，
-        // 前端下次巡检再重读一遍（内容相同则无操作），比取读之后的戳"漏掉改动"安全
-        let stamp = disk_stamp(&meta);
-        let bytes = std::fs::read(&path).map_err(|e| format!("无法读取文件：{e}"))?;
-        // 前 8 KB 含 NUL 字节视为二进制
-        if bytes.iter().take(8192).any(|&b| b == 0) {
-            return Ok(FileContent {
-                binary: true,
-                content: String::new(),
-                stamp,
-            });
-        }
-        Ok(FileContent {
-            binary: false,
-            // 替换字符写回后无法还原原字节，编辑入口必须拒绝有损解码。
-            content: decode_text(bytes)?,
+        Err(e) => return Err(format!("无法读取文件：{e}")),
+    };
+    if !meta.is_file() {
+        return Err("不是文件".to_string());
+    }
+    if meta.len() > MAX_PREVIEW_BYTES {
+        return Err(format!(
+            "文件过大（{} MB），编辑器最多打开 {} MB 的文件",
+            meta.len() / 1024 / 1024,
+            MAX_PREVIEW_BYTES / 1024 / 1024
+        ));
+    }
+    // 戳取「读之前」的 metadata：万一读的瞬间文件又被外部改写，戳会偏旧，
+    // 前端下次巡检再重读一遍（内容相同则无操作），比取读之后的戳"漏掉改动"安全
+    let stamp = disk_stamp(&meta);
+    let bytes = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
+    // 前 8 KB 含 NUL 字节视为二进制
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return Ok(FileContent {
+            binary: true,
+            content: String::new(),
             stamp,
-        })
+        });
+    }
+    Ok(FileContent {
+        binary: false,
+        // 替换字符写回后无法还原原字节，编辑入口必须拒绝有损解码。
+        content: decode_text(bytes)?,
+        stamp,
     })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
@@ -997,10 +1024,14 @@ pub async fn create_file(parent: String, name: String) -> Result<(), String> {
             return Err("文件名不合法".to_string());
         }
         let path = Path::new(&parent).join(&name);
-        if path.exists() {
-            return Err("同名文件已存在".to_string());
-        }
-        std::fs::write(&path, "").map_err(|e| format!("创建失败：{e}"))
+        // 另一个窗口可能刚创建同名文件，不能在检查存在性后用 write 截断它。
+        std::fs::File::create_new(&path).map(|_| ()).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "同名文件已存在".to_string()
+            } else {
+                format!("创建失败：{e}")
+            }
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1023,26 +1054,32 @@ pub async fn create_dir(parent: String, name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn rename_path(path: String, new_name: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+pub async fn rename_path(window: tauri::WebviewWindow, path: String, new_name: String) -> Result<(), String> {
+    let (from, to) = tauri::async_runtime::spawn_blocking(move || {
         if !valid_name(&new_name) {
             return Err("文件名不合法".to_string());
         }
         let p = Path::new(&path);
         let parent = p.parent().ok_or_else(|| "无法解析路径".to_string())?;
         let target = parent.join(&new_name);
-        if target.exists() {
-            return Err("同名文件已存在".to_string());
-        }
-        std::fs::rename(p, &target).map_err(|e| format!("重命名失败：{e}"))
+        crate::clipboard::rename_exclusive(p, &target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "同名文件已存在".to_string()
+            } else {
+                format!("重命名失败：{e}")
+            }
+        })?;
+        Ok((path, target.to_string_lossy().into_owned()))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    crate::clipboard::emit_moved(&window, std::iter::once((from.as_str(), to.as_str())));
+    Ok(())
 }
 
 #[tauri::command]
 /// 删除：移入用户废纸篓（~/.Trash，Finder 可见），返回废纸篓内实际路径
-/// （供前端 ⌘Z 撤销时移回原位置）。同名冲突时追加纳秒时间戳。
+/// （供前端 ⌘Z 撤销时移回原位置）。同名冲突时由后端追加序号。
 pub async fn delete_path(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let home = std::env::var_os("HOME").ok_or("无法定位用户主目录")?;
@@ -1067,74 +1104,58 @@ pub async fn restore_path(trash_path: String, original_path: String) -> Result<S
 
 /// 把 path 移入指定废纸篓目录，返回废纸篓内的目标路径
 fn move_into_trash(trash: &Path, p: &Path) -> Result<PathBuf, String> {
-    if !p.exists() {
-        return Err(format!("路径不存在：{}", p.display()));
-    }
     std::fs::create_dir_all(trash).map_err(|e| format!("无法访问废纸篓：{e}"))?;
-    let name = p
-        .file_name()
-        .ok_or("无效路径")?
-        .to_string_lossy()
-        .into_owned();
-    let mut target = trash.join(&name);
-    if target.exists() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        target = trash.join(format!("{name}.{ts}"));
-    }
-    // 同卷 rename 瞬时完成；跨卷（外接盘项目）回退为复制后删除
-    if std::fs::rename(p, &target).is_err() {
-        crate::clipboard::copy_recursive(p, &target).map_err(|e| format!("移入废纸篓失败：{e}"))?;
-        let removed = if p.is_dir() {
-            std::fs::remove_dir_all(p)
-        } else {
-            std::fs::remove_file(p)
-        };
-        removed.map_err(|e| format!("移入废纸篓失败：{e}"))?;
-    }
-    Ok(target)
+    let name = p.file_name().ok_or("无效路径")?;
+    crate::clipboard::move_unique(p, &trash.join(name)).map_err(|e| format!("移入废纸篓失败：{e}"))
 }
 
-/// 把废纸篓中的 src 移回 original（父目录缺失自动重建，占用时追加序号）
 fn restore_from_trash(src: &Path, orig: &Path) -> Result<PathBuf, String> {
-    if !src.exists() {
+    if std::fs::symlink_metadata(src).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Err("废纸篓中已找不到该项（可能已被清空）".to_string());
     }
     let parent = orig.parent().ok_or("无效的原始路径")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("无法重建原目录：{e}"))?;
-    // 原位置被占用 → "name 2.ext"
-    let name = orig
-        .file_name()
-        .ok_or("无效的原始路径")?
-        .to_string_lossy()
-        .into_owned();
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !e.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name, String::new()),
-    };
-    let mut target = orig.to_path_buf();
-    let mut i = 2;
-    while target.exists() {
-        target = parent.join(format!("{stem} {i}{ext}"));
-        i += 1;
-    }
-    if std::fs::rename(src, &target).is_err() {
-        crate::clipboard::copy_recursive(src, &target).map_err(|e| format!("恢复失败：{e}"))?;
-        let removed = if src.is_dir() {
-            std::fs::remove_dir_all(src)
-        } else {
-            std::fs::remove_file(src)
-        };
-        removed.map_err(|e| format!("恢复失败：{e}"))?;
-    }
-    Ok(target)
+    crate::clipboard::move_unique(src, orig).map_err(|e| format!("恢复失败：{e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grep_options_match_frontend_keys() {
+        let options: GrepOptions = serde_json::from_value(serde_json::json!({
+            "scope": "search-pane", "generation": 9, "maxMatchesPerFile": 2, "complete": true
+        })).unwrap();
+        assert_eq!(options.scope.as_deref(), Some("search-pane"));
+        assert_eq!(options.generation, Some(9));
+        assert_eq!(options.max_matches_per_file, Some(2));
+        assert_eq!(options.complete, Some(true));
+    }
+
+    #[test]
+    fn search_cancellation_is_local_to_window_project_and_scope() {
+        let first = grep_generation("main", "/a", "search-pane", 1);
+        let other = grep_generation("main-2", "/a", "search-pane", 2);
+        let quick = grep_generation("main", "/a", "title-bar", 3);
+        let project = grep_generation("main", "/b", "search-pane", 4);
+        assert_eq!(first.load(Ordering::Acquire), 1);
+        grep_generation("main", "/a", "search-pane", 5);
+        assert_eq!(first.load(Ordering::Acquire), 5);
+        assert_eq!(other.load(Ordering::Acquire), 2);
+        assert_eq!(quick.load(Ordering::Acquire), 3);
+        assert_eq!(project.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn only_diff_can_read_a_missing_worktree_file_as_empty() {
+        let path = std::env::temp_dir().join(format!("ark-missing-diff-{}", std::process::id()));
+        let file = path.to_str().unwrap();
+        assert!(read_text_file(file, false).is_err());
+        let empty = read_text_file(file, true).unwrap();
+        assert!(!empty.binary && empty.content.is_empty() && empty.stamp.is_empty());
+        assert!(read_text_file(path.parent().unwrap().to_str().unwrap(), true).is_err());
+    }
 
     #[test]
     fn ignore_append_preserves_existing_data_and_rejects_invalid_text() {
@@ -1152,6 +1173,45 @@ mod tests {
         assert!(append_ignore_at(&p, "new").unwrap());
         assert_eq!(std::fs::read(&p).unwrap(), b"/new\n");
         std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn concurrent_trash_and_restore_keep_every_file() {
+        use std::fs;
+        let base = std::env::temp_dir().join(format!("ark-trash-race-{}", std::process::id()));
+        let trash = base.join("trash");
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        for name in names {
+            fs::create_dir_all(base.join(name)).unwrap();
+            fs::write(base.join(name).join("same.txt"), name).unwrap();
+        }
+        let start = std::sync::Barrier::new(names.len());
+        let removed = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for name in names {
+                let src = base.join(name).join("same.txt");
+                let (start, trash) = (&start, &trash);
+                jobs.push(scope.spawn(move || {
+                    start.wait();
+                    move_into_trash(trash, &src).unwrap()
+                }));
+            }
+            jobs.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), names.len());
+        let restore = base.join("restore/same.txt");
+        std::thread::scope(|scope| {
+            for (name, src) in names.into_iter().zip(removed) {
+                let (start, restore) = (&start, &restore);
+                scope.spawn(move || {
+                    start.wait();
+                    let actual = restore_from_trash(&src, restore).unwrap();
+                    assert_eq!(fs::read_to_string(&actual).unwrap(), name);
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(base.join("restore")).unwrap().count(), names.len());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1317,6 +1377,24 @@ mod tests {
         assert!(is_tree_excluded_name("._README.md", false));
         assert!(!is_tree_excluded_name(".env", false));
         assert!(!is_tree_excluded_name(".vscode", true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_status_keeps_user_paths_when_the_project_root_is_a_symlink() {
+        let base = std::env::temp_dir().join(format!("ark-tree-alias-{}", std::process::id()));
+        let root = base.join("repo");
+        let alias = base.join("alias");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join("src/new.txt"), "new").unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let nodes = list_dir_inner(&alias.join("src").to_string_lossy(), true).unwrap();
+        drop(repo);
+        std::fs::remove_dir_all(&base).unwrap();
+        let file = nodes.iter().find(|n| n.name == "new.txt").unwrap();
+        assert_eq!(file.path, alias.join("src/new.txt").to_string_lossy());
+        assert_eq!(file.status.as_deref(), Some("A"));
     }
 
     #[test]

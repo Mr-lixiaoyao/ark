@@ -21,6 +21,8 @@ export type Tab =
       name: string;
       path: string;
       content: string | null;
+      /** 同一路径关闭又重开，旧请求不能回填或关掉新标签。 */
+      loadingToken?: symbol;
       binary: boolean;
       dirty: boolean;
       /** 外部重载信号：每次自动/手动重载自增，FilePane 监听它 setValue 新内容 */
@@ -48,6 +50,8 @@ export type Tab =
       path: string;
       head: string;
       worktree: string;
+      /** 移动过程中产生的编辑必须跨过标签重挂载。 */
+      restoredDraft?: string;
       dirty: boolean;
       /** 非 undefined 时为提交历史 diff（只读）：head=父版本 worktree=提交版本 */
       rev?: string;
@@ -401,7 +405,7 @@ function DiffPane({
   onDiffDirtyChange: (tabId: string, dirty: boolean) => void;
   liveContents?: Map<string, string>;
 }) {
-  const [initial] = useState(() => cache.get(tab.tabId) ?? tab.worktree);
+  const [initial] = useState(() => tab.restoredDraft ?? cache.get(tab.tabId) ?? tab.worktree);
   // 提交历史 diff（tab.rev）：两侧均为历史版本，只读、无脏标记、无 ⌘S
   const isCommitDiff = tab.rev !== undefined;
   const refreshVersion = tab.refreshVersion ?? 0;

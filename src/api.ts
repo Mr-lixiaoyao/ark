@@ -258,10 +258,7 @@ export const grepFiles = (
   path,
   query,
   limit,
-  scope: options?.scope,
-  generation: options?.generation,
-  maxMatchesPerFile: options?.maxMatchesPerFile,
-  complete: options?.complete,
+  options,
 });
 /** 项目源文件索引（TS/JS worker + Java/Kotlin 类与方法导航） */
 export const indexSourceFiles = (path: string, limit?: number) =>
@@ -279,7 +276,7 @@ export const lspNotify = (root: string, language: string, method: string, params
 export const lspStop = (root: string) => invoke<void>("lsp_stop", { root });
 export const lspCleanupIdle = (maxIdleSecs?: number) =>
   invoke<number>("lsp_cleanup_idle", { maxIdleSecs: maxIdleSecs ?? null });
-export const readFile = (path: string) => invoke<FileContent>("read_file", { path });
+export const readFile = (path: string, allowMissing = false) => invoke<FileContent>("read_file", { path, allowMissing });
 /** 只 stat 不读内容：判断已打开标签的内容是否还是磁盘上的版本（廉价巡检） */
 export const fileStamp = (path: string) => invoke<FileStamp>("file_stamp", { path });
 /** 读取文件原始字节（docx/xlsx/pptx 预览用）：命令返回 tauri::ipc::Response，resolve 为 ArrayBuffer */
@@ -314,12 +311,17 @@ export const clipboardGetFiles = () =>
 /** 把文件/文件夹复制进目标目录（递归，重名自动加序号），返回实际创建路径 */
 export const copyInto = (parent: string, sources: string[]) =>
   invoke<string[]>("copy_into", { parent, sources });
-/** 移动文件/文件夹到目标目录（剪切粘贴；重名自动加序号），返回实际创建路径 */
+/** 部分成功时必须用源路径配对，避免把未移动的标签指向别的文件。 */
+export interface MoveResult {
+  from: string;
+  to: string | null;
+  error: string | null;
+}
 export const moveInto = (parent: string, sources: string[]) =>
-  invoke<string[]>("move_into", { parent, sources });
+  invoke<MoveResult[]>("move_into", { parent, sources });
 export const watchProject = (path: string) => invoke<void>("watch_project", { path });
 
-export const gitStatus = (path: string) => invoke<GitStatus>("git_status_cmd", { path });
+export const gitStatus = (path: string, force = true) => invoke<GitStatus>("git_status_cmd", { path, force });
 export const gitFileAtHead = (path: string, file: string) =>
   invoke<string | null>("git_file_at_head_cmd", { path, file });
 /** 文件相对 HEAD 的改动行区间（编辑器行内 git 标记）。传文件绝对路径：所属仓库由文件自己 discover */

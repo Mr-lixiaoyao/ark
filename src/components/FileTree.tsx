@@ -8,7 +8,6 @@ import {
   clipboardGetFiles,
   clipboardSetFiles,
   copyInto,
-  moveInto,
   pathType,
   type InternalClipboard,
   type TreeNode,
@@ -527,7 +526,7 @@ export const FileTree = memo(function FileTree({
    * paths === null → 整树刷新（切项目 / git 操作 / 手动刷新）；paths 为变更路径
    * → 增量刷新，只重读这些路径所在且已加载的目录。
    */
-  refresh: { seq: number; paths: string[] | null };
+  refresh: { seq: number; paths: string[] | null; force?: boolean };
   /** 菜单栏 ⌘V（菜单拦截后 keydown 收不到）→ 非编辑区时自增，触发文件粘贴 */
   pasteSignal: number;
   /** 菜单栏 ⌘A → 焦点在文件树时自增，全选当前可见节点 */
@@ -546,7 +545,7 @@ export const FileTree = memo(function FileTree({
   /** 刷新树；带 paths（刚创建的文件）时走增量刷新，不带则整树刷新 */
   onRefresh: (paths?: string[]) => void;
   /** 拖动落点：把 sources 搬进 dir（mode=copy 是按住 ⌥ 的复制） */
-  onMove: (sources: string[], dir: string, mode: DropMode) => void;
+  onMove: (sources: string[], dir: string, mode: DropMode) => Promise<string[]>;
   /** 「移动到…/复制到…」：由 App 弹系统目录选择器，选好后走同一条搬运路径 */
   onMoveTo: (sources: string[], mode: DropMode) => void;
   /** 行内新建：createFile/createDir + 刷新；失败时 reject（输入框保持打开） */
@@ -582,8 +581,27 @@ export const FileTree = memo(function FileTree({
   const [cutPaths, setCutPaths] = useState<Set<string>>(() => new Set());
   // ⇧ 范围选择的锚点（最近一次普通/⌘ 点击的节点）
   const anchorRef = useRef<string | null>(null);
-  // 整树刷新时自增：丢弃刷新前发出的过期响应
-  const seqRef = useRef(0);
+  // 不同批次可能只有部分目录重叠，按目录判新旧才能保住同批里其他目录的结果。
+  const pendingReads = useRef(new Map<string, symbol>());
+  const beginRead = useCallback((paths: string[]) => {
+    const pending = pendingReads.current;
+    const token = Symbol();
+    for (const path of paths) pending.set(path, token);
+    const current = (path: string) => pending.get(path) === token;
+    const finish = () => {
+      // 后来的静默重读也要接管首载提示，旧请求不能清掉新请求的提示。
+      const done = paths.filter(current);
+      if (!done.length) return;
+      for (const path of done) pending.delete(path);
+      setLoadingDirs((prev) => {
+        if (!prev.size || !done.some((path) => prev.has(path))) return prev;
+        const next = new Set(prev);
+        for (const path of done) next.delete(path);
+        return next;
+      });
+    };
+    return { current, finish };
+  }, []);
   // toggle/刷新回调用 ref 读取最新缓存：身份稳定（FileNode memo 生效），
   // 且不会因渲染闭包过期读到旧值
   const childrenMapRef = useRef(childrenMap);
@@ -604,16 +622,16 @@ export const FileTree = memo(function FileTree({
    */
   const loadDir = useCallback(
     async (path: string, force: boolean, silent = false) => {
-      const seq = seqRef.current;
+      const read = beginRead([path]);
       if (!silent) setLoadingDirs((prev) => new Set(prev).add(path));
       try {
         const nodes = await listDir(path, force);
-        if (seq !== seqRef.current) return; // 过期响应丢弃
+        if (!read.current(path)) return;
         // 经 mergeDirListing 写入：顺带清掉该目录下已消失的子目录缓存，
         // 避免目录被删后重建时命中旧缓存显示过期内容
         setChildrenMap((prev) => mergeDirListing(prev, path, nodes) ?? prev);
       } catch (e) {
-        if (seq !== seqRef.current) return;
+        if (!read.current(path)) return;
         if (path === projectPath) {
           onError(String(e));
         }
@@ -621,21 +639,32 @@ export const FileTree = memo(function FileTree({
         // 注意只写这一个键，不清空整棵树——项目根读取失败也不该让树整体消失
         setChildrenMap((prev) => new Map(prev).set(path, []));
       } finally {
-        if (seq === seqRef.current) {
-          setLoadingDirs((prev) => {
-            // silent 重读（含 reveal 的巡检）从头到尾没往集合里加过这个 path，
-            // 无条件 new Set 会平白换掉引用，让 FileNode 的 memo 全部失效、
-            // 每次点文件都整树重渲染一遍（内容不变、只换来一次无谓 reconcile）
-            if (!prev.has(path)) return prev;
-            const next = new Set(prev);
-            next.delete(path);
-            return next;
-          });
-        }
+        read.finish();
       }
     },
-    [projectPath, onError],
+    [beginRead, projectPath, onError],
   );
+
+  const loadBatch = useCallback(async (targets: string[], force = false) => {
+    if (!targets.length) return;
+    const read = beginRead(targets);
+    try {
+      const listings = force ? await listDirs(targets, true) : await listDirs(targets);
+      const fresh = listings.filter(({ path }) => read.current(path));
+      if (fresh.length) setChildrenMap((prev) => applyDirListings(projectPath, prev, fresh).map);
+    } catch (e) {
+      // 旧批次失败时也不能再为已更新的目录发起兜底请求。只有根目录允许强刷一次。
+      if (force && read.current(projectPath)) {
+        void loadDir(projectPath, true, true);
+        onError(String(e));
+      }
+      for (const path of targets) {
+        if (read.current(path) && !childrenMapRef.current.has(path)) void loadDir(path, false, true);
+      }
+    } finally {
+      read.finish();
+    }
+  }, [beginRead, projectPath, loadDir, onError]);
 
   // 挂载时加载根目录。
   // force=false：挂载只是"想看看现在长什么样"，没必要让每个目录都跳过 status 缓存。
@@ -650,19 +679,9 @@ export const FileTree = memo(function FileTree({
   // 不补的话「记得展开」只记得那根箭头，里面永远是空的，直到手动折一次再展开。
   useEffect(() => {
     const dirs = [...expandedRef.current].filter((dir) => dir !== projectPath);
-    if (!dirs.length) return;
-    const seq = seqRef.current;
-    void listDirs(dirs).then((listings) => {
-      if (seq !== seqRef.current) return;
-      setChildrenMap((prev) => applyDirListings(projectPath, prev, listings).map);
-    }).catch(() => {
-      if (seq === seqRef.current) {
-        for (const dir of dirs) void loadDir(dir, false, true);
-      }
-    });
+    void loadBatch(dirs);
     // 只在挂载/切项目时补读：expanded 变化是用户自己展开的，那条路径本来就会读
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectPath, loadDir]);
+  }, [projectPath, loadBatch]);
 
   // 整树刷新（切项目 / git 操作 / 手动刷新）：重读根目录 + 全部已展开目录。
   // 不预先清空缓存：旧内容留在屏幕上，新列表到了逐个替换，避免整棵树塌成只剩根再长回来。
@@ -670,56 +689,30 @@ export const FileTree = memo(function FileTree({
   // 展开/折叠变化，导致下方 effect 在每次 toggle 时都误触发整树全量刷新。
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
-  const refreshAll = useCallback(() => {
-    seqRef.current += 1;
-    const seq = seqRef.current;
-    // 丢弃在途加载的「正在加载」标记：它们的响应已被 seq 作废，finally 里不会再清
-    // （seq 守卫），留着会变成永不消失的加载行、还会挡住该目录后续的展开加载
-    setLoadingDirs(new Set());
+  const refreshAll = useCallback((force = true) => {
     // 一次 listDirs 批量读回根 + 全部已展开目录。逐个 loadDir 会把 force 语义
     // 原样传给后端，而 force = 跳缓存重扫：N 个已展开目录就是 N 次全仓
     // git status，且都在 STATUS_CACHE 的全局锁上串行（大仓库上表现为
     // 「每按一次 git 操作，树就卡一两秒」）。批量接口那边按仓库根去重，只扫一次。
     const targets = [projectPath, ...[...expandedRef.current].filter((p) => p !== projectPath)];
-    void (async () => {
-      try {
-        const listings = await listDirs(targets, true);
-        if (seq !== seqRef.current) return; // 期间又刷新过，这批作废
-        setChildrenMap((prev) => applyDirListings(projectPath, prev, listings).map);
-      } catch (e) {
-        // 整批失败（极少见）：退回逐个重读，至少让根目录跟上；这里不递归
-        // 调用 refreshAll，避免失败时反复重试
-        if (seq !== seqRef.current) return;
-        void loadDir(projectPath, true, true);
-        onError?.(String(e));
-      } finally {
-        if (seq === seqRef.current) setLoadingDirs(new Set());
-      }
-    })();
-  }, [loadDir, projectPath, onError]);
+    void loadBatch(targets, force);
+  }, [loadBatch, projectPath]);
 
   /**
    * 增量刷新：watcher 报来的一批变更路径 → 只重读「变更所在 + 已加载」的目录，
    * 一次 IPC 拿回全部结果后合并提交。未展开的目录不读（展开时会读到最新）。
    */
   const refreshDirs = useCallback(
-    async (paths: string[]) => {
+    (paths: string[]) => {
       const targets = affectedDirs(
         projectPath,
         paths,
-        (dir) => dir === projectPath || childrenMapRef.current.has(dir),
+        // 首载尚未返回时缓存还没有该目录，此时错过事件会把旧内容显示到下次刷新。
+        (dir) => dir === projectPath || childrenMapRef.current.has(dir) || pendingReads.current.has(dir),
       );
-      if (targets.length === 0) return; // 变更都在未展开区域，树无需动
-      const seq = seqRef.current;
-      try {
-        const listings = await listDirs(targets);
-        if (seq !== seqRef.current) return; // 期间发生过整树刷新，这批结果作废
-        setChildrenMap((prev) => applyDirListings(projectPath, prev, listings).map);
-      } catch {
-        // 读取失败不打断使用：下一次事件或手动刷新兜底
-      }
+      void loadBatch(targets);
     },
-    [projectPath],
+    [loadBatch, projectPath],
   );
 
   const mounted = useRef(false);
@@ -728,8 +721,8 @@ export const FileTree = memo(function FileTree({
       mounted.current = true;
       return;
     }
-    if (refresh.paths === null) refreshAll();
-    else void refreshDirs(refresh.paths);
+    if (refresh.paths === null) refreshAll(refresh.force);
+    else refreshDirs(refresh.paths);
   }, [refresh, refreshAll, refreshDirs]);
 
   // toggle/openMenu 用 useCallback + ref 读取最新状态：身份稳定（FileNode memo 生效），
@@ -1308,22 +1301,25 @@ export const FileTree = memo(function FileTree({
         setPasting(true);
         try {
           dir = await ensureDir(dir);
-          const op = internal.cut ? moveInto : copyInto;
-          const created = await op(dir, internal.paths);
-          void logAdd("info", "ui", `${internal.cut ? "移动" : "粘贴"}：${created.join(", ")}`);
-          if (created.length > 0) {
-            onToast(t(internal.cut ? "tree.movedN" : "tree.pastedN", { n: created.length }), "success");
-            if (internal.cut) {
-              // 移动完成：清空应用内剪贴板与剪切标记，同时清掉系统剪贴板里
-              // 已失效的旧路径（后端处理），避免再按一次 ⌘V 报「源不存在」
-              try {
-                await clipboardSetFiles([], false);
-              } catch {
-                /* 忽略 */
-              }
-              setCutPaths(new Set());
-              setSelection(new Map());
+          if (internal.cut) {
+            // 与拖动共用脏标签检查和移动结果处理。只消费真正搬走的源。
+            const moved = new Set(await onMoveRef.current(internal.paths, dir, "move"));
+            if (!moved.size) return;
+            const remaining = internal.paths.filter((path) => !moved.has(path));
+            setCutPaths(new Set(remaining));
+            setSelection((prev) => new Map([...prev].filter(([path]) => !moved.has(path))));
+            // 慢移动期间用户可能已复制别的内容，不能清掉新剪贴板。
+            const latest = await clipboardGetFiles();
+            if (latest?.cut && latest.paths.length === internal.paths.length &&
+                latest.paths.every((path, i) => path === internal.paths[i])) {
+              await clipboardSetFiles(remaining, remaining.length > 0);
             }
+            return;
+          }
+          const created = await copyInto(dir, internal.paths);
+          void logAdd("info", "ui", `粘贴：${created.join(", ")}`);
+          if (created.length > 0) {
+            onToast(t("tree.pastedN", { n: created.length }), "success");
             onRefresh(created);
           }
         } catch (err) {

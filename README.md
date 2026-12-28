@@ -129,7 +129,7 @@ Ark（方舟）是为「本机十几个仓库 + 好几台 SSH 主机」准备的
 
 ## 运行
 
-需要 macOS、Node.js 20+ 与 Rust stable。macOS 自带 OpenSSH，没有额外依赖。
+需要 macOS、Node.js 20.19+（20.x）或 22.12+，以及 Rust stable（锁定依赖至少要求 1.89）。macOS 自带 OpenSSH，没有额外依赖。
 
 ```bash
 npm install

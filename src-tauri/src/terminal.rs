@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -44,6 +45,49 @@ impl SshLease {
         if !self.released.swap(true, Ordering::SeqCst) {
             connections.terminal_exited(self.host_id);
         }
+    }
+}
+
+fn read_pty_output(mut reader: impl Read, out: SyncSender<String>) {
+    let mut buf = [0u8; 8192];
+    let mut pending = 0;
+    loop {
+        let n = match reader.read(&mut buf[pending..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let len = pending + n;
+        let mut bytes = &buf[..len];
+        let mut text = String::with_capacity(len);
+        pending = 0;
+        while !bytes.is_empty() {
+            match std::str::from_utf8(bytes) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    break;
+                }
+                Err(error) => {
+                    let (valid, rest) = bytes.split_at(error.valid_up_to());
+                    text.push_str(&String::from_utf8_lossy(valid));
+                    // valid_up_to 为 0 时也可能只是本次恰好只读到半个汉字。
+                    // 仅保留不完整的尾部（最多 3 字节），非法字节不能阻塞后续输出。
+                    let Some(bad) = error.error_len() else {
+                        pending = rest.len();
+                        break;
+                    };
+                    text.push(char::REPLACEMENT_CHARACTER);
+                    bytes = &rest[bad..];
+                }
+            }
+        }
+        buf.copy_within(len - pending..len, 0);
+        if !text.is_empty() && out.send(text).is_err() {
+            return;
+        }
+    }
+    if pending > 0 {
+        let _ = out.send(char::REPLACEMENT_CHARACTER.to_string());
     }
 }
 
@@ -128,7 +172,7 @@ fn spawn_session(
     drop(pair.slave);
 
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    let mut reader = pair
+    let reader = pair
         .master
         .try_clone_reader()
         .map_err(|e| e.to_string())?;
@@ -145,42 +189,7 @@ fn spawn_session(
     // 完全一致、不引入额外延迟；忙时一次最多带 MAX_BATCH_BYTES，事件数降一个量级。
     const MAX_BATCH_BYTES: usize = 64 * 1024;
     let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(1024);
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        let mut carry: Vec<u8> = Vec::new();
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut chunk = Vec::with_capacity(carry.len() + n);
-                    chunk.extend_from_slice(&carry);
-                    chunk.extend_from_slice(&buf[..n]);
-                    carry.clear();
-                    let cut = match std::str::from_utf8(&chunk) {
-                        Ok(_) => chunk.len(),
-                        Err(e) => e.valid_up_to(),
-                    };
-                    if cut == 0 {
-                        // 无法与后续字节拼成合法序列（非法字节开头），按替换字符输出，
-                        // 避免 carry 无限增长
-                        let data = String::from_utf8_lossy(&chunk).to_string();
-                        if out_tx.send(data).is_err() {
-                            break;
-                        }
-                    } else {
-                        if cut < chunk.len() {
-                            carry.extend_from_slice(&chunk[cut..]);
-                        }
-                        let data = String::from_utf8_lossy(&chunk[..cut]).to_string();
-                        // 通道满说明前端已经追不上了：阻塞等待比无限堆积内存好
-                        if out_tx.send(data).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
+    std::thread::spawn(move || read_pty_output(reader, out_tx));
 
     // 广播会让其他窗口把这个会话的全部输出误存为待挂载缓冲。
     let target = EventTarget::labeled(window.label());
@@ -413,6 +422,40 @@ pub fn kill_all(state: &TerminalState) {
         for (_, mut session) in guard.drain() {
             let _ = session.child.kill();
             let _ = session.child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(reader: impl Read) -> String {
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        read_pty_output(reader, tx);
+        rx.into_iter().collect()
+    }
+
+    #[test]
+    fn pty_preserves_characters_split_across_reads() {
+        for text in ["中", "🚀", "é", "前缀中🚀文\r\n"] {
+            let bytes = text.as_bytes();
+            for split in 1..bytes.len() {
+                assert_eq!(output(bytes[..split].chain(&bytes[split..])), text);
+            }
+        }
+        let bytes = "🚀".as_bytes();
+        let single_bytes = bytes[..1].chain(&bytes[1..2]).chain(&bytes[2..3]).chain(&bytes[3..]);
+        assert_eq!(output(single_bytes), "🚀");
+        let full = format!("{}中", "x".repeat(8191));
+        assert_eq!(output(full.as_bytes()), full);
+    }
+
+    #[test]
+    fn pty_replaces_invalid_bytes_and_flushes_incomplete_eof() {
+        let bytes = b"a\xffb\xe4\xb8\xad\xe2\x82c\xf0\x9f";
+        for split in 1..bytes.len() {
+            assert_eq!(output(bytes[..split].chain(&bytes[split..])), "a�b中�c�");
         }
     }
 }

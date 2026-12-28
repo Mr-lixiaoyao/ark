@@ -97,7 +97,12 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-async function renderPanel(opts: { ask?: AskFn; drafts?: Map<string, string> } = {}) {
+async function renderPanel(opts: {
+  ask?: AskFn;
+  drafts?: Map<string, string>;
+  onGitChanged?: () => void;
+  onStatusLoaded?: (path: string, status: Awaited<ReturnType<typeof gitStatus>>) => void;
+} = {}) {
   container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -115,7 +120,7 @@ async function renderPanel(opts: { ask?: AskFn; drafts?: Map<string, string> } =
     remove: (f: string) => actions.push(`remove:${f}`),
   };
   const toast = (m: string) => toasts.push(m);
-  const renderRepo = (path: string, worktreeSignal = 0) => act(async () => {
+  const renderRepo = (path: string, worktreeSignal = 0, refreshSignal = 0) => act(async () => {
     root.render(
       <LangProvider lang="zh">
         <GitPanel
@@ -123,10 +128,12 @@ async function renderPanel(opts: { ask?: AskFn; drafts?: Map<string, string> } =
           repos={[{ root: path, name: "repo" }]}
           activeRepo={path}
           worktreeSignal={worktreeSignal}
+          refreshSignal={refreshSignal}
           commitDrafts={opts.drafts}
           onSwitchRepo={() => {}}
           onToast={toast}
-          onGitChanged={() => {}}
+          onGitChanged={opts.onGitChanged ?? (() => {})}
+          onStatusLoaded={opts.onStatusLoaded}
           onOpenDiff={(file, kind) => opened.push({ file, kind })}
           onOpenCommitFile={() => {}}
           fileActions={fileActions}
@@ -158,11 +165,47 @@ describe("GitPanel 仓库隔离", () => {
     vi.mocked(gitStatus).mockImplementationOnce(() => new Promise((resolve) => {
       release = () => resolve({ ...status, files: [{ ...status.files[1], path: "old.ts" }] });
     }));
-    const { renderRepo } = await renderPanel();
+    const onStatusLoaded = vi.fn();
+    const { renderRepo } = await renderPanel({ onStatusLoaded });
     await renderRepo("/other");
+    expect(gitStatus).toHaveBeenLastCalledWith("/other", true);
     await act(async () => release());
     expect(container.textContent).not.toContain("old.ts");
     expect(container.textContent).toContain("new.ts");
+    expect(onStatusLoaded).toHaveBeenCalledTimes(1);
+    expect(onStatusLoaded).toHaveBeenCalledWith("/other", status);
+  });
+
+  it("在两个仓库间来回切换时重新检查离开期间的变更", async () => {
+    const { renderRepo } = await renderPanel();
+    await renderRepo("/other");
+    await renderRepo(project.path);
+    expect(gitStatus).toHaveBeenLastCalledWith(project.path, true);
+  });
+
+  it("首次挂载复用快照，同一批工作区和整树信号只强刷一次", async () => {
+    const { renderRepo } = await renderPanel();
+    expect(gitStatus).toHaveBeenCalledWith(project.path, false);
+    vi.clearAllMocks();
+    await renderRepo(project.path, 1, 1);
+    expect(gitStatus).toHaveBeenCalledTimes(1);
+    expect(gitStatus).toHaveBeenCalledWith(project.path, true);
+    expect(gitLog).toHaveBeenCalledTimes(1);
+    expect(gitStashList).toHaveBeenCalledTimes(1);
+  });
+
+  it("同一仓库的旧读取不能覆盖新状态或回传旧徽标", async () => {
+    const onStatusLoaded = vi.fn();
+    let release!: () => void;
+    vi.mocked(gitStatus).mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve({ ...status, files: [] });
+    }));
+    const { renderRepo } = await renderPanel({ onStatusLoaded });
+    await renderRepo(project.path, 1);
+    await act(async () => release());
+    expect(container.textContent).toContain("new.ts");
+    expect(onStatusLoaded).toHaveBeenCalledTimes(1);
+    expect(onStatusLoaded).toHaveBeenCalledWith(project.path, status);
   });
 
   it("部分暂存文件同时出现在两组，暂存全部包含后续修改", async () => {
@@ -200,6 +243,7 @@ describe("GitPanel 仓库隔离", () => {
     vi.clearAllMocks();
     await renderRepo(project.path, 1);
     expect(gitStatus).toHaveBeenCalledTimes(1);
+    expect(gitStatus).toHaveBeenCalledWith(project.path, true);
     expect(gitLog).not.toHaveBeenCalled();
     expect(gitStashList).not.toHaveBeenCalled();
   });
@@ -383,8 +427,21 @@ describe("GitPanel 手动刷新按钮", () => {
       refreshBtn().click();
       await Promise.resolve();
     });
-    expect(gitStatus).toHaveBeenCalledWith("/tmp/repo");
+    expect(gitStatus).toHaveBeenCalledWith("/tmp/repo", true);
     expect(toasts).toContain("已刷新");
+  });
+
+  it("切换仓库后，旧仓库的手动刷新不能要求新仓库再次扫描", async () => {
+    const onGitChanged = vi.fn();
+    const { renderRepo } = await renderPanel({ onGitChanged });
+    let release!: () => void;
+    vi.mocked(gitStatus).mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve(status);
+    }));
+    await act(async () => refreshBtn().click());
+    await renderRepo("/other");
+    await act(async () => release());
+    expect(onGitChanged).not.toHaveBeenCalled();
   });
 
   it("刷新失败不会被成功提示盖掉", async () => {

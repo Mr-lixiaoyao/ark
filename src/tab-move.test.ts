@@ -15,15 +15,12 @@ const diffTab = (path: string): MovableTab => ({
 });
 
 describe("移动结果 → 源/目标配对", () => {
-  it("后端按源顺序返回创建路径：逐个配对", () => {
-    expect(movePairs(["/repo/a.ts", "/repo/src"], ["/repo/dst/a.ts", "/repo/dst/src"])).toEqual([
-      { from: "/repo/a.ts", to: "/repo/dst/a.ts" },
-      { from: "/repo/src", to: "/repo/dst/src" },
-    ]);
-  });
-
-  it("数量对不上（部分失败）时宁可不配对，也不猜错标签的新路径", () => {
-    expect(movePairs(["/repo/a.ts", "/repo/b.ts"], ["/repo/dst/a.ts"])).toBeNull();
+  it("失败、原地跳过与成功混排时只处理成功项", () => {
+    expect(movePairs([
+      { from: "/repo/a", to: null, error: "denied" },
+      { from: "/repo/b", to: "/dst/b 2", error: null },
+      { from: "/dst/c", to: null, error: null },
+    ])).toEqual([{ from: "/repo/b", to: "/dst/b 2" }]);
   });
 });
 
@@ -73,4 +70,27 @@ describe("移动后标签跟随", () => {
   it("没有任何标签受移动影响时返回 null（调用方据此跳过 setState）", () => {
     expect(remapTabsAfterMove([fileTab("/repo/a.ts")], [{ from: "/repo/b", to: "/repo/c" }])).toBeNull();
   });
+
+  it("草稿已撤销到磁盘版本后，改名不能重新带回草稿", () => {
+    const tab = { ...fileTab("/repo/a.ts"), content: "disk", restoredDraft: "old", dirty: false };
+    const result = remapTabsAfterMove([tab], [{ from: tab.path, to: "/repo/b.ts" }], new Map([[tab.tabId, "disk"]]));
+    expect(result?.tabs[0].restoredDraft).toBeUndefined();
+    expect(result?.tabs[0].dirty).toBe(false);
+  });
+});
+
+
+it("跨窗口移动时保留未保存的 diff 和普通标签，远端同路径标签原样保留", () => {
+  const path = "/repo/a.ts";
+  const local = { ...fileTab(path), content: "disk", dirty: true, reloadToken: 2 };
+  const diff = { ...diffTab(path), worktree: "disk", dirty: true, refreshVersion: 3, repoRoot: "/repo" };
+  const remote = { ...local, tabId: "remote:4:" + path, remote: { hostId: 4 } };
+  const result = remapTabsAfterMove([local, diff, remote], [{ from: "/repo", to: "/moved" }],
+    new Map([[path, "live"], [diff.tabId, "diff edit"]]));
+  expect(result?.tabs[0]).toMatchObject({ tabId: "/moved/a.ts", restoredDraft: "live", reloadToken: 0, content: "disk" });
+  expect(result?.tabs[1]).toMatchObject({
+    tabId: "/moved/a.ts@@diff", restoredDraft: "diff edit", refreshVersion: 0, repoRoot: undefined,
+  });
+  expect(result?.tabs[2]).toBe(remote);
+  expect(result?.idMap.has(remote.tabId)).toBe(false);
 });

@@ -50,21 +50,62 @@ pub struct GitInfo {
 
 // ===== git 状态快照缓存 =====
 //
-// 文件树着色与项目徽标共用同一份快照：两者展示的都是"仓库当前脏不脏"，一次全仓
-// status 能同时回答，没必要各扫一遍。缓存放在 git 模块而不是 files 模块，是因为
-// 两个上层都要用它——放在任何一侧都会让另一侧反向依赖。
+// 文件树、项目徽标和 Git 面板必须看到同一次扫描，否则面板已经刷新，树和徽标
+// 却会在 TTL 内继续显示旧状态。缓存原始标记，避免从单个着色字母反推部分暂存。
 
 /// 快照有效期：展开目录/徽标刷新时复用，避免每次触发都全仓扫描
 pub(crate) const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 struct StatusEntry {
     at: Instant,
-    /// Arc 包裹：大仓库着色图可能有上万条目，命中时 clone 整个 HashMap 是 O(n)，
-    /// clone Arc 只是引用计数 +1
-    map: Arc<HashMap<String, String>>,
+    snapshot: Arc<StatusSnapshot>,
 }
 
-/// 按仓库根缓存的 git 状态着色图（支持一个项目内含多个 git 仓库，各自一份缓存）
+struct StatusSnapshot {
+    changes: Vec<(String, Status)>,
+    conflicts: usize,
+    // 启动时会读取每个项目的徽标，仅给真正打开过文件树的仓库构造着色图。
+    tree: OnceLock<Arc<HashMap<String, String>>>,
+}
+
+impl StatusSnapshot {
+    fn read(repo: &Repository) -> Result<Self, String> {
+        let statuses = repo_statuses(repo).map_err(|e| e.to_string())?;
+        let mut changes = Vec::with_capacity(statuses.len());
+        let mut conflicts = 0;
+        for entry in statuses.iter() {
+            let flags = entry.status();
+            if flags.contains(Status::CONFLICTED) {
+                conflicts += 1;
+            }
+            if let Some(path) = entry.path() {
+                changes.push((path.to_string(), flags));
+            }
+        }
+        Ok(Self { changes, conflicts, tree: OnceLock::new() })
+    }
+
+    fn tree_map(&self) -> Arc<HashMap<String, String>> {
+        self.tree.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.changes.len());
+            for (path, st) in &self.changes {
+                let ch = if st.contains(Status::CONFLICTED) {
+                    'C'
+                } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
+                    'A'
+                } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
+                    'D'
+                } else {
+                    'M'
+                };
+                map.insert(path.clone(), ch.to_string());
+            }
+            Arc::new(map)
+        }).clone()
+    }
+}
+
+/// 按仓库根缓存（支持一个项目内含多个 git 仓库，各自一份缓存）
 static STATUS_CACHE: OnceLock<Mutex<HashMap<PathBuf, StatusEntry>>> = OnceLock::new();
 
 /// 扫描完成的通知闸门：bool 表示该仓库是否正在扫描
@@ -99,12 +140,19 @@ impl Drop for ScanGuard {
 /// 2. **同一仓库同时只允许一个扫描（单飞）**。只把扫描挪出锁还不够：同一仓库的
 ///    几个目录并发刷新会各自 miss 缓存、同时开跑同一次全仓 status，既白烧 CPU
 ///    又会在 `.git/index` 上互相打架（update_index 写锁冲突）。
-pub(crate) fn status_map_cached(root: &Path, force: bool) -> Arc<HashMap<String, String>> {
+fn status_snapshot(
+    root: &Path,
+    force: bool,
+    read: impl FnOnce() -> Result<StatusSnapshot, String>,
+) -> Result<Arc<StatusSnapshot>, String> {
+    // 临时目录等路径可能有 /var 和 /private/var 两种拼法，缓存和闸门必须用同一个键。
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = key.as_path();
     // 记下「什么时候开始要这份数据」：等锁期间若有别人刚扫完，凡是在这之后
     // 完成的快照都不比我们自己扫出来的旧，可以直接用
     let asked_at = Instant::now();
     if let Some(hit) = cached_status(root, force, None) {
-        return hit;
+        return Ok(hit);
     }
 
     // 单飞等待：同一仓库已有扫描在跑就等它结束（不同仓库互不阻塞）
@@ -130,21 +178,19 @@ pub(crate) fn status_map_cached(root: &Path, force: bool) -> Arc<HashMap<String,
     // 表现得像「提交完了树还是脏的」，而且这份旧快照还会一直留在缓存里等 TTL 过期
     if !force {
         if let Some(hit) = cached_status(root, false, None) {
-            return hit;
+            return Ok(hit);
         }
     } else if let Some(hit) = cached_status(root, true, Some(asked_at)) {
-        return hit;
+        return Ok(hit);
     }
 
-    let map = Arc::new(status_map(root.to_string_lossy().as_ref()));
-    STATUS_CACHE.get_or_init(Default::default).lock().unwrap().insert(
-        root.to_path_buf(),
-        StatusEntry {
-            at: Instant::now(),
-            map: map.clone(),
-        },
-    );
-    map
+    // 失败不能把一份假的空工作区写进共享缓存，也不能吞掉面板原本能显示的错误。
+    let snapshot = Arc::new(read()?);
+    let entry = StatusEntry { at: Instant::now(), snapshot: snapshot.clone() };
+    let old = STATUS_CACHE.get_or_init(Default::default).lock().unwrap().insert(key, entry);
+    // 大仓库旧快照的释放也放在全局锁外。
+    drop(old);
+    Ok(snapshot)
 }
 
 /// 缓存命中。`force` 时不看 TTL；`not_before` 要求快照不早于该时刻（force 专用）
@@ -152,7 +198,7 @@ fn cached_status(
     root: &Path,
     force: bool,
     not_before: Option<Instant>,
-) -> Option<Arc<HashMap<String, String>>> {
+) -> Option<Arc<StatusSnapshot>> {
     if force && not_before.is_none() {
         return None;
     }
@@ -162,14 +208,17 @@ fn cached_status(
         Some(at) => entry.at >= at,
         None => entry.at.elapsed() < STATUS_CACHE_TTL,
     };
-    fresh.then(|| entry.map.clone())
+    fresh.then(|| entry.snapshot.clone())
 }
 
-/// 读取仓库当前分支与脏文件数（项目卡片徽标）。
-///
-/// 脏文件数走 `status_map_cached` 而不是自己再扫一遍：徽标由 watcher 事件驱动，
-/// 一次保存能连发好几个事件，各自全仓 status 会直接把编辑卡成幻灯片。缓存与
-/// 文件树着色共用一份快照，两者本来问的就是同一件事。
+fn repo_snapshot(repo: &Repository, force: bool) -> Result<Arc<StatusSnapshot>, String> {
+    match repo.workdir() {
+        Some(root) => status_snapshot(root, force, || StatusSnapshot::read(repo)),
+        None => StatusSnapshot::read(repo).map(Arc::new),
+    }
+}
+
+/// 仓库子目录上的项目徽标也按 workdir 共享快照。
 pub fn git_info(path: &str) -> GitInfo {
     let repo = match Repository::discover(path) {
         Ok(repo) => repo,
@@ -187,15 +236,7 @@ pub fn git_info(path: &str) -> GitInfo {
         .ok()
         .and_then(|head| head.shorthand().map(|s| s.to_string()));
 
-    // 缓存键按仓库根（discover 到的那层）。项目根可能是仓库的子目录（monorepo
-    // 子项目），以前只在 same_dir(workdir, path) 时用缓存，其它情况每次 git_info
-    // 都直接 repo_statuses 全仓扫——watcher 驱动的徽标刷新又把保存放大成幻灯片。
-    // 现在一律用 discover 出的 workdir 调 status_map_cached（它只接受 workdir 本身）；
-    // 没有 workdir 的裸仓库才退回直接扫描。
-    let dirty_count = match repo.workdir() {
-        Some(workdir) => status_map_cached(workdir, false).len(),
-        None => repo_statuses(&repo).map(|s| s.len()).unwrap_or(0),
-    };
+    let dirty_count = repo_snapshot(&repo, false).map_or(0, |snapshot| snapshot.changes.len());
 
     GitInfo {
         is_git: true,
@@ -242,13 +283,15 @@ fn is_skip_dir(name: &str) -> bool {
     )
 }
 
-/// 扫描工作区内的全部 git 仓库根（含项目根自身）。
-/// 支持"项目文件夹内嵌多个 git 仓库"（VS Code 多仓库工作区）：
-/// 每找到一个「目录下有 .git」的目录即视为一个仓库根。
-///
-/// 这条路径在「切项目 / 切视图」时都会跑，所以判据是「目录 + join(".git").exists()」
-/// 而不是遍历到 .git 条目本身：后者要求走进 .git 目录才能发现它，而 .git/objects
-/// 能占掉整次扫描九成以上的时间。改成主动判断后 .git 可以被 filter_entry 直接剪掉。
+fn is_worktree_root(path: &Path) -> bool {
+    // 只对候选目录打开仓库。uv 的空 .git 是占位文件，但子模块和 worktree 的 .git
+    // 也是文件，不能只按类型判断。open 不向上查找，避免误认外层仓库。
+    path.join(".git").exists()
+        && Repository::open(path)
+            .is_ok_and(|repo| repo.workdir().is_some_and(|root| same_dir(root, path)))
+}
+
+/// 外层仓库可能忽略单独检出的 worktree，发现仓库时仍需扫描这些目录。
 pub fn discover_repos(root: &str) -> Vec<RepoInfo> {
     let root_path = Path::new(root);
     let mut out: Vec<RepoInfo> = Vec::new();
@@ -281,7 +324,7 @@ pub fn discover_repos(root: &str) -> Vec<RepoInfo> {
             continue;
         }
         let path = entry.path();
-        if !path.join(".git").exists() {
+        if !is_worktree_root(path) {
             continue;
         }
         let name = path
@@ -403,7 +446,7 @@ fn operation_in_progress(repo: &Repository) -> Option<&'static str> {
     }
 }
 
-pub fn git_status(path: &str) -> Result<GitStatus, String> {
+fn git_status(path: &str, force: bool) -> Result<GitStatus, String> {
     let repo = open(path)?;
     let head = repo.head().ok();
     let branch = head.as_ref().and_then(|h| h.shorthand().map(|s| s.to_string()));
@@ -431,12 +474,10 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
             .is_some()
     });
 
-    let statuses = repo_statuses(&repo).map_err(|e| e.to_string())?;
-
-    let mut files = Vec::new();
-    let mut conflicts = 0;
-    for s in statuses.iter() {
-        let st = s.status();
+    let snapshot = repo_snapshot(&repo, force)?;
+    let mut files = Vec::with_capacity(snapshot.changes.len());
+    for (path, flags) in &snapshot.changes {
+        let st = *flags;
         let staged_flags = Status::INDEX_NEW
             | Status::INDEX_MODIFIED
             | Status::INDEX_DELETED
@@ -444,9 +485,6 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
             | Status::INDEX_TYPECHANGE;
         let staged = st.intersects(staged_flags);
         let kind = change_kind(if staged { st & staged_flags } else { st });
-        if kind == "conflict" {
-            conflicts += 1;
-        }
         let worktree = st.intersects(
             Status::WT_NEW
                 | Status::WT_MODIFIED
@@ -454,15 +492,13 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
                 | Status::WT_RENAMED
                 | Status::WT_TYPECHANGE,
         );
-        if let Some(p) = s.path() {
-            files.push(GitFileStatus {
-                path: p.to_string(),
-                staged,
-                worktree,
-                kind: kind.to_string(),
-                worktree_kind: (staged && worktree).then(|| change_kind(st - staged_flags)),
-            });
-        }
+        files.push(GitFileStatus {
+            path: path.clone(),
+            staged,
+            worktree,
+            kind: kind.to_string(),
+            worktree_kind: (staged && worktree).then(|| change_kind(st - staged_flags)),
+        });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -473,45 +509,23 @@ pub fn git_status(path: &str) -> Result<GitStatus, String> {
         upstream_configured,
         ahead,
         behind,
-        conflicts,
+        conflicts: snapshot.conflicts,
         operation: operation_in_progress(&repo).map(|s| s.to_string()),
         files,
     })
 }
 
 /// 文件树着色用：path（相对仓库根）→ 状态字母（A/M/D/C）。非 git 仓库返回空表。
-pub fn status_map(root: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(repo) = Repository::discover(root) else {
-        return map;
-    };
-    let Some(workdir) = repo.workdir() else {
-        return map;
-    };
-    // 项目根即仓库根时路径才一一对应（M1 约定项目即仓库根）。
-    // 用 same_dir 而不是字符串比：macOS 的 /var ↔ /private/var 符号链接会让
-    // 字符串永远不相等，着色图静默变成空表（文件树一条 git 标记都没有）
-    if !same_dir(workdir, Path::new(root)) {
-        return map;
-    }
-    let Ok(statuses) = repo_statuses(&repo) else {
-        return map;
-    };
-    for s in statuses.iter() {
-        let Some(p) = s.path() else { continue };
-        let st = s.status();
-        let ch = if st.contains(Status::CONFLICTED) {
-            'C'
-        } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
-            'A'
-        } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
-            'D'
-        } else {
-            'M'
-        };
-        map.insert(p.to_string(), ch.to_string());
-    }
-    map
+pub(crate) fn status_map_cached(root: &Path, force: bool) -> Arc<HashMap<String, String>> {
+    status_snapshot(root, force, || {
+        let repo = Repository::discover(root).map_err(|e| e.to_string())?;
+        if !repo.workdir().is_some_and(|dir| same_dir(dir, root)) {
+            return Err("路径不是 Git 工作区根目录".to_string());
+        }
+        StatusSnapshot::read(&repo)
+    })
+    .map(|snapshot| snapshot.tree_map())
+    .unwrap_or_default()
 }
 
 /// 文件在 HEAD 中的内容（diff 的 original 侧；新文件返回 None）
@@ -1644,8 +1658,8 @@ pub fn git_discard(path: &str, files: &[String]) -> Result<String, String> {
 // =====================================================================
 
 #[tauri::command]
-pub async fn git_status_cmd(path: String) -> Result<GitStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || git_status(&path))
+pub async fn git_status_cmd(path: String, force: Option<bool>) -> Result<GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || git_status(&path, force.unwrap_or(true)))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2037,7 +2051,7 @@ mod tests {
         let sig = git2::Signature::now("t", "t@t").unwrap();
         repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
 
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert!(st.is_git);
         assert!(st.files.is_empty(), "初始提交后应无变更");
         let log = git_log(&dir, 5).unwrap();
@@ -2120,20 +2134,20 @@ mod tests {
 
         // 暂存 → 提交 → 干净
         git_stage(&dir, &["a.txt".to_string()]).unwrap();
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert!(st.files.iter().any(|f| f.path == "a.txt" && f.staged));
         git_commit(&dir, "cli commit").unwrap();
-        assert!(git_status(&dir).unwrap().files.is_empty());
+        assert!(git_status(&dir, true).unwrap().files.is_empty());
 
         // 修改 → 未暂存；unstage 对未暂存文件无影响
         std::fs::write(p.join("a.txt"), "v2").unwrap();
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert!(st.files.iter().any(|f| f.path == "a.txt" && f.worktree));
 
         // 新增未暂存 → unstage（reset HEAD --）不改变
         std::fs::write(p.join("b.txt"), "x").unwrap();
         git_unstage(&dir, &["a.txt".to_string(), "b.txt".to_string()]).unwrap();
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert!(st.files.len() >= 2);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2303,7 +2317,7 @@ mod tests {
         );
 
         // 克隆出的应是可读的 git 仓库，且文件完整
-        let st = git_status(&cloned).unwrap();
+        let st = git_status(&cloned, true).unwrap();
         assert!(st.is_git);
         assert!(st.files.is_empty(), "刚克隆的仓库应干净");
         assert_eq!(file_at_head(&cloned, "a.txt").as_deref(), Some("hello"));
@@ -2431,31 +2445,57 @@ mod tests {
 
     #[test]
     fn discover_finds_nested_repos() {
-        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("ark-discover-{}-{seq}", std::process::id()));
+        let (dir, _repo) = temp_repo();
+        let root = Path::new(&dir);
+        git_cli(&dir, &["init", "repoA"]).unwrap();
+        git_cli(&dir, &["init", "repoB"]).unwrap();
+        std::fs::create_dir_all(root.join("plain/deep/nested")).unwrap();
+        let repos = discover_repos(&dir);
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("repoA/.git")).unwrap();
-        std::fs::create_dir_all(dir.join("repoB/.git")).unwrap();
-        std::fs::create_dir_all(dir.join("plain/deep/nested")).unwrap();
-        // 项目根自身也是 git 仓库（最常见场景）
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(repos.len(), 3);
+        assert_eq!(repos[0].root, dir);
+        assert_eq!(repos[1].name, "repoA");
+        assert_eq!(repos[2].name, "repoB");
+    }
 
-        let repos = discover_repos(dir.to_string_lossy().as_ref());
-        assert!(
-            repos.iter().any(|r| r.root.ends_with("/repoA")),
-            "应发现内嵌仓库 repoA"
-        );
-        assert!(
-            repos.iter().any(|r| r.root.ends_with("/repoB")),
-            "应发现内嵌仓库 repoB"
-        );
-        assert!(
-            repos.iter().any(|r| r.root == dir.to_string_lossy()),
-            "项目根自身应是仓库"
-        );
-        // plain 目录不是仓库
-        assert!(!repos.iter().any(|r| r.root.contains("/plain")));
+    #[test]
+    fn discover_rejects_cache_markers_and_broken_repositories() {
+        let (dir, _repo) = temp_repo();
+        let root = Path::new(&dir);
+        std::fs::write(root.join(".gitignore"), ".runtime/\n").unwrap();
+        for (subdir, marker) in [
+            (".runtime/uv-cache/sdists-v9", ""),
+            ("invalid", "not a gitfile"),
+            ("missing", "gitdir: ../no-such-repo\n"),
+        ] {
+            let path = root.join(subdir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(".git"), marker).unwrap();
+        }
+        std::fs::create_dir_all(root.join("empty/.git")).unwrap();
+        let repos = discover_repos(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(repos.len(), 1, "{repos:?}");
+        assert_eq!(repos[0].root, dir);
+    }
+
+    #[test]
+    fn discover_keeps_linked_worktrees_and_submodules() {
+        let (dir, repo) = temp_repo();
+        let (source, module) = temp_repo();
+        commit_file(&repo, "a.txt", "a", "init");
+        commit_file(&module, "b.txt", "b", "init");
+        // worktree 常被外层仓库忽略，仍然需要独立的 Git 操作入口。
+        std::fs::write(Path::new(&dir).join(".gitignore"), "linked/\n").unwrap();
+        git_cli(&dir, &["worktree", "add", "--detach", "linked", "HEAD"]).unwrap();
+        git_cli(&dir, &["-c", "protocol.file.allow=always", "submodule", "add", &source, "module"]).unwrap();
+        let repos = discover_repos(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&source);
+        assert_eq!(repos.len(), 3, "{repos:?}");
+        assert_eq!(repos[0].root, dir);
+        assert_eq!(repos[1].name, "linked");
+        assert_eq!(repos[2].name, "module");
     }
 
     /// 徽标脏文件数必须走共享快照：`git_info` 每次调用都全仓 status 的话，
@@ -2484,6 +2524,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn git_panel_tree_and_badge_share_snapshots_in_both_directions() {
+        let (dir, repo) = temp_repo();
+        let root = Path::new(&dir);
+        commit_file(&repo, "a.txt", "one\n", "init");
+        assert_eq!(git_info(&dir).dirty_count, 0);
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        assert!(git_status(&dir, false).unwrap().files.is_empty());
+        let panel = git_status(&dir, true).unwrap();
+        assert_eq!(panel.files[0].kind, "modified");
+
+        // 第二个文件只在第一次强刷之后出现。树和徽标不能各自重扫，也不能继续命中空快照。
+        std::fs::write(root.join("b.txt"), "new\n").unwrap();
+        assert_eq!(git_info(&dir).dirty_count, 1);
+        let tree = status_map_cached(root, false);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree["a.txt"], "M");
+        assert!(Arc::ptr_eq(&tree, &status_map_cached(repo.workdir().unwrap(), false)));
+
+        git_stage(&dir, &["b.txt".to_string()]).unwrap();
+        std::fs::write(root.join("b.txt"), "another change\n").unwrap();
+        let fresh = status_map_cached(root, true);
+        assert_eq!(fresh["b.txt"], "A");
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+        let panel = git_status(&dir, false).unwrap();
+        assert_eq!(panel.files.len(), 2);
+        assert_eq!(panel.files[1].kind, "added");
+        assert_eq!(panel.files[1].worktree_kind, Some("modified"));
+        assert_eq!(git_info(&dir).dirty_count, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_snapshot_failure_does_not_publish_empty_tree() {
+        let (dir, repo) = temp_repo();
+        let root = Path::new(&dir);
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        let original = repo_snapshot(&repo, false).unwrap();
+        assert!(status_snapshot(root, true, || Err("read failed".into())).is_err());
+        let cached = repo_snapshot(&repo, false).unwrap();
+        assert!(Arc::ptr_eq(&original, &cached));
+        assert_eq!(cached.changes.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 非 git 目录不 panic、is_git=false
     #[test]
     fn git_info_non_repo() {
@@ -2503,11 +2588,11 @@ mod tests {
         std::fs::write(&file, "first").unwrap();
         git_stage(&dir, &["new.txt".to_string()]).unwrap();
         std::fs::write(&file, "second").unwrap();
-        let status = git_status(&dir).unwrap();
+        let status = git_status(&dir, true).unwrap();
         assert_eq!(status.files[0].kind, "added");
         assert_eq!(status.files[0].worktree_kind, Some("modified"));
         std::fs::remove_file(file).unwrap();
-        let status = git_status(&dir).unwrap();
+        let status = git_status(&dir, true).unwrap();
         assert_eq!(status.files[0].kind, "added");
         assert_eq!(status.files[0].worktree_kind, Some("deleted"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2568,7 +2653,7 @@ mod tests {
         commit_file(&repo, "conflict.txt", "main\n", "main change");
 
         assert!(git_merge(&dir, "feature").is_err(), "冲突时 merge 应失败并保留状态");
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert_eq!(st.operation.as_deref(), Some("merge"));
         assert_eq!(st.conflicts, 1);
 
@@ -2578,7 +2663,7 @@ mod tests {
         std::fs::write(std::path::Path::new(&dir).join("conflict.txt"), "resolved\n").unwrap();
         git_stage(&dir, &["conflict.txt".to_string()]).unwrap();
         git_merge_continue(&dir).unwrap();
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert!(st.operation.is_none(), "收尾后应不再处于 merge 中");
         assert_eq!(st.conflicts, 0);
         assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().parent_count(), 2);
@@ -2598,7 +2683,7 @@ mod tests {
 
         assert!(git_merge(&dir, "feature").is_err());
         git_merge_abort(&dir).unwrap();
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert!(st.operation.is_none());
         assert_eq!(st.conflicts, 0);
         assert_eq!(std::fs::read_to_string(std::path::Path::new(&dir).join("conflict.txt")).unwrap(), "main\n");
@@ -2619,14 +2704,14 @@ mod tests {
         git_switch(&dir, "feature").unwrap();
 
         assert!(git_rebase(&dir, &main).is_err());
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert_eq!(st.operation.as_deref(), Some("rebase"));
         assert!(st.conflicts >= 1);
 
         std::fs::write(std::path::Path::new(&dir).join("conflict.txt"), "resolved\n").unwrap();
         git_stage(&dir, &["conflict.txt".to_string()]).unwrap();
         git_rebase_continue(&dir).unwrap();
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert!(st.operation.is_none());
         assert_eq!(st.conflicts, 0);
         assert_eq!(git_cli(&dir, &["log", "-1", "--format=%s"]).unwrap(), "feature change");
@@ -2647,7 +2732,7 @@ mod tests {
 
         assert!(git_rebase(&dir, &main).is_err());
         git_rebase_abort(&dir).unwrap();
-        let st = git_status(&dir).unwrap();
+        let st = git_status(&dir, true).unwrap();
         assert!(st.operation.is_none());
         assert_eq!(st.conflicts, 0);
         assert_eq!(std::fs::read_to_string(std::path::Path::new(&dir).join("conflict.txt")).unwrap(), "feature\n");

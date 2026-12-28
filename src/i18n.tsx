@@ -218,7 +218,7 @@ const DICT: Record<string, Entry> = {
   "hosts.saved": { zh: "已保存主机 {label}", en: "Saved host {label}" },
   "hosts.added": { zh: "已添加主机 {label}", en: "Added host {label}" },
   "hosts.removed": { zh: "已删除主机 {label}", en: "Removed host {label}" },
-  "hosts.removeBusy": { zh: "该主机还有打开的终端，请先关闭", en: "This host still has open terminals" },
+  "hosts.removeBusy": { zh: "请先关闭该主机的 SSH 终端和远程文件", en: "Close the SSH terminals and remote files for this host first" },
   "hosts.removeConfirm": { zh: "删除主机 {name}？会同时删除 Ark 中保存的密码，不会改动 ~/.ssh/config。", en: "Remove host {name}? This also deletes the password saved in Ark; ~/.ssh/config is not changed." },
   "remote.title": { zh: "远程文件", en: "Remote files" },
   "remote.resize": { zh: "拖拽调整宽度", en: "Drag to resize" },

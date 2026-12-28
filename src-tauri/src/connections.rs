@@ -65,7 +65,7 @@ impl ConnectionRegistry {
     }
 
     #[cfg(test)]
-    fn for_test() -> Self {
+    pub(crate) fn for_test() -> Self {
         Self { handle: None, inner: Arc::new(Mutex::new(HashMap::new())) }
     }
 

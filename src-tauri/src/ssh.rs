@@ -5,6 +5,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::connections::ConnectionRegistry;
 use crate::AppState;
 
 /// 一行 SSH 主机配置。字段名与 SQLite 列、前端 `SshHost` 一致（snake_case）。
@@ -154,6 +155,14 @@ pub fn remove_host(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM ssh_hosts WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn remove_idle_host(conn: &Connection, connections: &ConnectionRegistry, id: i64) -> Result<(), String> {
+    // 单个窗口看不到其他窗口的终端，终端退出后远程文件也可能仍需查主机才能保存。
+    if connections.in_use(&[id]) {
+        return Err("hosts.removeBusy".into());
+    }
+    remove_host(conn, id)
 }
 
 /// 同级主机重新排序：传入的顺序就是新的 sort_order（0,1,2...）。
@@ -397,9 +406,11 @@ pub async fn ssh_host_save(state: State<'_, AppState>, host: SshHostInput) -> Re
 #[tauri::command]
 pub async fn ssh_host_remove(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let db = state.db.clone();
+    let connections = state.connections.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        // 和 terminal_open_ssh 的主机查询、占用登记共用锁，避免在二者之间删除主机。
         let conn = db.lock().map_err(|e| e.to_string())?;
-        remove_host(&conn, id)
+        remove_idle_host(&conn, &connections, id)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -687,6 +698,26 @@ mod tests {
         assert!(get_host(&conn, saved.id).is_err());
         drop(conn);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn single_host_delete_respects_terminals_and_remote_tabs_across_windows() {
+        let db = crate::storage::init(std::path::Path::new(":memory:")).unwrap();
+        let other = save_host(&db, &input("other", "other")).unwrap();
+        // 控制目录清理测试会创建 h1 占位文件，避免并行测试误判为已建立的连接。
+        let host = save_host(&db, &input("remote", "remote")).unwrap();
+        let connections = ConnectionRegistry::for_test();
+        let second_window = connections.clone();
+        second_window.terminal_opened(&host);
+        assert_eq!(remove_idle_host(&db, &connections, host.id).unwrap_err(), "hosts.removeBusy");
+        remove_idle_host(&db, &connections, other.id).unwrap();
+        second_window.hold_opened(host.id).unwrap();
+        second_window.terminal_exited(host.id);
+        assert_eq!(remove_idle_host(&db, &connections, host.id).unwrap_err(), "hosts.removeBusy");
+        assert_eq!(list_hosts(&db).unwrap(), vec![host.clone()]);
+        second_window.hold_closed(host.id);
+        remove_idle_host(&db, &connections, host.id).unwrap();
+        assert!(list_hosts(&db).unwrap().is_empty());
     }
 
     #[test]

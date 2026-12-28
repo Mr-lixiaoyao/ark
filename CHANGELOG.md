@@ -4,6 +4,22 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-28
+
+### 修复
+
+- Git 面板会验证仓库根目录，跳过 uv 缓存中带空 `.git` 文件的 `sdists-v9`，保留有效的嵌套仓库、子模块和 worktree。
+- 多个同名文件同时移入废纸篓或恢复时，自动为冲突项改名，避免覆盖。批量移动或删除部分失败时，只更新成功项对应的标签。
+- 剪切粘贴、移动和改名会保护未保存的编辑，其他窗口的本地标签同步更新路径。快速关闭再打开文件时，旧读取结果不会覆盖新标签。
+- 工作区和提交历史可以独立查看同一文件的差异。已删除的文件也能打开差异视图。
+- 修复文件树刷新乱序、不同窗口的搜索互相取消，以及终端分段输出时中文和表情符号乱码的问题。
+- 其他窗口仍有 SSH 终端或远程文件占用主机时，阻止删除该主机。
+
+### 改进
+
+- 同卷移动直接改名，保留符号链接。跨卷移动在复制完成后复核源文件，再移除源文件。
+- Git 面板、项目徽标和文件树共享状态快照，减少重复扫描。通过符号链接打开项目时，文件树也能显示变更标记。
+
 ## [0.2.3] - 2026-12-25
 
 ### 新增
@@ -91,6 +107,7 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 - release workflow 在 tag 上先跑 `npm run check`，校验 tag 与版本一致，再在 `macos-15-intel` runner 上构建 universal（Apple Silicon + Intel）`.app` + `.dmg` 并生成 draft release。
 - 无 Apple 证书时自动使用 ad-hoc 签名并标记 pre-release；配置证书后可走正式签名与公证。
 
+[0.2.4]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.4
 [0.2.3]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.2
 [0.2.0]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.0

@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use objc2::ffi::NSUInteger;
 use objc2::rc::{autoreleasepool, Retained};
@@ -58,7 +60,11 @@ fn clipboard_paths_inner() -> (Vec<String>, Vec<String>) {
         let Some(cls) = AnyClass::get(c"NSPasteboard") else {
             return (Vec::new(), Vec::new());
         };
-        let pb: Retained<AnyObject> = unsafe { msg_send![cls, generalPasteboard] };
+        // 无图形会话或系统剪贴板不可用时，AppKit 可能返回 nil。
+        let pb: Option<Retained<AnyObject>> = unsafe { msg_send![cls, generalPasteboard] };
+        let Some(pb) = pb else {
+            return (Vec::new(), Vec::new());
+        };
         // 记录剪贴板现有类型（诊断用）
         let raw_types: Option<Retained<NSArray>> = unsafe { msg_send![&pb, types] };
         let mut types: Vec<String> = Vec::new();
@@ -156,74 +162,65 @@ pub async fn copy_into(parent: String, sources: Vec<String>) -> Result<Vec<Strin
         .map_err(|e| e.to_string())?
 }
 
-/// 移动文件/文件夹到目标目录（应用内剪切 ⌘X → ⌘V）：
-/// 逐项复制成功后删除源；已在目标目录内的源跳过（Finder 同语义：原地剪切无效果）。
-#[tauri::command]
-pub async fn move_into(parent: String, sources: Vec<String>) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || move_into_inner(&parent, &sources))
-        .await
-        .map_err(|e| e.to_string())?
+/// 跳过原地移动时 to 和 error 均为空。必须保留来源，部分失败时无法靠数组下标推断映射。
+#[derive(serde::Serialize)]
+pub struct MoveResult {
+    from: String,
+    to: Option<String>,
+    error: Option<String>,
 }
 
-fn move_into_inner(parent: &str, sources: &[String]) -> Result<Vec<String>, String> {
+#[tauri::command]
+pub async fn move_into(
+    window: tauri::WebviewWindow,
+    parent: String,
+    sources: Vec<String>,
+) -> Result<Vec<MoveResult>, String> {
+    let results = tauri::async_runtime::spawn_blocking(move || move_into_inner(&parent, &sources))
+        .await
+        .map_err(|e| e.to_string())??;
+    emit_moved(
+        &window,
+        results.iter().filter_map(|item| Some((item.from.as_str(), item.to.as_deref()?))),
+    );
+    Ok(results)
+}
+
+pub(crate) fn emit_moved<'a>(window: &tauri::WebviewWindow, pairs: impl Iterator<Item = (&'a str, &'a str)>) {
+    use serde_json::json;
+    use tauri::Emitter;
+    let pairs: Vec<_> = pairs.map(|(from, to)| json!({ "from": from, "to": to })).collect();
+    if !pairs.is_empty() {
+        // 应用内剪切能跨窗口，只有发起窗口会收到 IPC 返回值。
+        let _ = window.emit("fs://moved", json!({ "origin": window.label(), "pairs": pairs }));
+    }
+}
+
+fn move_into_inner(parent: &str, sources: &[String]) -> Result<Vec<MoveResult>, String> {
     let parent = Path::new(parent);
     if !parent.is_dir() {
         return Err("目标目录不存在".to_string());
     }
-    let mut created = Vec::new();
-    let mut errors = Vec::new();
-    for src in sources {
-        let src_path = Path::new(src);
-        // 源就在目标目录内：移动无意义（重名会变成 "xxx 2"），直接跳过
-        if src_path.parent().map(|p| p == parent).unwrap_or(false) {
-            continue;
-        }
-        match copy_one_with_rename(parent, src_path) {
-            Ok(dst) => {
-                // 复制成功后才删源：失败保留原文件，报错即可
-                let rm = if src_path.is_dir() {
-                    std::fs::remove_dir_all(src_path)
-                } else {
-                    std::fs::remove_file(src_path)
-                };
-                match rm {
-                    Ok(()) => created.push(dst),
-                    Err(e) => errors.push(format!("{}（副本已创建，删除源失败：{e}）", src_path.display())),
-                }
+    let mut results = Vec::with_capacity(sources.len());
+    for from in sources {
+        let src = Path::new(from);
+        let mut item = MoveResult { from: from.clone(), to: None, error: None };
+        if src.parent().is_some_and(|dir| crate::git::same_dir(dir, parent)) {
+            item.error = fs::symlink_metadata(src).err().map(|e| e.to_string());
+        } else {
+            match destination(parent, src).and_then(|dst| move_unique(src, &dst)) {
+                Ok(path) => item.to = Some(path.to_string_lossy().into_owned()),
+                Err(e) => item.error = Some(e.to_string()),
             }
-            Err(e) => errors.push(format!("{}：{e}", src_path.display())),
         }
+        results.push(item);
     }
-    if created.is_empty() && !errors.is_empty() {
-        return Err(errors.join("、"));
-    }
-    Ok(created)
+    Ok(results)
 }
 
-/// 把单个源复制进 parent（重名自动加序号），返回目标路径。
-fn copy_one_with_rename(parent: &Path, src_path: &Path) -> Result<String, String> {
-    if !src_path.exists() {
-        return Err("源不存在".to_string());
-    }
-    if src_path.is_dir() && parent.starts_with(src_path) {
-        return Err(format!("不能把「{}」复制到自身内部", src_path.display()));
-    }
-    let Some(name) = src_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-        return Err("无效路径".to_string());
-    };
-    // Finder 式重名处理："name 2.txt"（序号插在扩展名之前）
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !e.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name.clone(), String::new()),
-    };
-    let mut target = parent.join(&name);
-    let mut i = 2;
-    while target.exists() {
-        target = parent.join(format!("{stem} {i}{ext}"));
-        i += 1;
-    }
-    copy_recursive(src_path, &target)?;
-    Ok(target.to_string_lossy().into_owned())
+fn destination(parent: &Path, src: &Path) -> io::Result<PathBuf> {
+    let name = src.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(parent.join(name))
 }
 
 fn copy_into_inner(parent: &str, sources: &[String]) -> Result<Vec<String>, String> {
@@ -234,33 +231,15 @@ fn copy_into_inner(parent: &str, sources: &[String]) -> Result<Vec<String>, Stri
     let mut created = Vec::new();
     let mut missing = Vec::new();
     for src in sources {
-        let src_path = Path::new(src);
-        if !src_path.exists() {
-            // 缺失的源跳过而非整体失败：其余文件照常复制，
-            // 只有全部缺失才视为错误（Finder 粘贴部分丢失文件也是跳过）
+        let path = Path::new(src);
+        // Finder 的多项粘贴允许部分源已被移走；断链本身仍是可以复制的对象。
+        if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             missing.push(src.clone());
             continue;
         }
-        // 防止把目录复制进自身内部（无限递归）
-        if src_path.is_dir() && parent.starts_with(src_path) {
-            return Err(format!("不能把「{}」复制到自身内部", src_path.display()));
-        }
-        let Some(name) = src_path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            continue;
-        };
-        // Finder 式重名处理："name 2.txt"（序号插在扩展名之前）
-        let (stem, ext) = match name.rsplit_once('.') {
-            Some((s, e)) if !e.is_empty() => (s.to_string(), format!(".{e}")),
-            _ => (name.clone(), String::new()),
-        };
-        let mut target = parent.join(&name);
-        let mut i = 2;
-        while target.exists() {
-            target = parent.join(format!("{stem} {i}{ext}"));
-            i += 1;
-        }
-        copy_recursive(src_path, &target)?;
-        created.push(target.to_string_lossy().into_owned());
+        let target = destination(parent, path).map_err(|e| e.to_string())?;
+        let actual = copy_unique(path, &target, false).map_err(|e| format!("{}：{e}", path.display()))?;
+        created.push(actual.to_string_lossy().into_owned());
     }
     if created.is_empty() && !missing.is_empty() {
         return Err(format!("源不存在：{}", missing.join("、")));
@@ -268,19 +247,164 @@ fn copy_into_inner(parent: &str, sources: &[String]) -> Result<Vec<String>, Stri
     Ok(created)
 }
 
-pub(crate) fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    if src.is_dir() {
-        std::fs::create_dir_all(dst).map_err(|e| format!("创建目录失败：{e}"))?;
-        for entry in std::fs::read_dir(src).map_err(|e| format!("读取目录失败：{e}"))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
-        }
+/// exists + rename 存在竞态，两个窗口可能同时把同名项送到同一个废纸篓路径。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(src.as_os_str().as_bytes())?;
+    let to = CString::new(dst.as_os_str().as_bytes())?;
+    // 两个 CString 都存活到调用结束，路径中的内嵌 NUL 已被拒绝。
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if rc == 0 {
         Ok(())
     } else {
-        std::fs::copy(src, dst)
-            .map(|_| ())
-            .map_err(|e| format!("复制文件失败：{e}"))
+        Err(io::Error::last_os_error())
     }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn rename_exclusive(_src: &Path, _dst: &Path) -> io::Result<()> {
+    // 未接入平台的排他改名接口时，不能退回可能覆盖目标的 fs::rename。
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn rename_unique(src: &Path, dst: &Path) -> io::Result<PathBuf> {
+    let mut candidate = dst.to_path_buf();
+    let mut n = 2;
+    loop {
+        match rename_exclusive(src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let mut name = dst.file_stem().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
+                name.push(format!(" {n}"));
+                if let Some(ext) = dst.extension() {
+                    name.push(".");
+                    name.push(ext);
+                }
+                candidate.set_file_name(name);
+                n += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(crate) fn move_unique(src: &Path, dst: &Path) -> io::Result<PathBuf> {
+    match rename_unique(src, dst) {
+        // 仅跨卷需要复制，权限不足或源消失时不能把半成品留在目标目录。
+        #[cfg(unix)]
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_unique(src, dst, true),
+        result => result,
+    }
+}
+
+fn copy_unique(src: &Path, dst: &Path, remove_source: bool) -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = dst.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    // 只判定真实目录，符号链接要原样搬运。父路径可能经由符号链接绕回源目录。
+    if fs::symlink_metadata(src)?.is_dir() && parent.canonicalize()?.starts_with(src.canonicalize()?) {
+        return Err(io::Error::other(format!("不能把「{}」复制到自身内部", src.display())));
+    }
+    // 先在目标卷的独占目录里复制，成功后一次性发布，撞名重试时也不必重新拷贝大文件。
+    let builder = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+    let stage = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".ark-copy-{}-{seq}", std::process::id()));
+        match builder.create(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let tmp = stage.join("item");
+    let mut sources = remove_source.then(Vec::new);
+    let result = copy_recursive(src, &tmp, &mut sources).and_then(|()| rename_unique(&tmp, dst));
+    let _ = fs::remove_dir_all(stage);
+    let actual = result?;
+    #[cfg(unix)]
+    if let Some(sources) = sources {
+        remove_copied(&sources).map_err(|e| {
+            io::Error::other(format!("副本已创建于 {}，删除源失败：{e}", actual.display()))
+        })?;
+    }
+    Ok(actual)
+}
+
+fn copy_recursive(src: &Path, dst: &Path, sources: &mut Option<Vec<(PathBuf, fs::Metadata)>>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_symlink() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
+        #[cfg(not(unix))]
+        return Err(io::ErrorKind::Unsupported.into());
+    } else if meta.is_dir() {
+        fs::create_dir(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dst.join(entry.file_name()), sources)?;
+        }
+        fs::set_permissions(dst, meta.permissions())?;
+    } else if meta.is_file() {
+        // 大小写敏感卷移到不敏感卷时，两个源文件名可能映射到同一个目标。
+        match fs::symlink_metadata(dst) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, dst.display().to_string())),
+        }
+        fs::copy(src, dst)?;
+    } else {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, src.display().to_string()));
+    }
+    if let Some(list) = sources {
+        list.push((src.to_path_buf(), meta));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_copied(path: &Path, before: &fs::Metadata, check_size_and_time: bool) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let now = fs::symlink_metadata(path)?;
+    if now.dev() != before.dev()
+        || now.ino() != before.ino()
+        || (check_size_and_time && (now.len() != before.len() || now.modified()? != before.modified()?))
+    {
+        return Err(io::Error::other(format!("复制期间源已变更：{}", path.display())));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_copied_entry(path: &Path, before: &fs::Metadata) -> io::Result<()> {
+    // 整批预检后源还可能被替换。删除子项会改变目录大小和时间，目录只复核身份。
+    verify_copied(path, before, !before.is_dir())?;
+    if before.is_dir() {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(unix)]
+fn remove_copied(sources: &[(PathBuf, fs::Metadata)]) -> io::Result<()> {
+    // 跨卷复制可能持续数分钟，先核对整个快照，再按子项优先顺序逐项删除；
+    // remove_dir_all 会误删复制期间才出现、在目标中没有副本的文件。
+    for (path, before) in sources {
+        verify_copied(path, before, true)?;
+    }
+    for (path, meta) in sources {
+        remove_copied_entry(path, meta)?;
+    }
+    Ok(())
 }
 
 /// 应用内文件剪贴板（⌘C/⌘X）：路径 + 是否剪切 + 写入时的系统剪贴板
@@ -503,6 +627,111 @@ mod tests {
         assert!(err.is_err());
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&src).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_reports_skips_failures_and_actual_targets() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let root = tmp_dir("mixed-move");
+        let dst = root.join("dst");
+        let alias = root.join("alias");
+        fs::create_dir(&dst).unwrap();
+        symlink(&dst, &alias).unwrap();
+        let old = dst.join("a.txt");
+        let src = root.join("a.txt");
+        fs::write(&old, "existing").unwrap();
+        fs::write(&src, "new").unwrap();
+        let ino = src.metadata().unwrap().ino();
+        let sources = [root.join("missing"), alias.join("a.txt"), src]
+            .map(|path| path.to_string_lossy().into_owned());
+        let result = move_into_inner(dst.to_str().unwrap(), &sources).unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].from, sources[0]);
+        assert!(result[0].error.is_some() && result[0].to.is_none());
+        assert!(result[1].error.is_none() && result[1].to.is_none());
+        let actual = dst.join("a 2.txt");
+        assert_eq!(result[2].from, sources[2]);
+        assert_eq!(result[2].to.as_deref(), actual.to_str());
+        assert!(result[2].error.is_none());
+        assert_eq!(actual.metadata().unwrap().ino(), ino);
+        assert_eq!(fs::read_to_string(&old).unwrap(), "existing");
+        assert_eq!(fs::read_to_string(&actual).unwrap(), "new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_and_move_preserve_links_and_skip_dangling_destinations() {
+        use std::os::unix::fs::symlink;
+        let root = tmp_dir("links");
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        symlink(".", src.join("self")).unwrap();
+        symlink("../missing", src.join("broken")).unwrap();
+        symlink("src", root.join("alias")).unwrap();
+        assert!(copy_unique(&src, &root.join("alias/sub"), false).is_err());
+
+        let occupied = root.join("occupied");
+        symlink("missing", &occupied).unwrap();
+        let copy = copy_unique(&src, &occupied, false).unwrap();
+        assert_eq!(copy, root.join("occupied 2"));
+        assert_eq!(fs::read_link(&occupied).unwrap(), Path::new("missing"));
+        assert_eq!(fs::read_link(copy.join("self")).unwrap(), Path::new("."));
+        assert_eq!(fs::read_link(copy.join("broken")).unwrap(), Path::new("../missing"));
+
+        // 不依赖外置磁盘，直接覆盖 EXDEV 时执行的复制删除分支。
+        let moved = copy_unique(&src, &root.join("other"), true).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read_link(moved.join("self")).unwrap(), Path::new("."));
+        assert_eq!(fs::read_link(moved.join("broken")).unwrap(), Path::new("../missing"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_rechecks_files_and_directories_after_batch_verification() {
+        let root = tmp_dir("recheck");
+        let file = root.join("file");
+        let dir = root.join("dir");
+        fs::write(&file, "old").unwrap();
+        fs::create_dir(&dir).unwrap();
+        let old_file = file.symlink_metadata().unwrap();
+        let old_dir = dir.symlink_metadata().unwrap();
+        verify_copied(&file, &old_file, true).unwrap();
+        verify_copied(&dir, &old_dir, true).unwrap();
+
+        // 精确模拟预检后发生同长度改写、同名目录被替换，不依赖线程调度。
+        fs::write(&file, "new").unwrap();
+        fs::File::open(&file).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        fs::rename(&dir, root.join("original")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(remove_copied_entry(&file, &old_file).is_err());
+        assert!(remove_copied_entry(&dir, &old_dir).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert!(dir.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_publish_or_stale_copy_never_removes_source() {
+        let root = tmp_dir("changed");
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        let original = src.join("file");
+        fs::write(&original, "before").unwrap();
+        let mut sources = Some(Vec::new());
+        copy_recursive(&src, &root.join("dst"), &mut sources).unwrap();
+        fs::write(&original, "after edit").unwrap();
+        assert!(remove_copied(sources.as_deref().unwrap()).is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "after edit");
+
+        // 超长文件名只在最终发布时失败，不能误删源或残留中间文件。
+        assert!(copy_unique(&src, &root.join("x".repeat(4096)), true).is_err());
+        assert!(original.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

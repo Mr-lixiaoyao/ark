@@ -24,6 +24,7 @@ import {
   hotExitSave,
   gitFileAtHead,
   gitFileAtRev,
+  gitStatus,
   listProjects,
   logAdd,
   pathType,
@@ -66,6 +67,7 @@ import {
   type SshHost,
   type TreeNode,
   type GitInfo,
+  type GitStatus,
 } from "./api";
 import { SIDEBAR_MIN, clampSidebarWidth, Sidebar, type View } from "./components/Sidebar";
 import { ProjectList } from "./components/ProjectList";
@@ -85,7 +87,7 @@ import { applyHotExitDrafts, type HotExitDraft } from "./hot-exit";
 import type { SortKey } from "./tree-sort";
 import { movePairs, remapTabsAfterMove, type MovePair } from "./tab-move";
 import type { DropMode } from "./tree-drag";
-import { needsRevealFallback } from "./tree-reveal";
+import { isPathInProject, needsRevealFallback } from "./tree-reveal";
 import type { ChangeFileActions } from "./components/GitPanel";
 // 编辑器区（含 Monaco ~4MB）懒加载：项目总览/列表秒开，首次打开文件时才拉取
 const EditorArea = lazy(() =>
@@ -225,14 +227,14 @@ export default function App() {
   const activeRepoRef = useRef<string | null>(null);
   activeRepoRef.current = activeRepoPath;
   // 文件树刷新信号：paths=null 整树重载（切项目/git 操作/手动刷新）；带路径走增量（tree-refresh）
-  const [treeRefresh, setTreeRefresh] = useState<{ seq: number; paths: string[] | null }>({ seq: 0, paths: null });
+  const [treeRefresh, setTreeRefresh] = useState<{ seq: number; paths: string[] | null; force?: boolean }>({ seq: 0, paths: null });
   // Git 面板重读信号：文件树/右键菜单改了工作区（新建、重命名、删除、.gitignore）时
   // 让面板重读状态列表。刻意与 handleGitChanged 分开——后者是面板自己操作完回调过来的，
   // 复用它会让"刷新 → 回调 → 再刷新"打成死循环
   const commitDrafts = useRef(new Map<string, string>());
   const [worktreeRefresh, setWorktreeRefresh] = useState(0);
   const [gitPanelRefresh, setGitPanelRefresh] = useState(0);
-  const bumpTree = useCallback(() => setTreeRefresh((r) => ({ seq: r.seq + 1, paths: null })), []);
+  const bumpTree = useCallback((force = true) => setTreeRefresh((r) => ({ seq: r.seq + 1, paths: null, force })), []);
   const bumpTreePaths = useCallback((paths: string[]) => setTreeRefresh((r) => ({ seq: r.seq + 1, paths })), []);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -573,7 +575,8 @@ export default function App() {
       const active = (termTbRef.current?.sessions ?? []).some(
         (session) => session.kind === "ssh" && session.hostId === host.id && !session.disconnected,
       );
-      if (active) {
+      const hasRemoteFile = tabsRef.current.some((tab) => tab.kind === "file" && tab.remote?.hostId === host.id);
+      if (active || hasRemoteFile || connectingHostsRef.current.has(host.id)) {
         showError(tr("hosts.removeBusy"));
         return;
       }
@@ -592,7 +595,7 @@ export default function App() {
         await refreshHosts();
         showToast(tr("hosts.removed", { label: host.label }), "success");
       } catch (e) {
-        showError(String(e));
+        showError(tr(String(e)));
       }
     },
     [askConfirm, tr, refreshHosts, showError, showToast, remoteHostId],
@@ -1034,13 +1037,18 @@ export default function App() {
     });
   }, []);
 
+  const badgeRequests = useRef(new Map<string, symbol>());
   const refreshBadge = useCallback(
     async (path: string) => {
+      const token = Symbol();
+      badgeRequests.current.set(path, token);
       try {
         const info = await getGitInfo(path);
-        applyGitInfo(path, info);
+        if (badgeRequests.current.get(path) === token) applyGitInfo(path, info);
       } catch {
         // 徽标刷新失败静默
+      } finally {
+        if (badgeRequests.current.get(path) === token) badgeRequests.current.delete(path);
       }
     },
     [applyGitInfo],
@@ -1058,7 +1066,54 @@ export default function App() {
     return info;
   }, []);
 
+  // 面板已经扫描过的状态直接用于徽标和仓库头。只重读着色变化的已展开目录。
+  const previousStatus = useRef<{ root: string; files: Map<string, string> } | null>(null);
+  const handleStatusLoaded = useCallback((root: string, status: GitStatus) => {
+    const proj = selectedRef.current;
+    if (!proj || root !== (activeRepoRef.current ?? proj.path)) return;
+    const info = { is_git: status.is_git, branch: status.branch, dirty_count: status.files.length };
+    repoInfoSeq.current++;
+    setActiveRepoGit((prev) => prev?.is_git === info.is_git && prev.branch === info.branch &&
+      prev.dirty_count === info.dirty_count ? prev : info);
+    if (proj.path === root) {
+      badgeRequests.current.delete(root);
+      applyGitInfo(root, info);
+    }
+    const previous = previousStatus.current;
+    const files = new Map(status.files.map((f) => [f.path, f.kind + "/" + (f.worktree_kind ?? "")]));
+    previousStatus.current = { root, files };
+    if (!previous || previous.root !== root) return;
+    const changed: string[] = [];
+    for (const [path, kind] of files) {
+      if (previous.files.get(path) !== kind) changed.push(joinPath(root, path));
+    }
+    for (const path of previous.files.keys()) {
+      if (!files.has(path)) changed.push(joinPath(root, path));
+    }
+    if (!changed.length) return;
+    // 直接把仓库子目录当项目打开时，变更路径相对外层仓库，无法拼到项目根上。
+    if (!activeRepoRef.current) bumpTree(false);
+    else bumpTreePaths(changed);
+  }, [applyGitInfo, bumpTree, bumpTreePaths]);
+
+  const refreshWorktree = useCallback((includeHistory = false) => {
+    if (sidebarOpenRef.current) {
+      if (includeHistory) setGitPanelRefresh((n) => n + 1);
+      else setWorktreeRefresh((n) => n + 1);
+      return;
+    }
+    // 折叠侧栏会卸载 GitPanel，此时只递增刷新信号没有消费者。
+    const proj = selectedRef.current;
+    const root = activeRepoRef.current ?? (proj?.is_git ? proj.path : null);
+    if (!root) return;
+    const seq = ++repoInfoSeq.current;
+    void gitStatus(root, true).then((status) => {
+      if (seq === repoInfoSeq.current) handleStatusLoaded(root, status);
+    }).catch(() => { /* 后台刷新失败，保留上一份状态 */ });
+  }, [handleStatusLoaded]);
+
   const resetRepos = useCallback(() => {
+    previousStatus.current = null;
     discoverySeq.current++;
     repoInfoSeq.current++;
     activeRepoRef.current = null;
@@ -1332,12 +1387,9 @@ export default function App() {
   const afterFsChange = useCallback(async () => {
     const proj = selectedRef.current;
     if (!proj) return;
-    setGitPanelRefresh((n) => n + 1);
-    void refreshBadge(proj.path);
-    // 树操作也改了工作区：状态栏的 activeRepoGit 要跟 GitPanel 的操作一样，
-    // 经 handleGitChanged → getGitInfo(activeRepo) 刷新（含 bumpTree 与 diff 重读）
     handleGitChangedRef.current();
-  }, [refreshBadge]);
+    refreshWorktree(true);
+  }, [refreshWorktree]);
 
   /** p 是否等于 ancestor 或在它的子树内（路径边界判断，别用裸 startsWith） */
   const isUnder = (p: string, ancestor: string) => p === ancestor || p.startsWith(`${ancestor}/`);
@@ -1345,7 +1397,7 @@ export default function App() {
   /** 标签跟随路径变更（移动/重命名）：active 被关时激活最后一个，还在树上就跟着切 */
   const applyTabRemap = useCallback((pairs: MovePair[]) => {
     if (pairs.length === 0) return;
-    const remapped = remapTabsAfterMove(tabsRef.current, pairs);
+    const remapped = remapTabsAfterMove(tabsRef.current, pairs, liveContentsRef.current);
     if (!remapped) return;
     setTabs(remapped.tabs);
     const next = remapped.idMap.get(activeTabIdRef.current ?? "");
@@ -1356,37 +1408,47 @@ export default function App() {
     }
   }, []);
 
-  /**
-   * 搬运（拖动 / 「移动到…」共用）。与「剪切→粘贴」走同一对后端命令，额外做两件事：
-   * ① 拒绝搬走有未保存改动的文件（标签的 tabId 就是路径，一改就会被重建、丢编辑内容）；
-   * ② 干净的标签跟着改路径，否则 ⌘S 会写回旧位置、把刚搬走的文件「复活」一份。
-   */
-  const performMove = useCallback(async (sources: string[], dir: string, mode: DropMode) => {
+  useEffect(() => subscribeEvent(() =>
+    listen<{ origin: string; pairs: MovePair[] }>("fs://moved", ({ payload }) => {
+      // 剪切和粘贴可来自不同窗口。发起窗口以 IPC 返回值为准，避免重放。
+      if (payload.origin !== getCurrentWindow().label) applyTabRemap(payload.pairs);
+    }),
+  ), [applyTabRemap]);
+
+  const handleMove = useCallback(async (sources: string[], dir: string, mode: DropMode): Promise<string[]> => {
     const proj = selectedRef.current;
-    if (!proj || sources.length === 0) return;
-    const hit = (path: string) => sources.some((src) => isUnder(path, src));
-    const dirty = tabsRef.current.find((t) => t.kind === "file" && !t.remote && t.dirty && hit(t.path));
+    if (!proj || sources.length === 0) return [];
+    const dirty = mode === "move" && blockingDirtyTab(tabsRef.current, sources);
     if (dirty) {
       showToast(tr("tree.dragDirty", { name: dirty.name }), "warning", 5000);
-      return;
+      return [];
     }
-    // 先收集实际创建的路径：后端部分失败时只静默少返回几项，标签不能瞎配
-    const created = mode === "copy" ? await copyInto(dir, sources) : await moveInto(dir, sources);
-    if (mode === "move") applyTabRemap(movePairs(sources, created) ?? []);
-    const name = dir === proj.path ? proj.name : (dir.split("/").pop() ?? dir);
-    if (created.length > 0) {
-      showToast(tr(mode === "copy" ? "tree.copiedTo" : "tree.movedTo", { n: created.length, name }), "success");
-    }
-    await afterFsChange();
-  }, [applyTabRemap, tr, showToast, afterFsChange]);
-
-  const handleMove = useCallback(async (sources: string[], dir: string, mode: DropMode) => {
     try {
-      await performMove(sources, dir, mode);
+      const name = dir === proj.path ? proj.name : (dir.split("/").pop() ?? dir);
+      if (mode === "copy") {
+        const created = await copyInto(dir, sources);
+        if (created.length) {
+          showToast(tr("tree.copiedTo", { n: created.length, name }), "success");
+          await afterFsChange();
+        }
+        return [];
+      }
+      const results = await moveInto(dir, sources);
+      const pairs = movePairs(results);
+      const errors = results.filter((r) => r.error).map((r) => r.from + " — " + r.error);
+      applyTabRemap(pairs);
+      if (errors.length) showError(errors.join("\n"));
+      else if (pairs.length) showToast(tr("tree.movedTo", { n: pairs.length, name }), "success");
+      if (pairs.length || errors.length) {
+        void logAdd("info", "ui", `移动：${pairs.map((pair) => pair.to).join(", ")}`);
+        await afterFsChange();
+      }
+      return pairs.map((pair) => pair.from);
     } catch (e) {
       showError(String(e));
+      return [];
     }
-  }, [performMove, showError]);
+  }, [applyTabRemap, tr, showToast, showError, afterFsChange]);
 
   /** 「移动到…/复制到…」：系统目录选择器选目标，之后与拖动同一条路径 */
   const handleMoveTo = useCallback(async (sources: string[], mode: DropMode) => {
@@ -1405,11 +1467,11 @@ export default function App() {
         showError(tr("tree.dragNoTarget"));
         return;
       }
-      await performMove(sources, picked, mode);
+      await handleMove(sources, picked, mode);
     } catch (e) {
       showError(String(e));
     }
-  }, [performMove, showError, tr]);
+  }, [handleMove, showError, tr]);
 
   /** 行内新建：失败直接把异常抛回输入框（它负责显示错误并保持打开） */
   const handleTreeCreate = useCallback(async (dirPath: string, name: string, kind: "file" | "dir") => {
@@ -1425,7 +1487,7 @@ export default function App() {
    */
   const renameTo = useCallback(async (node: TreeNode, name: string) => {
     if (name === node.name) return;
-    const dirty = tabsRef.current.find((t) => t.kind === "file" && !t.remote && t.dirty && isUnder(t.path, node.path));
+    const dirty = blockingDirtyTab(tabsRef.current, [node.path]);
     if (dirty) {
       showToast(tr("tree.dragDirty", { name: dirty.name }), "warning", 5000);
       throw new Error(tr("tree.dragDirty", { name: dirty.name }));
@@ -1494,7 +1556,11 @@ export default function App() {
       );
     }
     // 删目录要连带关掉子树里的标签：只比精确路径会留下一堆指向已不存在路径的标签
-    const remaining = tabsRef.current.filter((t) => !nodes.some((n) => isUnder(t.path, n.path)));
+    // 失败项仍在原地。删除等待期间新输入的内容也不能随标签丢掉。
+    const deleted = nodes.filter((_, i) => results[i].status === "fulfilled");
+    const remaining = tabsRef.current.filter((t) =>
+      (t.kind === "file" && t.remote) || t.dirty || !deleted.some((n) => isUnder(t.path, n.path)),
+    );
     setTabs(remaining);
     if (!remaining.some((t) => t.tabId === activeTabIdRef.current)) {
       setActiveTabId(remaining.length > 0 ? remaining[remaining.length - 1].tabId : null);
@@ -1821,6 +1887,7 @@ export default function App() {
 
   // 文件变化事件：刷新文件树（节流）+ 外部修改巡检
   useEffect(() => {
+    let changedRepo: string | null = null;
     let pendingPaths: string[] = []; // watcher 路径累积：节流窗口内合并，到期一次增量刷新
     const off = subscribeEvent(() => listen<string[]>("fs://changed", (event) => {
       const paths = event.payload;
@@ -1845,14 +1912,18 @@ export default function App() {
       for (const t of tabsRef.current) {
         if (t.kind === "diff" && paths.includes(t.path)) void refreshDiffTab(t.tabId);
       }
-      // 徽标（分支名 + 脏文件数）：在终端 git checkout / stash、外部工具改文件时
-      // 只有 watcher 能发现。节流 3s 是因为一次保存会连发多个事件，每个都全仓
-      // status 会把编辑卡成幻灯片；后端 status_map_cached 再兜 30s TTL，两层都挡。
-      if (selectedRef.current && badgeTimer.current === 0) {
+      // 一次保存会连发多个事件，3s 内只请求一次最新快照，避免每条事件都扫全仓。
+      const project = selectedRef.current;
+      const root = activeRepoRef.current ?? (project?.is_git ? project.path : null);
+      if (root && paths.some((path) => isPathInProject(root, path))) changedRepo = root;
+      if (project && badgeTimer.current === 0 && paths.some((path) => isPathInProject(project.path, path))) {
         badgeTimer.current = window.setTimeout(() => {
           badgeTimer.current = 0;
           const cur = selectedRef.current;
-          if (cur) void refreshBadge(cur.path);
+          const active = activeRepoRef.current ?? (cur?.is_git ? cur.path : null);
+          if (active && active === changedRepo) refreshWorktree();
+          if (cur && (cur.path !== active || active !== changedRepo)) void refreshBadge(cur.path);
+          changedRepo = null;
         }, 3000);
       }
     }));
@@ -1870,6 +1941,7 @@ export default function App() {
     const off = subscribeEvent(() =>
       listen("fs://overflow", () => {
         bumpTree();
+        refreshWorktree();
         for (const tab of tabsRef.current) {
           if (tab.kind === "file") void disk.revalidate(tab.path, true);
         }
@@ -2044,22 +2116,28 @@ export default function App() {
       activateEditorLocation(target, { record: location?.record, revealPosition: location?.line !== undefined });
       return;
     }
+    const loadingToken = Symbol();
     setTabs((prev) => [
       ...prev,
-      { kind: "file", tabId, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0, gitVersion: 0, diskStamp: "", externalModified: false },
+      { kind: "file", tabId, loadingToken, name: node.name, path: node.path, content: null, binary: false, dirty: false, reloadToken: 0, gitVersion: 0, diskStamp: "", externalModified: false },
     ]);
     activateEditorLocation(target, { record: location?.record, revealPosition: location?.line !== undefined });
     try {
       const fc = await readFile(node.path);
       setTabs((prev) =>
         prev.map((t) =>
-          t.tabId === tabId ? { ...t, content: fc.content, binary: fc.binary, diskStamp: fc.stamp } : t,
+          t.kind === "file" && t.loadingToken === loadingToken
+            ? { ...t, loadingToken: undefined, content: fc.content, binary: fc.binary, diskStamp: fc.stamp }
+            : t,
         ),
       );
     } catch (e) {
-      const remaining = tabsRef.current.filter((t) => t.tabId !== tabId);
-      setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
-      setActiveTabId((id) => id === tabId ? remaining[remaining.length - 1]?.tabId ?? null : id);
+      const matches = (t: Tab) => t.kind === "file" && t.loadingToken === loadingToken;
+      const failed = tabsRef.current.find(matches);
+      if (!failed && tabsRef.current.some((t) => t.tabId === tabId)) return;
+      const remaining = tabsRef.current.filter((t) => !matches(t));
+      setTabs((prev) => prev.filter((t) => !matches(t)));
+      setActiveTabId((id) => id === (failed?.tabId ?? tabId) ? remaining[remaining.length - 1]?.tabId ?? null : id);
       showError(String(e));
     }
   }, [showError, navigateTo, activateEditorLocation, disk]);
@@ -2396,7 +2474,7 @@ export default function App() {
     try {
       const [head, current] = await Promise.all([
         gitFileAtHead(tab.repoRoot, tab.relPath),
-        readFile(tab.path),
+        readFile(tab.path, true),
       ]);
       if (current.binary) return;
       // 读取期间又发起了一次更晚的重读（watcher / 保存 / 激活都会触发）：
@@ -2417,7 +2495,8 @@ export default function App() {
   const handleGitChanged = useCallback(() => {
     const proj = selectedRef.current;
     if (!proj) return;
-    bumpTree();
+    // 单仓库已有 GitPanel 强刷，树复用同一快照。多仓库仍要更新其他仓库。
+    bumpTree(!proj.is_git || (activeRepoRef.current !== null && activeRepoRef.current !== proj.path));
     // Git 操作后 HEAD / 工作区会变：干净的工作区 diff 重读（脏的跳过）
     for (const t of tabsRef.current) {
       if (t.kind === "diff") void refreshDiffTab(t.tabId);
@@ -2439,8 +2518,8 @@ export default function App() {
   /// 状态栏切分支成功后：树、徽标之外，常驻的 Git 面板也要重读（变更列表/历史都变了）
   const handleBranchSwitched = useCallback(() => {
     handleGitChanged();
-    setGitPanelRefresh((n) => n + 1);
-  }, [handleGitChanged]);
+    refreshWorktree(true);
+  }, [handleGitChanged, refreshWorktree]);
 
   // 标签激活即巡检 diff：切回一个放了很久的干净 diff 时读到最新 HEAD / 工作区
   useEffect(() => {
@@ -2468,7 +2547,8 @@ export default function App() {
     }
     // diff tab 必须存绝对路径：相对路径会导致跨项目 tab 串台、保存时写错位置
     const absPath = joinPath(base, file);
-    const existing = tabsRef.current.find((t) => t.kind === "diff" && t.path === absPath);
+    const tabId = absPath + "@@diff";
+    const existing = tabsRef.current.find((t) => t.tabId === tabId);
     if (existing) {
       // 重新点了同一个变更文件：内容可能早已变了（保存 / 外部改动 / HEAD 变了），
       // 干净的 diff 要重读，不能只把旧标签切出来
@@ -2482,24 +2562,27 @@ export default function App() {
     openingDiffRef.current.add(absPath);
     try {
       const [head, current] = await Promise.all([
-        gitFileAtHead(base, file),
-        readFile(absPath),
+        kind === "deleted" ? gitFileAtRev(base, file, "HEAD") : gitFileAtHead(base, file),
+        readFile(absPath, kind === "deleted"),
       ]);
-      if (current.binary) {
+      if (head && typeof head === "object" && head.kind === "too_large") {
+        showToast(tr("ed.tooLargeDiff"), "warning");
+        return;
+      }
+      if (current.binary || (head && typeof head === "object" && head.kind === "binary")) {
         showToast(tr("ed.binaryDiff"), "warning");
         return;
       }
       const name = file.split("/").pop() ?? file;
-      const tabId = `${absPath}@@diff`;
       diffRefreshSeqRef.current.set(tabId, (diffRefreshSeqRef.current.get(tabId) ?? 0) + 1);
       setTabs((prev) => [
-        ...prev.filter((t) => !(t.kind === "diff" && t.path === absPath)),
+        ...prev.filter((t) => t.tabId !== tabId),
         {
           kind: "diff",
           tabId,
           name,
           path: absPath,
-          head: head ?? "",
+          head: typeof head === "string" ? head : head?.text ?? "",
           worktree: current.content,
           dirty: false,
           repoRoot: base,
@@ -2626,9 +2709,8 @@ export default function App() {
         ),
       );
       showToast(tr("ed.saved", { name: tab.name }), "success");
-      if (selectedRef.current) void refreshBadge(selectedRef.current.path);
       // 普通保存不会改变提交历史或 stash。
-      setWorktreeRefresh((n) => n + 1);
+      refreshWorktree();
       // 同一文件若开着「HEAD vs 工作区」diff，也重读（HEAD 侧可能刚被提交/暂存变动）
       for (const t of tabsRef.current) {
         if (t.kind === "diff" && t.path === tab.path) void refreshDiffTab(t.tabId);
@@ -2638,7 +2720,7 @@ export default function App() {
     } finally {
       disk.endSave(tab.path);
     }
-  }, [tr, showError, showToast, refreshBadge, refreshDiffTab]);
+  }, [tr, showError, showToast, refreshDiffTab, refreshWorktree]);
 
   /// diff tab 保存：内容来自编辑器实例，写回文件后关闭 tab
   const handleSaveDiff = useCallback(async (tabId: string, content: string) => {
@@ -2666,10 +2748,9 @@ export default function App() {
       }
       showToast(tr("ed.saved", { name: tab.name }), "success");
       if (selectedRef.current) {
-        void refreshBadge(selectedRef.current.path);
-        void handleGitChanged();
+        handleGitChanged();
       }
-      setGitPanelRefresh((n) => n + 1);
+      refreshWorktree(true);
     } catch (e) {
       showError(String(e));
     } finally {
@@ -2677,7 +2758,7 @@ export default function App() {
     }
     // 同一文件可能另外开着文本标签：diff 保存后按常规巡检刷新它（脏标签只挂冲突标记、不覆盖）
     if (saved) void disk.revalidate(tab.path);
-  }, [tr, showError, showToast, refreshBadge, handleGitChanged, disk]);
+  }, [tr, showError, showToast, handleGitChanged, refreshWorktree, disk]);
 
   /// diff tab 编辑：同步 dirty 状态（内容非受控，保存时从编辑器读取）
   const handleDiffDirtyChange = useCallback((tabId: string, dirty: boolean) => {
@@ -3127,6 +3208,7 @@ export default function App() {
                 onSwitchRepo={switchRepo}
                 onToast={showToast}
                 onGitChanged={handleGitChanged}
+                onStatusLoaded={handleStatusLoaded}
                 onOpenDiff={handleOpenDiff}
                 onOpenCommitFile={handleOpenCommitDiff}
                 fileActions={gitFileActions}

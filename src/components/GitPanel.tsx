@@ -127,6 +127,7 @@ interface Props {
   onSwitchRepo: (root: string) => void;
   onToast: (msg: string) => void;
   onGitChanged: () => void;
+  onStatusLoaded?: (path: string, status: GitStatus) => void;
   /** 点击变更文件：在主编辑区打开 diff tab（新增文件由 App 直接打开工作区） */
   onOpenDiff: (file: string, kind?: string) => void;
   /** 点击提交历史里的文件：打开该提交与父提交的只读 diff */
@@ -398,17 +399,24 @@ const GIT_LOG_DEFAULT_H = 240;
 const GIT_FILE_MIN_H = 120;
 
 export const GitPanel = memo(function GitPanel(props: Props) {
+  // 切走期间仓库也可能变化，尤其是 watcher 的节流定时器尚未触发时。
+  const path = props.project?.path;
+  const lastPath = useRef(path);
+  const switched = lastPath.current !== path;
+  useLayoutEffect(() => { lastPath.current = path; }, [path]);
   // 连菜单及其动作一起按仓库隔离，迟到的异步结果只能更新已卸载的旧面板。
-  return <RepoPanel key={props.project?.path} {...props} />;
+  return <RepoPanel key={path} {...props} switched={switched} />;
 });
 
 function RepoPanel({
+  switched,
   project,
   repos,
   activeRepo,
   onSwitchRepo,
   onToast,
   onGitChanged,
+  onStatusLoaded,
   onOpenDiff,
   onOpenCommitFile,
   fileActions,
@@ -416,7 +424,7 @@ function RepoPanel({
   worktreeSignal = 0,
   commitDrafts,
   ask,
-}: Props) {
+}: Props & { switched: boolean }) {
   const t = useT();
   // 别在渲染体里现算：提交框每敲一个字都会重渲染整个面板，
   // 每渲染一次就重跑一遍 Object.fromEntries + 十几次 t()
@@ -600,15 +608,22 @@ function RepoPanel({
   // 更新，避免每次操作整块闪"加载中"
   const statusRef = useRef<GitStatus | null>(null);
   const statusSeq = useRef(0);
-  const loadStatus = useCallback(async () => {
+  // 仓库切换会卸载旧面板。迟到的旧状态不能再发给仍挂载的 App。
+  const listeners = useRef<Pick<Props, "onStatusLoaded" | "onGitChanged"> | null>(null);
+  useLayoutEffect(() => {
+    if (isGit) listeners.current = { onStatusLoaded, onGitChanged };
+    return () => { listeners.current = null; };
+  }, [isGit, onStatusLoaded, onGitChanged]);
+  const loadStatus = useCallback(async (force: boolean) => {
     if (!projectPath || !isGit) return;
     const seq = ++statusSeq.current;
     try {
       if (statusRef.current === null) setLoading(true);
-      const st = await gitStatus(projectPath);
+      const st = await gitStatus(projectPath, force);
       if (seq !== statusSeq.current) return;
       statusRef.current = st;
       setStatus(st);
+      listeners.current?.onStatusLoaded?.(projectPath, st);
     } catch (e) {
       if (seq === statusSeq.current) return String(e);
     } finally {
@@ -616,27 +631,33 @@ function RepoPanel({
     }
   }, [projectPath, isGit]);
 
-  const refreshStatus = useCallback(async () => {
-    const error = await loadStatus();
+  const refreshStatus = useCallback(async (force: boolean) => {
+    const error = await loadStatus(force);
     if (error) onToast(error);
   }, [loadStatus, onToast]);
 
   // 最近提交：常驻展示，随操作自动刷新（失败静默——非 git 目录等场景）
+  const logsSeq = useRef(0);
   const loadLogs = useCallback(async () => {
     if (!projectPath || !isGit) return;
+    const seq = ++logsSeq.current;
     try {
-      setLogs(await gitLog(projectPath, 60));
+      const next = await gitLog(projectPath, 60);
+      if (seq === logsSeq.current) setLogs(next);
     } catch (e) {
-      return String(e);
+      if (seq === logsSeq.current) return String(e);
     }
   }, [projectPath, isGit]);
   // Stash 列表：失败静默（辅助信息，不打扰当前操作）
+  const stashesSeq = useRef(0);
   const loadStashes = useCallback(async () => {
     if (!projectPath || !isGit) return;
+    const seq = ++stashesSeq.current;
     try {
-      setStashes(await gitStashList(projectPath));
+      const next = await gitStashList(projectPath);
+      if (seq === stashesSeq.current) setStashes(next);
     } catch (e) {
-      return String(e);
+      if (seq === stashesSeq.current) return String(e);
     }
   }, [projectPath, isGit]);
   const commitGraph = useMemo(() => buildCommitGraph(logs ?? []), [logs]);
@@ -679,20 +700,31 @@ function RepoPanel({
     }
   }, [openCommit, commitFiles, commitStats, projectPath, isGit]);
 
+  // 挂载时复用项目徽标和树已有的快照；有明确变更才跳过 TTL。
+  // 同一次渲染收到多个信号时合并刷新，且不回调 onGitChanged 形成刷新循环。
+  const signals = useRef<{ refreshSignal: number; worktreeSignal: number } | null>(null);
   useEffect(() => {
-    if (isGit) {
-      void refreshStatus();
+    const previous = signals.current;
+    if (!isGit) {
+      signals.current = null;
+      return;
+    }
+    signals.current = { refreshSignal, worktreeSignal };
+    if (!previous || previous.refreshSignal !== refreshSignal) {
+      void refreshStatus(switched || previous !== null);
       void loadLogs();
       void loadStashes();
+    } else if (previous.worktreeSignal !== worktreeSignal) {
+      void refreshStatus(true);
     }
-  }, [isGit, refreshStatus, loadLogs, loadStashes]);
+  }, [switched, refreshSignal, worktreeSignal, isGit, refreshStatus, loadLogs, loadStashes]);
 
   const refreshAll = useCallback(async () => {
-    const [statusError, logError, stashError] = await Promise.all([loadStatus(), loadLogs(), loadStashes()]);
+    const [statusError, logError, stashError] = await Promise.all([loadStatus(true), loadLogs(), loadStashes()]);
     if (statusError) onToast(statusError);
-    onGitChanged();
+    listeners.current?.onGitChanged();
     return { statusError, auxiliaryError: logError || stashError };
-  }, [loadStatus, loadLogs, loadStashes, onGitChanged, onToast]);
+  }, [loadStatus, loadLogs, loadStashes, onToast]);
   // 手动刷新按钮：与 refreshAll 的区别只在「要有反馈」——置 refreshing 让 spinner 真的转，
   // 并在结束时用 toast 报告结果。自动化刷新（操作后 / 外部信号）不走这里，避免每次
   // 提交/暂存都弹提示。
@@ -708,23 +740,6 @@ function RepoPanel({
       setRefreshing(false);
     }
   }, [refreshing, refreshAll, onToast, t]);
-  // 外部（文件树 / 变更行右键菜单）改了工作区：重读状态与历史。
-  // 跳过首次渲染——挂载时 projectPath 的 effect 已经读过一遍
-  const refreshSignalRef = useRef(refreshSignal);
-  useEffect(() => {
-    if (refreshSignalRef.current === refreshSignal) return;
-    refreshSignalRef.current = refreshSignal;
-    // 只重读面板自己的数据：调用方（保存 / 文件树操作 / 切分支）已经刷新过树和徽标。
-    // 走 refreshAll 会再调 onGitChanged → 外部又 bump refreshSignal → 刷新回环。
-    if (isGit) void Promise.all([refreshStatus(), loadLogs(), loadStashes()]);
-  }, [refreshSignal, isGit, refreshStatus, loadLogs, loadStashes]);
-
-  const worktreeSignalRef = useRef(worktreeSignal);
-  useEffect(() => {
-    if (worktreeSignalRef.current === worktreeSignal) return;
-    worktreeSignalRef.current = worktreeSignal;
-    if (isGit) void refreshStatus();
-  }, [worktreeSignal, isGit, refreshStatus]);
 
   /// 认证 / 提交身份引导上下文（网络操作失败时弹引导框录入并自动重试）
   const authCtx = useMemo(

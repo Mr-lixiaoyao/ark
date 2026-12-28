@@ -176,10 +176,12 @@ CREATE TABLE settings (
 | `add_project` | `path: string` | `ProjectInfo` | 添加项目；重复添加仅刷新 last_opened（幂等） |
 | `remove_project` | `id: i64` | `()` | 从库中移除（不删磁盘文件） |
 | `touch_project` | `id: i64` | `()` | 更新 last_opened |
-| `get_git_info` | `path: string` | `GitInfo` | 单项目徽标刷新（前端 30s 轮询） |
+| `get_git_info` | `path: string` | `GitInfo` | 单项目徽标，和 Git 面板及文件树共享仓库快照，监听文件事件并节流刷新 |
 | `list_dir` | `path: string, force?: bool` | `TreeNode[]` | 目录直接子项（.gitignore 过滤、git 状态着色；懒加载按展开加载，force 强制刷新状态缓存） |
 | `search_files` | `path, query, limit?` | `TreeNode[]` | 按文件名递归搜索（懒加载树的查找入口，默认上限 200 条） |
-| `read_file` | `path: string` | `FileContent` | 读取文件（>16MB 拒绝；二进制检测；非 UTF-8 文本拒绝编辑；附磁盘版本戳 `stamp`） |
+| `grep_files` | `path, query, limit?, options?` | `GrepMatch[]` | options 包括 scope、generation、maxMatchesPerFile、complete。文件名与内容搜索均按窗口、路径和入口隔离取消令牌 |
+| `move_into` | `parent, sources` | `{from, to, error}[]` | 按源逐项反馈，to 是成功目标，error 是失败原因，两者皆空表示原地跳过。同卷排他改名，跨卷复制确认后才删源 |
+| `read_file` | `path: string, allowMissing?: bool` | `FileContent` | 读取文件（>16MB 拒绝；二进制检测；非 UTF-8 文本拒绝编辑；附磁盘版本戳 `stamp`）。仅工作区 diff 允许文件不存在时读作空文本 |
 | `file_stamp` | `path: string` | `FileStamp` | 只 stat 不读内容：判断已打开标签是否还是磁盘上的版本 |
 | `write_file` | `path, content` | `FileStamp` | 保存文件（编辑器 Cmd+S），回传落盘后的版本戳 |
 | `hot_exit_save` | `drafts, consumed?` | `()` | 退出时按文件路径合并草稿；启动恢复仅移除与 consumed 完全一致的记录 |
@@ -187,10 +189,11 @@ CREATE TABLE settings (
 | `watch_project` | `path: string` | `()` | 按窗口切换 notify 监听，窗口销毁时释放 |
 | `ssh_hosts_list` | – | `{hosts, groups}` | 同一次读取返回主机和包括空目录在内的分组路径 |
 | `ssh_host_save` | `host: SshHostInput` | `SshHost` | 保存主机时在同一事务内自动补齐分组路径，层级用 `>` 分隔 |
+| `ssh_host_remove` | `id` | `()` | 删除前核查所有窗口的终端和远程文件占用 |
 | `ssh_group_change` | `change` | `string 或 null` | 复制、移动或重命名分组、移动主机、按确认清单删除整棵分组和主机。返回值仅报告提交后的密码清理错误 |
 | `ssh_config_preview` | – | `string[]` | 用户主动预览 OpenSSH 配置中尚未导入的具体 Host 别名 |
 | `ssh_import_config` | `selected: string[], group?: string` | `number` | 重新核对所选别名，事务内去重并添加到主机库，返回新增数量 |
-| `git_status_cmd` | `path` | `GitStatus` | 分支/上游/领先落后/变更文件列表（部分暂存时 kind 表示暂存侧，worktree_kind 表示工作区侧） |
+| `git_status_cmd` | `path, force?: bool` | `GitStatus` | 默认强刷，首次展示可传 false 复用状态快照。 分支/上游/领先落后/变更文件列表（部分暂存时 kind 表示暂存侧，worktree_kind 表示工作区侧） |
 | `git_file_at_head_cmd` | `path, file` | `string?` | HEAD 中的文件内容（diff 原始侧；新文件 null） |
 | `git_diff_file_cmd` | `file`（文件绝对路径） | `GitGutterLine[]` | 编辑器左侧 git 改动标记的行区间；仓库由文件自己 discover，`context_lines(0)` |
 | `git_log_cmd` | `path, limit?` | `GitLogEntry[]` | 提交历史（短 oid/消息/作者/时间） |
@@ -216,6 +219,7 @@ interface FileStamp  { exists: boolean; stamp: string }
 
 | 事件 | 触发时机 | 用途 |
 |---|---|---|
+| `fs://moved` | 移动或重命名成功 | 携带 origin 与成功路径对 pairs，其他窗口按来源同步本地标签 |
 | `fs://changed` | notify 检测到文件变化（300ms 批量） | 刷新文件树 / 外部修改巡检（`src/disk-sync.ts`，所有已打开标签） |
 | `terminal://output` / `terminal://exit` | PTY 输出或退出 | 仅通知会话所属窗口 |
 | `sftp://progress` / `sftp://done` | 文件传输进度或完成 | 仅通知任务所属窗口，取消任务也按窗口区分 |
@@ -269,7 +273,7 @@ interface FileStamp  { exists: boolean; stamp: string }
 ## 十、构建与运行
 
 ```bash
-# 前置：rustc/cargo ≥ 1.77、Node ≥ 18、cmake（git2 vendored 构建用）、Xcode CLT
+# 前置：Rust stable（项目锁定依赖至少要求 1.89）、Node 20.19+（20.x）或 ≥ 22.12、cmake（git2 vendored 构建用）、Xcode CLT
 npm install          # 前端依赖
 npm run tauri dev    # 开发运行（vite dev + cargo run，窗口自动打开）
 npm run build        # 前端类型检查 + 产物构建

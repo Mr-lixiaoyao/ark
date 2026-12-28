@@ -6,6 +6,7 @@ import { LangProvider } from "../i18n";
 import {
   clipboardFilePaths,
   clipboardGetFiles,
+  clipboardSetFiles,
   copyInto,
   listDir,
   listDirs,
@@ -196,6 +197,101 @@ afterEach(() => {
 });
 
 describe("FileTree 刷新粒度", () => {
+  it("同一目录的旧增量读取迟到，不覆盖较新的结果", async () => {
+    serve({ [PROJECT]: [file("/repo/original")] });
+    await render({ seq: 0, paths: null });
+    const stale = hangListDir({ [PROJECT]: [file("/repo/stale")] }, [PROJECT]);
+    await render({ seq: 1, paths: ["/repo/stale"] });
+    serve({ [PROJECT]: [file("/repo/new")] });
+    await render({ seq: 2, paths: ["/repo/new"] });
+    const latest = nodeAt("/repo/new");
+    expect(latest).not.toBeNull();
+    await stale.release();
+    expect(nodeAt("/repo/new")).toBe(latest);
+    expect(nodeAt("/repo/stale")).toBeNull();
+  });
+
+  it.each([
+    ["整树", null],
+    ["增量", ["/repo/root", "/repo/src/old"]],
+  ] as const)("%s批次迟到时只丢弃被后续请求覆盖的目录", async (_, paths) => {
+    serve({ [PROJECT]: [dir("/repo/src")], "/repo/src": [] });
+    await render({ seq: 0, paths: null });
+    await expand("/repo/src");
+    const slow = hangListDir({
+      [PROJECT]: [dir("/repo/src"), file("/repo/root")],
+      "/repo/src": [file("/repo/src/old")],
+    }, [PROJECT, "/repo/src"]);
+    await render({ seq: 1, paths: paths && [...paths] });
+    expect(slow.pending()).toEqual([PROJECT, "/repo/src"]);
+    serve({ "/repo/src": [file("/repo/src/new")] });
+    await render({ seq: 2, paths: ["/repo/src/new"] });
+    await slow.release();
+    expect(nodeAt("/repo/root")).not.toBeNull();
+    expect(nodeAt("/repo/src/new")).not.toBeNull();
+    expect(nodeAt("/repo/src/old")).toBeNull();
+  });
+
+  it("首次展开时收到变更，增量结果优先且接管加载提示", async () => {
+    serve({ [PROJECT]: [dir("/repo/src")] });
+    await render({ seq: 0, paths: null });
+    const slow = hangListDir({ "/repo/src": [file("/repo/src/old")] }, ["/repo/src"]);
+    await expand("/repo/src");
+    expect(treeInfoCount()).toBeGreaterThan(0);
+    serve({ "/repo/src": [file("/repo/src/new")] });
+    await render({ seq: 1, paths: ["/repo/src/new"] });
+    expect(treeInfoCount()).toBe(0);
+    expect(nodeAt("/repo/src/new")).not.toBeNull();
+    await slow.release();
+    expect(nodeAt("/repo/src/old")).toBeNull();
+  });
+
+  it("整树请求结束不清除之后手动展开的首载提示", async () => {
+    const files = { [PROJECT]: [dir("/repo/src")], "/repo/src": [file("/repo/src/x")] };
+    serve(files);
+    await render({ seq: 0, paths: null });
+    const full = hangListDir(files, [PROJECT]);
+    await render({ seq: 1, paths: null });
+    const single = hangListDir(files, ["/repo/src"]);
+    await expand("/repo/src");
+    await full.release();
+    expect(treeInfoCount()).toBeGreaterThan(0);
+    await single.release();
+    expect(nodeAt("/repo/src/x")).not.toBeNull();
+    expect(treeInfoCount()).toBe(0);
+  });
+
+  it("恢复展开目录的批量结果不能盖掉后来定位文件时的单目录读取", async () => {
+    localStorage.setItem("ark.tree.expanded.v1:" + PROJECT, JSON.stringify(["/repo/src"]));
+    const refresh = { seq: 0, paths: null };
+    const slow = hangListDir({
+      [PROJECT]: [dir("/repo/src")],
+      "/repo/src": [file("/repo/src/old")],
+    }, ["/repo/src"]);
+    await render(refresh);
+    expect(slow.pending()).toEqual(["/repo/src"]);
+    serve({ [PROJECT]: [dir("/repo/src")], "/repo/src": [file("/repo/src/new")] });
+    await render(refresh, { path: "/repo/src/new", key: 1 });
+    await slow.release();
+    expect(nodeAt("/repo/src/new")).not.toBeNull();
+    expect(nodeAt("/repo/src/old")).toBeNull();
+  });
+
+  it("迟到的整树错误不会启动兜底读取覆盖新的根目录", async () => {
+    const onError = vi.fn();
+    serve({ [PROJECT]: [] });
+    await render({ seq: 0, paths: null }, null, { onError });
+    let reject!: (error: Error) => void;
+    vi.mocked(listDirs).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    await render({ seq: 1, paths: null }, null, { onError });
+    serve({ [PROJECT]: [file("/repo/new")] });
+    await render({ seq: 2, paths: ["/repo/new"] }, null, { onError });
+    await act(async () => reject(new Error("stale")));
+    expect(onError).not.toHaveBeenCalled();
+    expect(listDir).toHaveBeenCalledTimes(1);
+    expect(nodeAt("/repo/new")).not.toBeNull();
+  });
+
   it("增量刷新只重读变更所在的已展开目录，不重读整棵树", async () => {
     serve({
       [PROJECT]: [dir("/repo/src"), file("/repo/a.ts")],
@@ -753,5 +849,41 @@ describe("一次性命令号在重建后不重放", () => {
     await render({ seq: 0, paths: null }, null, { pasteSignal: 1 });
     expect(copyInto).toHaveBeenCalledTimes(1);
     expect(vi.mocked(copyInto).mock.calls[0][0]).toBe(PROJECT);
+  });
+});
+
+
+describe("剪切粘贴与拖动共用移动处理", () => {
+  const paths = ["/outside/a", "/outside/b"];
+  beforeEach(() => {
+    serve({ [PROJECT]: [] });
+    vi.mocked(clipboardGetFiles).mockResolvedValue({ paths, cut: true });
+    vi.mocked(pathType).mockResolvedValue("dir");
+  });
+
+  it("只移除真正移动成功的源，失败部分可继续粘贴", async () => {
+    onMove.mockResolvedValueOnce([paths[1]]);
+    await render({ seq: 0, paths: null });
+    await render({ seq: 0, paths: null }, null, { pasteSignal: 1 });
+    expect(onMove).toHaveBeenCalledWith(paths, PROJECT, "move");
+    expect(clipboardSetFiles).toHaveBeenCalledWith([paths[0]], true);
+  });
+
+  it("移动被拦截时不消费剪贴板", async () => {
+    onMove.mockResolvedValueOnce([]);
+    await render({ seq: 0, paths: null });
+    await render({ seq: 0, paths: null }, null, { pasteSignal: 1 });
+    expect(onMove).toHaveBeenCalledTimes(1);
+    expect(clipboardSetFiles).not.toHaveBeenCalled();
+  });
+
+  it("等待期间复制了其他文件时保留新剪贴板", async () => {
+    onMove.mockImplementationOnce(async () => {
+      vi.mocked(clipboardGetFiles).mockResolvedValue({ paths: ["/new"], cut: false });
+      return paths;
+    });
+    await render({ seq: 0, paths: null });
+    await render({ seq: 0, paths: null }, null, { pasteSignal: 1 });
+    expect(clipboardSetFiles).not.toHaveBeenCalled();
   });
 });
