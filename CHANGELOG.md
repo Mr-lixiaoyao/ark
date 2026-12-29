@@ -4,7 +4,9 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 
 ## [Unreleased]
 
-## [0.2.5] - 2026-12-29
+## [0.2.6] - 2026-12-29
+
+v0.2.5 未发布安装包，本版包含自 v0.2.4 以来的全部更新。
 
 ### 新增
 
@@ -129,7 +131,7 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 - release workflow 在 tag 上先跑 `npm run check`，校验 tag 与版本一致，再在 `macos-15-intel` runner 上构建 universal（Apple Silicon + Intel）`.app` + `.dmg` 并生成 draft release。
 - 无 Apple 证书时自动使用 ad-hoc 签名并标记 pre-release；配置证书后可走正式签名与公证。
 
-[0.2.5]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.5
+[0.2.6]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.6
 [0.2.4]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.4
 [0.2.3]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.2

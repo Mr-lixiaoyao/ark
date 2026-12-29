@@ -96,7 +96,7 @@ pub(super) async fn send(
                 .map_err(plain_error)?;
             created.push((remote, false));
             let writer: TokioCompatFile = file.into();
-            let mut writer = Box::pin(writer);
+            let mut writer = std::pin::pin!(writer);
             loop {
                 check()?;
                 let n = local
