@@ -82,6 +82,29 @@ const PRE_EXISTING_UNDEFINED = new Set(["cp-item-title", "tab-readonly", "tag-do
 describe("styles.css", () => {
   const css = stripComments(CSS_TEXT);
 
+  it("侧栏手柄跨边框，不再挤出滚动条右侧空隙，拖动保持双向光标", () => {
+    const handle = css.match(/\.drag-handle\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(handle).toContain("flex: 0 0 8px");
+    expect(handle).toContain("margin: 0 -6px 0 -2px");
+    expect(css).toMatch(/\.remote-resizer\s*\{[^}]*margin-left: -5px/);
+    expect(css).toMatch(/body\[data-resize\]::after\s*\{[^}]*cursor: inherit/);
+  });
+
+  it("光标图层不抢事件，macOS 悬停和拖动时不再交替设置系统光标图像", () => {
+    const pointer = css.match(/\.resize-cursor\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(pointer).toContain("pointer-events: none");
+    expect(pointer).toContain("top: -13px");
+    expect(pointer).toContain("left: -13px");
+    expect(css).toMatch(/body\[data-resize-pointer\] \[data-resize\]\s*\{[^}]*cursor: none/);
+    const cursors = import.meta.glob("./cursors/*.svg", { query: "?raw", import: "default", eager: true });
+    for (const [axis, fallback] of [["x", "ew"], ["y", "ns"]]) {
+      const file = `./cursors/resize-${axis}.svg`;
+      expect(cursors[file]).toContain('width="26" height="26"');
+      expect(css).toContain(`body[data-resize-pointer="${axis}"] > .resize-cursor { background-image: url("${file}")`);
+      expect(css).toContain(`[data-resize="${axis}"] { cursor: ${fallback}-resize; }`);
+    }
+  });
+
   it("组件用到的每个 className 都有样式定义", () => {
     const defined = new Set<string>();
     for (const m of css.matchAll(/\.(-?[A-Za-z_][\w-]*)/g)) defined.add(m[1]);

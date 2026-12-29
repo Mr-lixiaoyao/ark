@@ -4,6 +4,28 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-29
+
+### 新增
+
+- 支持将文件和文件夹拖到远程文件栏或已连接的 SSH 终端，上传到对应的远程目录。上传文件夹时保留隐藏文件和空目录，跳过符号链接，遇到同名目标会停止并提示。
+
+### 改进
+
+- 拖到中间编辑区的本地文件会按原路径打开，不复制文件或添加项目。
+- 传输列表跟随当前主机，切换主机不打断后台传输。「清除已完成」只清理当前主机的记录。已完成任务精简为一行，悬停文件名可查看完整路径。
+- 远程目录同步按钮改用定位图标，缩小侧栏滚动条与边框之间的间距。
+
+### 修复
+
+- 修正 macOS 高分屏上的拖放位置判断。拖入微信等应用的文件时保留系统授予的临时访问权限。若仍无法读取，可在系统选择框中重新选择原文件或文件夹。
+- 修复 macOS 上分隔线双向箭头不显示或轻微移动时闪烁的问题。
+- 本地安装脚本支持复用已配置的代码签名证书，减少重复安装后需要重新授权的情况。
+
+### 变更
+
+- GitHub Releases 暂时只提供 Apple Silicon（ARM64）安装包。Intel Mac 用户可以按 [README](README.md#打包与安装) 从源码构建。
+
 ## [0.2.4] - 2026-12-28
 
 ### 修复
@@ -107,6 +129,7 @@ Ark 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver
 - release workflow 在 tag 上先跑 `npm run check`，校验 tag 与版本一致，再在 `macos-15-intel` runner 上构建 universal（Apple Silicon + Intel）`.app` + `.dmg` 并生成 draft release。
 - 无 Apple 证书时自动使用 ad-hoc 签名并标记 pre-release；配置证书后可走正式签名与公证。
 
+[0.2.5]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.5
 [0.2.4]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.4
 [0.2.3]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Mr-lixiaoyao/ark/releases/tag/v0.2.2

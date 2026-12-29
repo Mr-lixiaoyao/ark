@@ -548,13 +548,15 @@ function RepoPanel({
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", end);
+    window.addEventListener("blur", end);
     document.body.style.userSelect = "none";
-    document.body.style.cursor = "row-resize";
+    document.body.dataset.resize = "y";
     return () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", end);
+      window.removeEventListener("blur", end);
       document.body.style.userSelect = "";
-      document.body.style.cursor = "";
+      delete document.body.dataset.resize;
     };
   }, [logResizing]);
 
@@ -1723,6 +1725,7 @@ function RepoPanel({
           {groupOpen("log") && (
             <span
               className="gv-log-resizer"
+              data-resize="y"
               title={t("git.logResize")}
               onMouseDown={startLogResize}
               onDoubleClick={() => {

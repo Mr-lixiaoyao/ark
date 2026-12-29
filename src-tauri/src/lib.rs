@@ -19,6 +19,7 @@ mod ssh_config;
 mod ssh_groups;
 mod storage;
 mod terminal;
+mod upload_source;
 mod watcher;
 
 use std::ptr::NonNull;
@@ -280,6 +281,8 @@ pub fn run() {
         // 关窗保护：前端就绪后，关窗（Cmd+Q / 关闭按钮）先 prevent 并通知前端做未保存确认；
         // 前端确认后调用 app_close 真正销毁窗口。前端未就绪时直接放行，避免卡死无法退出。
         .on_window_event(|window, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::WindowEvent::DragDrop(event) => upload_source::capture(window.label(), event),
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 let ready = window
                     .state::<AppState>()
@@ -301,6 +304,8 @@ pub fn run() {
             }
             // 窗口销毁后清理就绪记录，避免集合无限增长
             tauri::WindowEvent::Destroyed => {
+                #[cfg(target_os = "macos")]
+                upload_source::clear(window.label());
                 if let Some(state) = window.try_state::<watcher::WatcherState>() {
                     state.forget(window.label());
                 }

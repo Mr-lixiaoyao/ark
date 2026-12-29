@@ -9,7 +9,7 @@ export type DropUploadTarget = {
  * 拖入 Finder 文件时的落点判定（纯函数，DOM 由调用方传入）：
  * - 右侧远程文件区 → 上传到当前根目录；
  * - SSH 终端格 → 上传到该格活动会话的 cwd；
- * - 本地终端格/其它区域 → null（沿用原来的打开文件/加项目）。
+ * - 本地终端格/其它区域 → null（不上传）。
  */
 export function resolveDropUploadTarget(
   element: Element | null,
@@ -19,13 +19,13 @@ export function resolveDropUploadTarget(
   },
 ): DropUploadTarget | null {
   if (!element) return null;
-  if (element.closest(".remote-sidebar")) {
+  if (element.closest(".remote-sidebar, .remote-stack")) {
     const root = opts.remoteRoot;
     return root ? { kind: "remote", hostId: root.hostId, path: root.path } : null;
   }
   const pane = element.closest(".term-pane");
   const raw = pane?.getAttribute("data-active-session-id") ?? null;
-  if (raw == null) return null;
+  if (!raw) return null;
   const sessionId = Number(raw);
   if (!Number.isFinite(sessionId)) return null;
   const cwd = opts.terminalCwd(sessionId);

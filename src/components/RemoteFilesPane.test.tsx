@@ -109,6 +109,7 @@ function rowNamed(name: string): HTMLElement {
 describe("RemoteFilesPane SFTP 树", () => {
   it("连接后从 remote home 读根目录并渲染目录/文件", async () => {
     await mount();
+    expect(container.querySelector<HTMLElement>(".remote-resizer")?.dataset.resize).toBe("x");
     expect(vi.mocked(sftpHome)).toHaveBeenCalledWith(1);
     expect(vi.mocked(sftpList)).toHaveBeenCalledWith(1, "/home/deploy");
     expect(container.querySelectorAll(".remote-row")).toHaveLength(2);

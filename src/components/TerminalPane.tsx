@@ -1075,7 +1075,7 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         slotA,
         slotB,
       };
-      document.body.style.cursor = dir === "col" ? "col-resize" : "row-resize";
+      document.body.dataset.resize = dir === "col" ? "x" : "y";
       setSashDragging(true);
     },
     [],
@@ -1104,13 +1104,20 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         const delta = clampAdjacentDelta(d.sizes, d.index, (pos - d.startPos) / d.containerPx);
         applyLayout((prev) => resizeSplit(prev, d.path, d.index, delta));
       }
-      document.body.style.cursor = "";
+      delete document.body.dataset.resize;
       setSashDragging(false);
     };
+    const onBlur = () => {
+      sashDrag.current = null;
+      setSashDragging(false);
+    };
+    window.addEventListener("blur", onBlur);
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     document.body.style.userSelect = "none";
     return () => {
+      window.removeEventListener("blur", onBlur);
+      delete document.body.dataset.resize;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
       document.body.style.userSelect = "";
@@ -1255,7 +1262,11 @@ export const TerminalPane = memo(function TerminalPane({ defaultDir, openSignal,
         {node.children.map((child, i) => (
           <Fragment key={paneIdsOf(child).join("+")}>
             {i > 0 && (
-              <span className="term-sash" onMouseDown={(e) => startSashDrag(e, path, i - 1, node.dir, node.sizes)} />
+              <span
+                className="term-sash"
+                data-resize={node.dir === "col" ? "x" : "y"}
+                onMouseDown={(e) => startSashDrag(e, path, i - 1, node.dir, node.sizes)}
+              />
             )}
             <div className="term-slot" style={{ flexGrow: node.sizes[i] * 1000 }}>
               {renderNode(child, [...path, i])}

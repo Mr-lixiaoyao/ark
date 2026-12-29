@@ -465,11 +465,13 @@ export const sftpRename = (hostId: number, from: string, to: string) =>
 export const sftpDelete = (hostId: number, path: string) =>
   invoke<void>("sftp_delete", { hostId, path });
 
-// 上传/下载：立即返回，进度和结束走 sftp://progress / sftp://done 事件（transferId 由前端分配）。
+// 上传先打开本地源文件，成功启动后进度和结束走 sftp://progress / sftp://done 事件（transferId 由前端分配）。
 export const sftpDownload = (transferId: number, hostId: number, remotePath: string, localPath: string) =>
   invoke<void>("sftp_download", { transferId, hostId, remotePath, localPath });
-export const sftpUpload = (transferId: number, hostId: number, localPath: string, remotePath: string) =>
-  invoke<void>("sftp_upload", { transferId, hostId, localPath, remotePath });
+export const sftpUpload = (transferId: number, hostId: number, localPath: string, remotePath: string, fromDrop: boolean) =>
+  invoke<"started" | "cancelled" | "directoryDenied" | "permissionDenied" | "unreadable">("sftp_upload", {
+    transferId, hostId, localPath, remotePath, fromDrop,
+  });
 export const transferCancel = (transferId: number) => invoke<void>("transfer_cancel", { transferId });
 
 export const generateCommitMessage = (path: string) =>

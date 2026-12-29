@@ -493,6 +493,22 @@ describe("文件树拖动", () => {
     serve(TREE);
   });
 
+  it("子目录的文件拖出树只交给命中的外部区域，绝不移动到项目根", async () => {
+    const accept = vi.fn();
+    const outsideDropTarget = (element: Element) => element.matches(".remote-stack") ? { label: "upload", accept } : null;
+    await render({ seq: 0, paths: null }, null, { outsideDropTarget });
+    await expand("/repo/src");
+    const zone = container.appendChild(document.createElement("div"));
+    for (const className of ["remote-stack", "other"]) {
+      zone.className = className;
+      await pointerDrag("/repo/src/x.ts", "/repo/docs", { release: false });
+      await act(async () => { zone.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
+      await act(async () => { zone.dispatchEvent(new MouseEvent("mouseup", { bubbles: true })); });
+    }
+    expect(accept.mock.calls).toEqual([[["/repo/src/x.ts"]]]);
+    expect(onMove).not.toHaveBeenCalled();
+  });
+
   it("把文件拖到目录行上：搬进该目录", async () => {
     await render({ seq: 0, paths: null });
     await pointerDrag("/repo/a.ts", "/repo/src");

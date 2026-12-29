@@ -20,6 +20,12 @@ describe("resolveDropUploadTarget", () => {
     });
     expect(target).toEqual({ kind: "remote", hostId: 1, path: "/srv/app" });
   });
+  it("includes the transfer area inside the remote sidebar", () => {
+    document.body.innerHTML = "<div class='remote-stack'><section class='remote-transfer-dock'></section></div>";
+    expect(resolveDropUploadTarget(document.querySelector("section"), {
+      remoteRoot: { hostId: 7, path: "/srv" }, terminalCwd: () => null,
+    })).toEqual({ kind: "remote", hostId: 7, path: "/srv" });
+  });
   it("hits a terminal pane and uses the active SSH session cwd", () => {
     mountDom();
     const target = resolveDropUploadTarget(document.querySelector("#ssh-term"), {

@@ -1,6 +1,8 @@
 //! SFTP 只做协议层：通过系统 ssh 的 sftp 子系统（stdin/stdout）跑 openssh-sftp-client。
 //! 认证复用终端连通的 OpenSSH ControlMaster socket；不自己读私钥，也不处理密码/2FA。
 
+mod upload;
+
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::files::MAX_PREVIEW_BYTES;
 use crate::ssh::{self, SshHost};
+use crate::upload_source::{UploadSource, UploadStart};
 use crate::AppState;
 
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -550,69 +553,15 @@ async fn upload_transfer(
     window: &WebviewWindow,
     host: &SshHost,
     transfer_id: u64,
-    local_path: &str,
+    source: UploadSource,
     remote_path: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let SftpProcess { sftp, mut child, stderr } = open_sftp(host).await?;
     let temp_remote = format!("{remote_path}.ark-tmp-{}-{transfer_id}", window.label());
-    let outcome = async {
-        let meta = tokio::fs::metadata(local_path)
-            .await
-            .map_err(|e| format!("无法读取本地文件：{e}"))?;
-        let total = meta.len();
-        let mut local = tokio::fs::File::open(local_path)
-            .await
-            .map_err(|e| format!("无法读取本地文件：{e}"))?;
-        let file = sftp.create(&temp_remote).await.map_err(plain_error)?;
-        let writer: TokioCompatFile = file.into();
-        // 同上：!Unpin，用 Box::pin 包住才能 AsyncWrite
-        let mut writer = Box::pin(writer);
-        let mut buf = vec![0u8; TRANSFER_CHUNK];
-        let mut done = 0u64;
-        let mut last_emit = Instant::now();
-        emit_transfer_progress(window, transfer_id, 0, total);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("已取消".to_string());
-            }
-            let n = local
-                .read(&mut buf)
-                .await
-                .map_err(|e| format!("读取本地文件失败：{e}"))?;
-            if n == 0 {
-                break;
-            }
-            writer
-                .as_mut()
-                .write_all(&buf[..n])
-                .await
-                .map_err(|e| format!("写入远端文件失败：{e}"))?;
-            done += n as u64;
-            if done >= total || last_emit.elapsed() >= TRANSFER_EMIT_INTERVAL {
-                emit_transfer_progress(window, transfer_id, done, total);
-                last_emit = Instant::now();
-            }
-        }
-        writer
-            .as_mut()
-            .flush()
-            .await
-            .map_err(|e| format!("写入远端文件失败：{e}"))?;
-        drop(writer);
-        if cancel.load(Ordering::Relaxed) {
-            return Err("已取消".to_string());
-        }
-        let mut fs = sftp.fs();
-        fs.rename(&temp_remote, remote_path).await.map_err(plain_error)?;
+    let outcome = upload::send(&sftp, source, remote_path, &temp_remote, &cancel, |done, total| {
         emit_transfer_progress(window, transfer_id, done, total);
-        Ok(())
-    }
-    .await;
-    if outcome.is_err() {
-        let mut fs = sftp.fs();
-        let _ = fs.remove_file(&temp_remote).await;
-    }
+    }).await;
     let _ = child.start_kill();
     let _ = child.wait().await;
     let _ = stderr.await;
@@ -650,11 +599,34 @@ pub async fn sftp_upload(
     host_id: i64,
     local_path: String,
     remote_path: String,
-) -> Result<(), String> {
+    from_drop: bool,
+) -> Result<UploadStart, String> {
     let host = load_host(&state, host_id).await?;
+    // 本地读权限确认可能持续数秒，这期间的取消也必须阻止上传。
     let cancel = register_transfer_cancel(window.label(), transfer_id);
+    let drag_window = from_drop.then(|| window.label().to_owned());
+    let scan_cancel = cancel.clone();
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        UploadSource::open(std::path::Path::new(&local_path), drag_window.as_deref(), &scan_cancel)
+    })
+    .await;
+    let source = match opened {
+        _ if cancel.load(Ordering::Relaxed) => {
+            clear_transfer_cancel(window.label(), transfer_id);
+            return Ok(UploadStart::Cancelled);
+        }
+        Ok(Ok(source)) => source,
+        Ok(Err(reason)) => {
+            clear_transfer_cancel(window.label(), transfer_id);
+            return Ok(reason);
+        }
+        Err(error) => {
+            clear_transfer_cancel(window.label(), transfer_id);
+            return Err(error.to_string());
+        }
+    };
     tokio::spawn(async move {
-        let result = upload_transfer(&window, &host, transfer_id, &local_path, &remote_path, cancel.clone()).await;
+        let result = upload_transfer(&window, &host, transfer_id, source, &remote_path, cancel.clone()).await;
         clear_transfer_cancel(window.label(), transfer_id);
         let ok = result.is_ok();
         let cancelled = !ok && cancel.load(Ordering::Relaxed);
@@ -662,7 +634,7 @@ pub async fn sftp_upload(
             "transferId": transfer_id, "ok": ok, "cancelled": cancelled, "reason": result.err()
         }));
     });
-    Ok(())
+    Ok(UploadStart::Started)
 }
 
 #[cfg(test)]

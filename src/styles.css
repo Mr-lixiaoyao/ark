@@ -965,7 +965,6 @@ body[data-platform="macos"] .title-bar {
 /* 顶边拖拽手柄：向上拖变高 / 向下拖变矮（同底部面板 resizer） */
 .external-resizer {
   flex: 0 0 5px;
-  cursor: row-resize;
   background: transparent;
   position: relative;
   z-index: 5;
@@ -985,7 +984,7 @@ body[data-platform="macos"] .title-bar {
   flex: 0 0 auto;
   display: flex;
   min-height: 0;
-  overflow: hidden;
+  overflow: visible;
   /* 侧栏是桌面上压暗一层的纸，不再用金属渐变 */
   background: var(--desk-panel);
   border-right: 1px solid var(--seam);
@@ -1161,11 +1160,10 @@ body[data-platform="macos"] .title-bar {
   color: var(--fg);
 }
 
-/* 拖拽手柄：高度靠父级 align-items: stretch 撑满，不要再写 min-height:100%，
-   否则一旦父级变成列方向，这里会把 .sidebar 的高度吃光 */
+/* 命中区跨过分界线，左侧只覆盖滚动条的透明边，手柄不占布局宽度。 */
 .drag-handle {
-  flex: 0 0 6px;
-  cursor: col-resize;
+  flex: 0 0 8px;
+  margin: 0 -6px 0 -2px;
   position: relative;
   z-index: 10;
 }
@@ -1174,11 +1172,43 @@ body[data-platform="macos"] .title-bar {
 .drag-handle[data-dragging="true"]::before {
   content: "";
   position: absolute;
-  inset: 0 0 0 auto;
+  inset: 0 auto 0 1px;
   width: 2px;
   background: var(--accent);
   opacity: 0.55;
+  pointer-events: none;
 }
+
+/* 只设 body 的光标会被 Monaco、终端和 iframe 覆盖，移出分隔线后也要保持双向箭头。 */
+body[data-resize]::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  cursor: inherit;
+}
+[data-resize="x"] { cursor: ew-resize; }
+[data-resize="y"] { cursor: ns-resize; }
+
+/* 失焦或离开时立即恢复系统光标，指针图层不能截获分隔线自己的鼠标事件。 */
+body[data-resize-pointer][data-resize],
+body[data-resize-pointer] [data-resize] {
+  cursor: none;
+}
+.resize-cursor {
+  display: none;
+  position: fixed;
+  z-index: 10001;
+  top: -13px;
+  left: -13px;
+  width: 26px;
+  height: 26px;
+  pointer-events: none;
+  will-change: transform;
+}
+body[data-resize-pointer] > .resize-cursor { display: block; }
+body[data-resize-pointer="x"] > .resize-cursor { background-image: url("./cursors/resize-x.svg"); }
+body[data-resize-pointer="y"] > .resize-cursor { background-image: url("./cursors/resize-y.svg"); }
 
 /* 折叠态只剩活动栏；展开态活动栏仍常驻，右侧内容面板才是展开/收起的那部分。 */
 .sidebar-wrap.collapsed {
@@ -3944,12 +3974,6 @@ body[data-platform="macos"] .title-bar {
   position: relative;
   z-index: 2;
 }
-.term-split-col > .term-sash {
-  cursor: col-resize;
-}
-.term-split-row > .term-sash {
-  cursor: row-resize;
-}
 /* 分隔条本体：1px 发丝线，hover 时变强调色（4px 命中区比线宽，好抓） */
 .term-sash::before {
   content: "";
@@ -4650,7 +4674,6 @@ select.qi-input {
 }
 .gv-log-resizer {
   flex: 0 0 5px;
-  cursor: row-resize;
   background: transparent;
   position: relative;
   z-index: 5;
@@ -4749,7 +4772,6 @@ select.qi-input {
 .panel-resizer {
   flex: 0 0 8px;
   margin: -4px 0;
-  cursor: row-resize;
   position: relative;
   z-index: 5;
 }
@@ -5454,14 +5476,6 @@ select.qi-input {
     inset 0 0 0 1px rgba(16, 20, 28, 0.06);
 }
 
-/* 侧栏拖拽手柄左右各扩展 3px 命中区，不加粗高亮。 */
-.drag-handle::after {
-  content: "";
-  position: absolute;
-  z-index: 1;
-  inset: 0 -3px;
-}
-
 /* ============================================================
    控件现代化（2026-11）
    上一轮把按钮做成了「金属键」：斜面渐变 + 顶高光 + 底落影。那套 2008 年的
@@ -5953,7 +5967,7 @@ select.qi-input {
   display: flex;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: visible;
   background: var(--desk-panel);
   border-left: 1px solid var(--seam);
   transition: width 0.2s cubic-bezier(0.4, 0, 0.2, 1), background-color var(--ease), border-color var(--ease);
@@ -5982,7 +5996,6 @@ select.qi-input {
 }
 .remote-transfer-resizer {
   flex: 0 0 5px;
-  cursor: row-resize;
   background: transparent;
 }
 .remote-transfer-resizer:hover,
@@ -5990,19 +6003,20 @@ select.qi-input {
   background: var(--accent);
   opacity: 0.55;
 }
-.remote-transfer-head {
-  flex: 0 0 auto;
-  padding: 8px 12px 4px 14px;
-}
+/* 命中区跨过右栏左边框，微移到编辑器一侧也能继续调宽。 */
 .remote-resizer {
-  flex: 0 0 5px;
-  cursor: col-resize;
-  background: transparent;
+  flex: 0 0 10px;
+  margin-left: -5px;
   position: relative;
-  z-index: 2;
+  z-index: 10;
 }
-.remote-resizer:hover,
-.remote-resizer[data-dragging] {
+.remote-resizer:hover::before,
+.remote-resizer[data-dragging]::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 4px;
+  width: 2px;
+  pointer-events: none;
   background: var(--accent);
   opacity: 0.55;
 }
@@ -6019,6 +6033,10 @@ select.qi-input {
   align-items: center;
   justify-content: space-between;
   padding: 10px 8px 4px 14px;
+}
+.remote-transfer-head {
+  flex: 0 0 30px;
+  padding: 0 8px 4px 14px;
 }
 .remote-title {
   color: var(--fg-muted);
@@ -6404,48 +6422,23 @@ select.qi-input {
 .transfer-empty {
   flex: 1;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
   color: var(--fg-muted);
-}
-.transfer-empty-title {
-  color: var(--fg);
-  font-size: 13px;
-}
-.transfer-empty-hint {
-  color: var(--fg-muted);
-  font-size: 12px;
-}
-.transfer-summary {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 12px 6px;
-  border-bottom: 1px solid var(--border);
-  color: var(--fg-muted);
-  font-size: 11px;
-}
-.transfer-summary-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .transfer-clear,
 .transfer-action {
-  flex: 0 0 auto;
-  padding: 3px 8px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-elevated);
+  padding: 3px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--fg-secondary);
   font: inherit;
   font-size: 11px;
   cursor: pointer;
+}
+.transfer-action {
+  color: var(--accent);
 }
 .transfer-clear:hover,
 .transfer-action:hover {
@@ -6456,19 +6449,17 @@ select.qi-input {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 0 2px 8px 0;
+  padding-bottom: 8px;
+  container-type: inline-size;
 }
 .transfer-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 10px 8px 12px;
-  border-bottom: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 5px 8px 5px 12px;
 }
 .transfer-dir {
-  flex: 0 0 auto;
-  width: 16px;
-  padding-top: 1px;
   text-align: center;
   color: var(--fg-muted);
   font-size: 15px;
@@ -6477,54 +6468,36 @@ select.qi-input {
 .transfer-row.running .transfer-dir {
   color: var(--accent);
 }
-.transfer-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-.transfer-line1 {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
 .transfer-name {
-  flex: 0 1 auto;
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg);
   font-size: 12.5px;
 }
-.transfer-host {
-  flex: 0 0 auto;
-  color: var(--fg-muted);
-  font-size: 11px;
-}
-.transfer-paths {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-muted);
-  font-size: 11px;
+.transfer-progress-row,
+.transfer-error {
+  grid-column: 2 / -1;
+  margin-right: 6px;
 }
 .transfer-progress-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 4px 8px;
 }
 .transfer-bar {
-  flex: 1 1 120px;
-  min-width: 80px;
-  max-width: 340px;
-  height: 5px;
+  flex: 1 1 40px;
+  height: 4px;
   overflow: hidden;
   border-radius: 99px;
   background: var(--border);
+}
+@container (max-width: 265px) {
+  .transfer-bar {
+    flex-basis: 100%;
+  }
 }
 .transfer-bar-fill {
   height: 100%;
@@ -6547,14 +6520,9 @@ select.qi-input {
   overflow-wrap: anywhere;
 }
 .transfer-status {
-  color: var(--fg-muted);
+  padding-right: 6px;
+  color: var(--fg-secondary);
   font-size: 11px;
-}
-.transfer-actions {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 4px;
 }
 /* 远端文件标签的主机徽标（编辑器 tab 用主题 token） */
 .tab-remote-badge {

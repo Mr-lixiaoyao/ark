@@ -43,9 +43,9 @@
 │ ▸ src         │                                       │ ▸ logs                │
 │   README.md   │                                       │   deploy.sh           │
 │ …             │                                       │ …                     │
-│               │                                       │ SFTP 就绪             │
+│               │                                       │ 传输       清除已完成 │
 ├──────────────┴───────────────────────────────────────┴───────────────────────┤
-│ 终端     传输 1     日志     搜索                                              │
+│ 终端     日志     搜索                                                         │
 │ [▣ web-01 ×]  [› 本地 ark ×]                              ＋  ⌘D  ⋯          │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ ● web-01 · SFTP 就绪 · nginx.conf                                             │
@@ -136,12 +136,12 @@
 - **SFTP 断开**：右栏路径行上方挂错误条「SFTP 连接已断开 · 原因 · 重试」。右栏留在原处，不关闭已有远程标签。
 - **拖入上传**：本地文件拖到右栏文件区时给整块高亮，落到目录行则高亮该行，提示「松开上传到 /home/deploy」。用 Tauri 的 drag-drop 事件，不用 HTML5 拖放。
 - **记住路径**：每台主机上次的路径在本次运行内记住；切换主机不回到 home。
-- 右栏只放远程文件。主机库在左，传输在底部；不要把日志/搜索/设置也塞进来。
+- 主机库在左。右栏上方显示远程文件，下方显示同一台主机的传输任务。
 
 ## 4. SSH 终端：继续住底部面板
 
 ```text
-终端     传输 1     日志     搜索
+终端     日志     搜索
 [▣ web-01 ×]  [▣ db-02 ×]  [› 本地 ark ×]              ＋  ⌘D  ⋯
 ┌─────────────────────────────────────────────────────────────┐
 │ ◆ 连接已断开 · [重连] [关闭]                                  │
@@ -163,15 +163,17 @@
 ```text
 远程文件  ┃ 路径栏 / SFTP 树
 ──────────╂──────────────
-传输      ┃ 进行中 2 · 已完成 1
-          ┃ ↑ deploy.tar.gz  12.4/48.0 MB  [取消]
-          ┃ ↓ app.log        1.2/1.3 GB   [取消]
+传输      ┃                       清除已完成
+          ┃ ↑ deploy.tar.gz            取消
+          ┃   ━━━──────  12.4 / 48.0 MB  1.2 MB/s
+          ┃ ↓ app.log                已完成
 ```
 
 - 2026-12-22 按用户反馈改为 WindTerm 式布局：传输区和 SFTP 文件树上下拆分，宽度随右侧远程栏；中间有水平拖拽条，高度默认 220，可拖并持久化到 `remote_transfer_height`（120–480；窗口矮时压缩，上方文件树至少留 260）。
 - 原底部面板「传输」tab 已移除，底部只剩终端 / 日志 / 搜索；传输不再和终端挤在同一个 tab 行。
-- 一行一个任务：方向、文件名（长名单行省略）、主机、来源 → 目标、进度条、已传/总大小、速度、取消；失败行写原因并给「重试」。
-- 从终端菜单或远程文件右键发起传输后不抢焦点；完成/失败 toast 一次。空态：『还没有传输任务。在远程文件上右键上传，或把本地文件拖进来。』
+- 传输区跟随上方主机，按主机 ID 过滤。切换主机后原任务继续在后台运行，切回即可查看。未选主机时隐藏传输区。「清除已完成」只清理当前主机已完成和已取消的记录。
+- 主机名只在上方显示一次。任务首行显示方向、文件名和状态或操作，悬停文件名可查看完整来源与目标路径。传输中显示进度条、已传大小、总大小和速度，可取消。失败时显示原因和重试按钮。
+- 发起传输不抢终端焦点。完成或失败时提示一次。没有任务时显示「还没有传输任务」。
 - 右栏属于主题区域：传输区用 `--fg` / `--border` / `--bg-*` 等常规 token，不再用固定深色的 `--panel-*`。
 
 ### 5.1 开始上传/下载的入口
@@ -250,7 +252,7 @@ app.py ×     nginx.conf  ▣ web-01 ×     README.md ×     ＋
 | 1 | 左侧一级入口叫「主机」，位于「变更」之后 | 「远程」/「SSH」；「主机」最短，也贴近 Ark 现有文案 |
 | 2 | 连接成功自动打开右侧「远程文件」栏；左侧不强制切视图 | 手动点开右栏；自动打开更顺 |
 | 3 | 右栏默认 280px、可拖 220–420px；主区保留 ≥360px | 固定宽度；不可拖不如可拖灵活 |
-| 4 | 发起传输不自动切 tab，toast + 数量提示 | 自动切「传输」tab；会打断终端输入 |
+| 4 | 发起传输保留当前 tab，右栏显示进度 | 自动切「传输」tab；会打断终端输入 |
 | 5 | 首版不做远程编辑；标签栏只预留落点 | 首版直接 P4；工作量与本地语义耦合高 |
 | 6 | 右栏只承载远程文件，不做通用「侧栏第二栏」 | 以后有真实需求再扩展，首版保持职责单一 |
 
@@ -259,14 +261,16 @@ app.py ×     nginx.conf  ▣ web-01 ×     README.md ×     ＋
 - **SSH 终端 locale**：不把本机 `LANG`/`LC_*` 通过 macOS ssh_config 默认的 SendEnv 转给远端（从 ssh 子进程环境里 `env_remove` 这些变量；不能加 `-o SendEnv=`，macOS OpenSSH 会报 “no argument after keyword sendenv” 直接拒绝连接）。本机常见的 `C.UTF-8` 在 CentOS 7 等系统不存在，会让远端 Vim 落到 `encoding=latin1`，中文变成 UTF-8 字节的 mojibake；改由远端自己的 `/etc/locale.conf` 决定。若远端默认 locale 本身不是 UTF-8，仍需在远端配置 `en_US.UTF-8`/`zh_CN.UTF-8`。
 
 - **传输**：`sftp_download` / `sftp_upload` 为流式 chunk 任务（每 100ms 或结束时 emit `sftp://progress`），前端按自己分配的 transferId 对应条目；取消只置 flag，任务清理本地 `.ark-part-*` / 远端 `.ark-tmp-*` 后才发 `sftp://done`。下载先写本地临时文件再改名；上传先写远端临时文件再 rename（远端没有 posix-rename 时不保证原子替换）。
-- **传输中心**：已从底部 tab 移到右侧远程栏下方的 `RemoteTransferDock`（`RemoteFilesPane` 的 `transferPane` slot）。它和文件树上下拆分，水平分隔条可拖拽，高度默认 220 并持久化 `remote_transfer_height`；条目含方向/文件名/主机/路径/进度/速度/失败原因/取消/重试，已完成与已取消可清除。底部不再有传输 tab。
+- **传输中心**：已从底部 tab 移到右侧远程栏下方的 `RemoteTransferDock`（`RemoteFilesPane` 的 `transferPane` slot）。它和文件树共用当前主机，任务状态由 App 按传输 ID 维护。切换主机只改变可见列表，后台上传完成不会刷新其他主机的文件树。
 - **右键菜单**（右侧文件树）：文件可「打开 / 编辑」「下载」；目录与空白可上传到此目录、新建文件/文件夹、进入终端、刷新；条目可重命名、删除、复制远程路径。所有菜单动作都经 SFTP，不碰本地 FileTree。
 - **远程编辑**：远端文本作为 `kind: "file"` 标签的变体，带 `remote: {hostId, hostLabel}`；tabId 为 `remote:<hostId>:<path>`，不拿 path 当 tabId。远端标签跳过本地 disk-sync、LSP、git gutter、Markdown 预览、相对链接、项目面包屑与 Finder reveal；Monaco model 用 `ark-remote://<hostId><path>`，避免和本地同名路径共用 model。⌘S 走 `sftp_write_text`（带读时 stamp 比较，文件被别的程序改过就拒绝并保留编辑内容）。
-- **目录同步（按终端会话）**：cwd 按终端会话 id 记在 `sessionCwdsRef`。切换终端 chip / 聚焦格（`termTb.activeId` 变化）时右栏切到该会话主机与目录。`TerminalPane` 在写 xterm 前把 SSH 输出喂给跨 chunk OSC 解析器（OSC 7 / OSC 9;9）；没有 shell integration 时从 `xterm.onData` 识别纯 `cd` 命令（引号、`--`、`~`、相对/绝对路径、`..`），并在 Tab 补全 / 方向键历史回放让输入行跟踪失效后，读取 xterm 当前输入行（只认提示符符号后最后一个 `cd` token）兜底。输入侧 cd 立即同步，不等待 onToolbar 的 activeId 回传；每次同步请求都递增 n，即使用户手动浏览过右栏，再 cd 同一目录也会拉回。`cd -`、变量、管道/串接命令等仍不猜。SFTP → 终端保留「在终端中进入」发 `cd -- 'path'`，路径栏保留「同步终端当前目录」一次性 `printf` 手动校准。
+- **目录同步（按终端会话）**：cwd 按终端会话 id 记在 `sessionCwdsRef`。切换终端 chip / 聚焦格（`termTb.activeId` 变化）时右栏切到该会话主机与目录。`TerminalPane` 在写 xterm 前把 SSH 输出喂给跨 chunk OSC 解析器（OSC 7 / OSC 9;9）；没有 shell integration 时从 `xterm.onData` 识别纯 `cd` 命令（引号、`--`、`~`、相对/绝对路径、`..`），并在 Tab 补全 / 方向键历史回放让输入行跟踪失效后，读取 xterm 当前输入行（只认提示符符号后最后一个 `cd` token）兜底。输入侧 cd 立即同步，不等待 onToolbar 的 activeId 回传；每次同步请求都递增 n，即使用户手动浏览过右栏，再 cd 同一目录也会拉回。`cd -`、变量、管道/串接命令等仍不猜。SFTP → 终端保留「在终端中进入」发 `cd -- 'path'`，点击路径栏的定位图标「同步终端当前目录」可用一次 `printf` 手动校准。
 - **自动同步的前提/边界**：日常手敲 `cd /path`（含 Tab 补全/历史回放）无需手动点同步、无需 shell integration；如果 shell 支持 OSC 7/9;9，以 shell 实际 cwd 为准（包括脚本 / 别名间接改目录与 `cd -`）。`cd` 失败时保守跟踪可能短暂不准：下一次 OSC 或成功导航会纠正；不执行远程命令来“验证”目录。
 - **左侧活动栏（2026-12-22 再改）**：`Sidebar` 始终渲染 48px 的 VS Code 式图标栏（项目总览 / 文件浏览 / 变更 / 主机 + 设置），右侧内容面板才随展开/折叠出现；点当前视图图标会收起内容面板（等同 VS Code）。设置从整行 footer 按钮改成图标按钮。活动栏不再放展开/折叠按钮——右侧标题栏已经有一个，不重复。
 - **会话切换性能**：`RemoteFilesPane` 在切 host 时用 `syncRequest` 里该会话的 cwd 作为首屏路径直接 `sftpList`（不再先 `sftpHome` 再切 cwd）；用 `loadedHostIdRef` 挡住切 host 那一帧的旧 `rootStatus` 引发重复导航；`navigateRoot` 保留已访问目录缓存并先用缓存立即显示，再后台刷新。
-- **拖入上传**：Tauri `onDragDropEvent` 的物理坐标除 `devicePixelRatio` 后用 `elementFromPoint` 命中 `.remote-sidebar` 或 `.term-pane[data-active-session-id]`：落在远程文件区上传到当前根目录，落在 SSH 终端格上传到该格活动会话 cwd（顺带打开右侧栏并切到该目录）；其他区域仍走原来的「打开文件/加项目」。拖入文件夹暂不支持递归上传，会提示跳过。
+- **拖放**：外部文件用 Tauri `onDragDropEvent`（macOS 直接使用 wry 0.55 的点坐标，其他平台按 `devicePixelRatio` 换算）。左侧文件树用指针事件。两者拖到右侧远程栏时上传到当前远程目录，拖到已连接的 SSH 格时上传到该会话当前目录。中间编辑器按原路径打开文件，不复制文件或添加项目。其他区域不接收上传。
+- **文件夹**：每个顶层文件夹对应一个任务。后台扫描包含隐藏文件和空目录，跳过符号链接与特殊文件。通过同一个 SFTP 会话流式写入临时目录，完成后改名，遇到同名目录或文件则报错。失败和取消时只清理任务自己创建的内容。
+- **本地读取权限**：`sftp_upload` 在连接前打开文件或扫描目录，返回 `started`、`cancelled`、`directoryDenied`、`permissionDenied` 或 `unreadable`。macOS 在拖入时保留原生文件 URL，松手后仅为匹配的路径申请临时授权。被拒时通过系统选择框补选原文件或文件夹，取消或路径不符时不重试。
 - **远程路径面包屑**：根 crumb 的 label 本身就是 `/`，不再在其后插分隔符（之前渲染成 `// home`）；`/home/deploy` 现在只显示一个开头的 `/`。
 - **WindTerm 导入**：`ssh_import_windterm` 扫描 macOS `~/Library/Application Support/WindTerm/.wind/profiles/*/terminal/user.sessions`（也带 Linux/Windows 候选路径），解析 JSON 数组里 `session.protocol=SSH` 的条目：label（缺失回退 target）、target、port、group。按「label + 主机（去 user@）+ 端口（空按22）」去重，跳过 Ark 已有主机和 WindTerm 内部重复。WindTerm 加密的 autoLogin/密码、proxyPassword、代理/JumpServer 字段不会读取；导入结果返回带代理配置的导入项数量。2026-12-22 对这台机器实际导入：89 条 SSH → 新增 87、跳过 2（已有 10.20.200.14 + WindTerm 内部重复一条），12 条带代理配置。
 - **主机库右键菜单 / 分组联想**：`HostList` 的空白区右键（在行和按钮上不接管）弹出「新建主机」「导入」菜单，导入子菜单提供「系统 SSH 配置…」和「WindTerm…」两个选项；新建/编辑主机的分组字段可自由输入，同时有输入过滤联想和右侧箭头下拉（全部已有分组），点选回填仍可改。
@@ -291,4 +295,4 @@ app.py ×     nginx.conf  ▣ web-01 ×     README.md ×     ＋
 - **远程文件文件夹与 SSH 文件夹统一（2026-12-22）**：抽出 `components/FolderIcon.tsx`（浅天空蓝渐变实心），HostList / ProjectList / RemoteFilesPane 共用；远程目录名也用 `--fg` + 500 字重，文件保持原样。终端 per-pane 会话 tab 的 SSH 图标改成与 SSH 导航一致的 `>_` 终端图标（原 server-stack 图标已去掉）。
 - **右键菜单重做（2026-12-22）**：`.ctx-menu` 改成轻量浮卡（12px 圆角、6px padding、`--bg-elevated` 实心、`--border` + `--shadow-lg`），菜单项 30px 高、7px 圆角，hover/focus 用 `--accent-soft` 而不是整块亮蓝；danger hover 用 `--red-soft`。移除 `ctx-in` 的 scale/translate 弹入动画，菜单打开即定位，不再“弹一下”。全局不加 overflow 以免裁掉 HostList 导入子菜单（只有 `.remote-menu` 自己滚动）。styles.test 有守卫。
 - **删除主机的清理（2026-12-22）**：确认文案改为「会同时删除 Ark 中保存的密码，不会改动 ~/.ssh/config」；删除时 await `secretDelete(ssh_password_<id>)`、清 `hostHomesRef`、remoteSyncRequest、remoteHostId，并让 HostList 在 hosts 变化时剪掉 localStorage `ark.ssh.groupOrder.v1` 里已不存在的 group key（空了就 removeItem）。`~/.ssh/known_hosts` 仍保留（OpenSSH host key 信任，不是主机配置；需要时可用 `ssh-keygen -R host` 手动清）。
-- **仍未做 / 已知限制**：拖入上传、目录递归传输、断点续传/队列持久化、上传后保留权限、远程外部改动轮询（目前只在保存前比对 stamp）、重命名/删除时同步更新已打开的远程标签、远端二进制/图片预览。
+- **仍未做 / 已知限制**：目录递归下载、断点续传/队列持久化、上传后保留权限、远程外部改动轮询（目前只在保存前比对 stamp）、重命名/删除时同步更新已打开的远程标签、远端二进制/图片预览。

@@ -23,8 +23,18 @@ npm run tauri build -- --bundles app
 [ -d "$APP" ] || { echo "构建产物不存在: $APP" >&2; exit 1; }
 
 # 先验证新包，构建或签名失败时不动已安装的版本。
-echo "==> ad-hoc 重签名"
-codesign --force --deep -s - "$APP"
+# 临时签名的 cdhash 随构建变化，macOS 不能沿用旧版隐私授权。只使用本机明确配置的证书。
+SIGNING_FILE="$HOME/Library/Application Support/com.ark.manager/local-signing-identity"
+IDENTITY="-"
+if [ -f "$SIGNING_FILE" ]; then
+  IDENTITY="$(cat "$SIGNING_FILE")"
+  if ! [[ "$IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    echo "Ark 签名证书指纹无效: $SIGNING_FILE" >&2
+    exit 1
+  fi
+fi
+echo "==> 本地签名: $IDENTITY"
+codesign --force --deep -s "$IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
 "$LSREG" -u "$PWD/$APP" >/dev/null 2>&1 || true
 
@@ -49,7 +59,7 @@ if ! mv "$APP" "$DEST"; then
 fi
 
 echo "==> 刷新 Ark 的 LaunchServices 和 Spotlight 记录"
-for old in /Applications/Ark.backup-*.app; do
+for old in /Applications/Ark.backup-*.app "$BACKUPS"/Ark.backup-????????-??????.app; do
   [ -d "$old" ] || continue
   "$LSREG" -u "$old" >/dev/null 2>&1 || true
 done

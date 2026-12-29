@@ -330,13 +330,15 @@ export const RemoteFilesPane = memo(function RemoteFilesPane({
     if (!dragging) return;
     window.addEventListener("mousemove", onResizeMove);
     window.addEventListener("mouseup", onResizeEnd);
+    window.addEventListener("blur", onResizeEnd);
     document.body.style.userSelect = "none";
-    document.body.style.cursor = "col-resize";
+    document.body.dataset.resize = "x";
     return () => {
       window.removeEventListener("mousemove", onResizeMove);
       window.removeEventListener("mouseup", onResizeEnd);
+      window.removeEventListener("blur", onResizeEnd);
       document.body.style.userSelect = "";
-      document.body.style.cursor = "";
+      delete document.body.dataset.resize;
     };
   }, [dragging, onResizeMove, onResizeEnd]);
 
@@ -433,6 +435,7 @@ export const RemoteFilesPane = memo(function RemoteFilesPane({
     >
       <span
         className="remote-resizer"
+        data-resize="x"
         role="separator"
         aria-orientation="vertical"
         aria-label={t("remote.resize")}
@@ -487,7 +490,9 @@ export const RemoteFilesPane = memo(function RemoteFilesPane({
                   onClick={() => onSyncFromTerminal(host.id)}
                 >
                   <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M2.5 5.5h9M9 3l2.5 2.5L9 8M13.5 10.5h-9M7 8l-2.5 2.5L7 13" />
+                    <circle cx="8" cy="8" r="5" />
+                    <path d="M8 1v2M8 13v2M1 8h2M13 8h2" />
+                    <circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none" />
                   </svg>
                 </button>
                 <button

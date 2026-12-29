@@ -6,7 +6,6 @@ export interface TransferItem {
   id: number;
   direction: TransferDirection;
   hostId: number;
-  hostLabel: string;
   name: string;
   localPath: string;
   remotePath: string;

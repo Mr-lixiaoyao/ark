@@ -508,6 +508,7 @@ export const FileTree = memo(function FileTree({
   onOpenFile,
   onRefresh,
   onMove,
+  outsideDropTarget,
   onMoveTo,
   onCreate,
   onRename,
@@ -544,6 +545,7 @@ export const FileTree = memo(function FileTree({
   onOpenFile: (node: TreeNode) => void;
   /** 刷新树；带 paths（刚创建的文件）时走增量刷新，不带则整树刷新 */
   onRefresh: (paths?: string[]) => void;
+  outsideDropTarget?: (element: Element) => { label: string; accept: (paths: string[]) => void } | null;
   /** 拖动落点：把 sources 搬进 dir（mode=copy 是按住 ⌥ 的复制） */
   onMove: (sources: string[], dir: string, mode: DropMode) => Promise<string[]>;
   /** 「移动到…/复制到…」：由 App 弹系统目录选择器，选好后走同一条搬运路径 */
@@ -749,7 +751,7 @@ export const FileTree = memo(function FileTree({
 
   // 拖动：state 只驱动「落点高亮 + 跟随指针的浮层」，会话本身放 ref——
   // 拖动期间每帧只写 DOM 样式，不 setState（整棵树重渲染会把手感拖成幻灯片）
-  const [dragInfo, setDragInfo] = useState<{ paths: string[]; dir: string | null; mode: DropMode } | null>(null);
+  const [dragInfo, setDragInfo] = useState<{ label?: string; paths: string[]; dir: string | null; mode: DropMode } | null>(null);
   const dragPosRef = useRef({ x: 0, y: 0 });
   const ghostRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -761,6 +763,8 @@ export const FileTree = memo(function FileTree({
   // 否则 memo 化的 FileNode 全部失效、每次渲染都整树 reconcile
   const projectPathRef = useRef(projectPath);
   projectPathRef.current = projectPath;
+  const outsideRef = useRef(outsideDropTarget);
+  outsideRef.current = outsideDropTarget;
   const onMoveRef = useRef(onMove);
   onMoveRef.current = onMove;
   const toggleRef = useRef(toggle);
@@ -823,15 +827,28 @@ export const FileTree = memo(function FileTree({
       }, AUTO_EXPAND_DELAY_MS);
     }
 
-    function applyDrop(ev: MouseEvent) {
+    // 树外的空白不能当成项目根，否则跨区拖动会把子目录里的文件挪到根。
+    function destination(ev: MouseEvent) {
+      const target = ev.target;
+      if (!(target instanceof Element)) return null;
       const mode: DropMode = ev.altKey ? "copy" : "move";
+      if (!bodyRef.current?.contains(target)) {
+        const outside = outsideRef.current?.(target);
+        return outside && { dir: null, mode, label: outside.label, accept: () => outside.accept(session.paths) };
+      }
       const plan = planDrop(projectPathRef.current, session.paths, hitTest(ev), mode);
-      const dir = plan?.dir ?? null;
-      const key = `${mode}\u0000${dir ?? ""}`;
-      if (key === session.key) return; // 落点没变：一次 setState 都不发
+      return plan && { dir: plan.dir, mode, label: undefined, accept: () => onMoveRef.current(plan.sources, plan.dir, mode) };
+    }
+
+    function applyDrop(ev: MouseEvent) {
+      const dest = destination(ev);
+      const dir = dest?.dir ?? null;
+      const mode = dest?.mode ?? "move";
+      const key = JSON.stringify([mode, dir, dest?.label]);
+      if (key === session.key) return;
       session.key = key;
       session.dir = dir;
-      setDragInfo({ paths: session.paths, dir, mode });
+      setDragInfo({ paths: session.paths, dir, mode, label: dest?.label });
       scheduleExpand(dir);
     }
 
@@ -842,7 +859,7 @@ export const FileTree = memo(function FileTree({
       const body = bodyRef.current;
       const rect = body?.getBoundingClientRect();
       // 未布局（jsdom、面板刚展开）时 rect 全是 0，据此滚动会一路跳到底
-      if (body && rect && rect.height > 0) {
+      if (body && rect && rect.height > 0 && dragPosRef.current.x >= rect.left && dragPosRef.current.x <= rect.right) {
         if (session.pointerY < rect.top + DRAG_SCROLL_EDGE_PX) body.scrollTop -= DRAG_SCROLL_STEP_PX;
         else if (session.pointerY > rect.bottom - DRAG_SCROLL_EDGE_PX) body.scrollTop += DRAG_SCROLL_STEP_PX;
       }
@@ -871,9 +888,7 @@ export const FileTree = memo(function FileTree({
       if (!wasActive) return; // 没过阈值 = 普通点击，交给 click 处理
       dragEndedAtRef.current = Date.now();
       if (!commit || !ev) return;
-      const mode: DropMode = ev.altKey ? "copy" : "move";
-      const plan = planDrop(projectPathRef.current, session.paths, hitTest(ev), mode);
-      if (plan) onMoveRef.current(plan.sources, plan.dir, mode);
+      destination(ev)?.accept();
     }
 
     function onPointerMove(ev: MouseEvent) {
@@ -1630,13 +1645,15 @@ export const FileTree = memo(function FileTree({
     if (!externalResizing) return;
     window.addEventListener("mousemove", moveExternalResize);
     window.addEventListener("mouseup", endExternalResize);
+    window.addEventListener("blur", endExternalResize);
     document.body.style.userSelect = "none";
-    document.body.style.cursor = "row-resize";
+    document.body.dataset.resize = "y";
     return () => {
       window.removeEventListener("mousemove", moveExternalResize);
       window.removeEventListener("mouseup", endExternalResize);
+      window.removeEventListener("blur", endExternalResize);
       document.body.style.userSelect = "";
-      document.body.style.cursor = "";
+      delete document.body.dataset.resize;
     };
   }, [externalResizing, moveExternalResize, endExternalResize]);
 
@@ -1805,6 +1822,7 @@ export const FileTree = memo(function FileTree({
         {!externalCollapsed && (
           <span
             className="external-resizer"
+            data-resize="y"
             title={t("tree.external.resize")}
             onMouseDown={startExternalResize}
             data-dragging={externalResizing || undefined}
@@ -1956,7 +1974,7 @@ export const FileTree = memo(function FileTree({
       {dragInfo && (
         <div
           ref={ghostRef}
-          className={`tree-drag-ghost ${dragInfo.dir ? "" : "invalid"}`}
+          className={`tree-drag-ghost ${dragInfo.dir || dragInfo.label ? "" : "invalid"}`}
           style={{ transform: `translate(${dragPosRef.current.x + 14}px, ${dragPosRef.current.y + 12}px)` }}
           aria-hidden="true"
         >
@@ -1966,11 +1984,11 @@ export const FileTree = memo(function FileTree({
               : baseNameOf(dragInfo.paths[0])}
           </span>
           <span className="tree-drag-dest">
-            {dragInfo.dir
+            {dragInfo.label ?? (dragInfo.dir
               ? t(dragInfo.mode === "copy" ? "tree.dragCopyInto" : "tree.dragInto", {
                   name: baseNameOf(dragInfo.dir),
                 })
-              : t("tree.dragNoTarget")}
+              : t("tree.dragNoTarget"))}
           </span>
         </div>
       )}

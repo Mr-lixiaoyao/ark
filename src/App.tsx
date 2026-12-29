@@ -289,6 +289,7 @@ export default function App() {
   const [panelResizing, setPanelResizing] = useState(false);
   // 拖放打开：Finder 拖文件/文件夹进窗口时的全屏提示
   const [dropActive, setDropActive] = useState(false);
+  const [dropEditor, setDropEditor] = useState(false);
   const [dropTarget, setDropTarget] = useState<DropUploadTarget | null>(null);
   const [terminalSignal, setTerminalSignal] = useState<{ dir: string; n: number } | null>(null);
   // SSH：主机库与右侧远程文件栏。remote pane 是独立于左侧 view 的状态（不是第五个 View），
@@ -305,7 +306,7 @@ export default function App() {
   // 本次运行已输入的 SSH 密码（不永久保存的也在内存里复用到退出）；永久保存走 ~/.ark/config.json
   const sshPasswordsRef = useRef<Map<number, string>>(new Map());
   const connectingHostsRef = useRef<Set<number>>(new Set());
-  // 传输中心状态：条目在 App 里（不只在可见的 transfer tab 里），切走/收起都不会丢进度。
+  // 切换主机只过滤右栏，后台任务仍然要接收进度和完成事件。
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
   const transfersRef = useRef<TransferItem[]>([]);
   transfersRef.current = transfers;
@@ -671,23 +672,41 @@ export default function App() {
 
   // ===== 传输：上传/下载（后端按 chunk 发 sftp://progress，完成后 sftp://done） =====
   const startTransfer = useCallback(
-    (direction: "upload" | "download", hostId: number, hostLabel: string, remotePath: string, localPath: string, name: string) => {
+    async (direction: "upload" | "download", hostId: number, remotePath: string, localPath: string, name: string, fromDrop = false) => {
       const id = ++transferIdRef.current;
       setTransfers((prev) => [
         ...prev,
-        { id, direction, hostId, hostLabel, name, localPath, remotePath, done: 0, total: 0, status: "running", startedAt: Date.now() },
+        { id, direction, hostId, name, localPath, remotePath, done: 0, total: 0, status: "running", startedAt: Date.now() },
       ]);
       // 传输区现在在右侧远程栏里：开始任务时把它展开并切到目标主机，不抢底部终端面板。
       setRemoteHostId(hostId);
       setRemotePaneOpen(true);
-      showToast(tr("transfer.started", { name }), "info", 2500);
-      const request = direction === "download"
-        ? sftpDownload(id, hostId, remotePath, localPath)
-        : sftpUpload(id, hostId, localPath, remotePath);
-      void request.catch((e) => {
+      try {
+        if (direction === "download") {
+          showToast(tr("transfer.started", { name }), "info", 2500);
+          await sftpDownload(id, hostId, remotePath, localPath);
+          return;
+        }
+        const result = await sftpUpload(id, hostId, localPath, remotePath, fromDrop);
+        if (result === "cancelled") {
+          setTransfers((prev) => prev.map((t) => t.id === id ? { ...t, status: "cancelled" } : t));
+          showToast(tr("transfer.cancelledToast", { name }), "info");
+          return;
+        }
+        if (fromDrop && (result === "directoryDenied" || result === "permissionDenied")) {
+          // 进度事件可能早于 IPC 返回，先占位，没启动的任务再撤回。
+          setTransfers((prev) => prev.filter((item) => item.id !== id));
+          return result;
+        }
+        if (result !== "started") {
+          throw tr(result === "unreadable" ? "transfer.localUnreadable" : "transfer.localDenied", { name });
+        }
+        void logAdd("info", "sftp", `上传已启动 #${id}，主机 #${hostId}`);
+        showToast(tr("transfer.started", { name }), "info", 2500);
+      } catch (e) {
         setTransfers((prev) => prev.map((t) => (t.id === id ? { ...t, status: "failed", reason: String(e) } : t)));
         showError(String(e));
-      });
+      }
     },
     [showError, showToast, tr],
   );
@@ -698,7 +717,7 @@ export default function App() {
       try {
         const localPath = await save({ title: tr("transfer.saveTitle"), defaultPath: name });
         if (typeof localPath !== "string" || !localPath) return;
-        startTransfer("download", host.id, host.label, remotePath, localPath, name);
+        startTransfer("download", host.id, remotePath, localPath, name);
       } catch (e) {
         showError(String(e));
       }
@@ -706,28 +725,47 @@ export default function App() {
     [startTransfer, showError, tr],
   );
 
-  /// 文件选择器与拖入上传共用的入口：只上传普通文件；文件夹递归上传还没做，明确提示而不是静默失败。
   const handleUploadPaths = useCallback(
-    async (host: SshHost, dirPath: string, paths: string[]) => {
-      const files: string[] = [];
-      for (const p of paths) {
+    async (host: SshHost, dirPath: string, paths: string[], fromDrop = false) => {
+      const upload = (localPath: string, dropped: boolean) => {
+        const name = localPath.replace(/\/+$/, "").split("/").pop();
+        if (!name || name === "." || name === "..") {
+          showError(tr("transfer.localUnreadable", { name: localPath }));
+          return;
+        }
+        return startTransfer("upload", host.id, remoteJoin(dirPath, name), localPath, name, dropped);
+      };
+      const files = new Set<string>();
+      const folders = new Set<string>();
+      for (const path of new Set(paths)) {
+        const status = await upload(path, fromDrop);
+        if (status === "permissionDenied") files.add(path);
+        if (status === "directoryDenied") folders.add(path);
+      }
+      // 原生选择框要区分文件和文件夹，误选的同名文件不能发到服务器。
+      for (const denied of [files, folders]) {
+        if (!denied.size) continue;
+        void logAdd("info", "sftp", `本地读取被拒，申请重新选择 ${denied.size} 项`);
         try {
-          const kind = await pathType(p);
-          if (kind === "file") {
-            files.push(p);
-          } else if (kind === "dir") {
-            showToast(tr("transfer.dropFolderSkipped", { name: p.split("/").pop() || p }), "warning", 3500);
+          const picked = await open({
+            directory: denied === folders,
+            multiple: denied.size > 1,
+            defaultPath: [...denied][0],
+            title: tr("transfer.authorizeUpload", { host: host.label, path: dirPath }),
+          });
+          if (!picked) return;
+          const selected = new Set(Array.isArray(picked) ? picked : [picked]);
+          if ([...selected].some((path) => !denied.has(path))) {
+            showError(tr("transfer.wrongSource"));
+            return;
           }
+          for (const path of selected) await upload(path, false);
         } catch (e) {
           showError(String(e));
         }
       }
-      for (const localPath of files) {
-        const name = localPath.split("/").pop() || localPath;
-        startTransfer("upload", host.id, host.label, remoteJoin(dirPath, name), localPath, name);
-      }
     },
-    [pathType, startTransfer, showError, showToast, tr],
+    [startTransfer, showError, tr],
   );
 
   const handleUploadRemote = useCallback(
@@ -748,14 +786,14 @@ export default function App() {
   }, [showError]);
 
   const handleRetryTransfer = useCallback((item: TransferItem) => {
-    startTransfer(item.direction, item.hostId, item.hostLabel, item.remotePath, item.localPath, item.name);
+    startTransfer(item.direction, item.hostId, item.remotePath, item.localPath, item.name);
   }, [startTransfer]);
 
   const handleClearFinishedTransfers = useCallback(() => {
-    setTransfers((prev) => prev.filter((t) => t.status !== "done" && t.status !== "cancelled"));
-  }, []);
+    setTransfers((prev) => prev.filter((t) => t.hostId !== remoteHostId || (t.status !== "done" && t.status !== "cancelled")));
+  }, [remoteHostId]);
 
-  // 传输事件 → 更新列表与 tab 数量。事件先于命令 resolve 也可能到达，所以按前端分配的 id 匹配。
+  // 事件可能先于命令返回，所以按前端分配的 id 匹配。
   useEffect(() => {
     const offProgress = subscribeEvent(() => getCurrentWindow().listen<{ transferId: number; done: number; total: number }>("sftp://progress", (event) => {
       const { transferId, done, total } = event.payload;
@@ -764,7 +802,8 @@ export default function App() {
       );
     }));
     const offDone = subscribeEvent(() => getCurrentWindow().listen<{ transferId: number; ok: boolean; cancelled?: boolean; reason?: string | null }>("sftp://done", (event) => {
-      const { transferId, ok, cancelled, reason } = event.payload;
+      const { transferId, ok, cancelled, reason: raw } = event.payload;
+      const reason = raw === "transfer.folderExists" || raw === "transfer.sourceChanged" ? tr(raw) : raw;
       const item = transfersRef.current.find((t) => t.id === transferId);
       const name = item?.name ?? "";
       setTransfers((prev) =>
@@ -776,7 +815,9 @@ export default function App() {
         }),
       );
       if (ok) {
-        if (item?.direction === "upload") setRemoteRefreshSignal((n) => n + 1);
+        if (item?.direction === "upload" && item.hostId === remoteRootRef.current?.hostId) {
+          setRemoteRefreshSignal((n) => n + 1);
+        }
         showToast(tr("transfer.finished", { name }), "success");
       } else if (cancelled) {
         showToast(tr("transfer.cancelledToast", { name }), "info");
@@ -2142,16 +2183,16 @@ export default function App() {
     }
   }, [showError, navigateTo, activateEditorLocation, disk]);
 
-  const pendingOpenPaths = useRef<string[]>([]);
+  const pendingOpenPaths = useRef<{ paths: string[]; allowProjects: boolean }[]>([]);
   const sessionReadyRef = useRef(false);
-  /// 拖放打开：文件直接打开查看（编辑/保存走绝对路径）；文件夹添加为项目并进入
+  // 只有 Finder 明确发出的打开目录请求才允许添加项目，拖到编辑器始终按原路径打开。
   const handleDrop = useCallback(
-    async (paths: string[]) => {
+    async (paths: string[], allowProjects = false) => {
       setDropActive(false);
       if (paths.length === 0) return;
       // 恢复完成前收到的 Finder 和拖入请求要排队，否则 setTabs(startupTabs) 会覆盖新标签。
       if (!sessionReadyRef.current) {
-        pendingOpenPaths.current.push(...paths);
+        pendingOpenPaths.current.push({ paths, allowProjects });
         return;
       }
       // 先并行探明类型：拖一堆文件进来时逐个 await 是 N 趟串行 IPC，
@@ -2172,12 +2213,15 @@ export default function App() {
         const { path: p, kind } = item;
         try {
           if (kind === "dir") {
+            if (!allowProjects) {
+              showToast(tr("drop.folder"), "warning");
+              continue;
+            }
             await addProject(p);
             const list = await refreshProjects();
             const added = list?.find((x) => x.path === p);
             if (added) await openProject(added);
           } else {
-            await allowAssetFile(p);
             const name = p.split("/").pop() ?? p;
             await handleOpenFile({ name, path: p, kind: "file" });
           }
@@ -2186,23 +2230,23 @@ export default function App() {
         }
       }
     },
-    [pathType, addProject, refreshProjects, openProject, handleOpenFile, showError],
+    [addProject, refreshProjects, openProject, handleOpenFile, showError, showToast, tr],
   );
 
   /// 用窗口内 CSS 坐标命中「远程文件区」或「终端格」：OS 拖入的文件按落点决定上传目标，而不是一律打开到编辑器。
-  const resolveDropTargetAt = useCallback((x: number, y: number): DropUploadTarget | null => {
-    return resolveDropUploadTarget(document.elementFromPoint(x, y), {
+  const resolveDropTarget = useCallback((element: Element | null): DropUploadTarget | null => {
+    return resolveDropUploadTarget(element, {
       remoteRoot: remoteRootRef.current,
       terminalCwd: (sessionId) => {
         const session = termTbRef.current?.sessions.find((item) => item.id === sessionId);
-        if (session?.kind !== "ssh" || session.hostId == null) return null;
+        if (session?.kind !== "ssh" || session.hostId == null || session.disconnected) return null;
         const path = sessionCwdsRef.current.get(sessionId) ?? hostHomesRef.current[session.hostId];
         return path ? { hostId: session.hostId, path } : null;
       },
     });
   }, []);
 
-  const handleRemoteDrop = useCallback(async (paths: string[], target: DropUploadTarget) => {
+  const handleRemoteDrop = useCallback(async (paths: string[], target: DropUploadTarget, fromDrop: boolean) => {
     const host = hostsRef.current.find((item) => item.id === target.hostId);
     if (!host) {
       showError(tr("transfer.uploadHostMissing"));
@@ -2214,7 +2258,7 @@ export default function App() {
       // 右侧栏跟到终端当前目录；上传完成后也能看到落点目录。
       setRemoteSyncRequest({ hostId: target.hostId, path: target.path, n: ++syncSeqRef.current });
     }
-    await handleUploadPaths(host, target.path, paths);
+    await handleUploadPaths(host, target.path, paths, fromDrop);
   }, [handleUploadPaths, showError, tr]);
 
   // 编辑器里点路径（import/相对链接）时打开它。包成 useCallback 而不是内联箭头：
@@ -2227,8 +2271,20 @@ export default function App() {
     [handleOpenFile],
   );
 
-  // 监听从 Finder 拖入文件/文件夹：enter 显示提示层，drop 时按落点决定——
-  // 落在远程文件区/SSH 终端 = 上传到当前目录；其余位置仍是原来的「打开/加项目」。
+  // Ark 文件树使用指针事件，外部拖入使用 Tauri；两者共用同一套落点和目标目录。
+  const treeDropTarget = useCallback((element: Element) => {
+    const target = resolveDropTarget(element);
+    if (target) return {
+      label: tr("drop.uploadTitle", { path: target.path }),
+      accept: (paths: string[]) => void handleRemoteDrop(paths, target, false),
+    };
+    if (element.closest(".main-area")) return {
+      label: tr("drop.title"),
+      accept: (paths: string[]) => void handleDrop(paths),
+    };
+    return null;
+  }, [resolveDropTarget, tr, handleRemoteDrop, handleDrop]);
+
   useEffect(() => {
     return subscribeEvent(() =>
       getCurrentWebview().onDragDropEvent((event) => {
@@ -2238,37 +2294,43 @@ export default function App() {
           setDropTarget(null);
           return;
         }
-        // Tauri 的拖放坐标是物理像素；elementFromPoint 用 CSS 像素。
-        const scale = window.devicePixelRatio || 1;
-        const target = resolveDropTargetAt(p.position.x / scale, p.position.y / scale);
+        // wry 0.55 的 macOS 后端直接转发 AppKit 的点坐标，Retina 上再除一次会落到编辑器。
+        const scale = document.body.dataset.platform === "macos" ? 1 : window.devicePixelRatio || 1;
+        const element = document.elementFromPoint(p.position.x / scale, p.position.y / scale);
+        const target = resolveDropTarget(element);
+        const editor = !!element?.closest(".main-area");
         if (p.type === "enter" || p.type === "over") {
           setDropActive(true);
+          setDropEditor(editor);
           setDropTarget((prev) => (sameDropTarget(prev, target) ? prev : target));
           return;
         }
         setDropActive(false);
         setDropTarget(null);
-        if (target) void handleRemoteDrop(p.paths, target);
-        else void handleDrop(p.paths);
+        if (target) void handleRemoteDrop(p.paths, target, true);
+        else if (editor) void handleDrop(p.paths);
       }),
     );
-  }, [handleDrop, handleRemoteDrop, resolveDropTargetAt]);
+  }, [handleDrop, handleRemoteDrop, resolveDropTarget]);
 
   useEffect(() => {
     if (!sessionReady) return;
     sessionReadyRef.current = true;
-    if (pendingOpenPaths.current.length) void handleDrop([...new Set(pendingOpenPaths.current.splice(0))]);
+    const pending = pendingOpenPaths.current.splice(0);
+    void (async () => {
+      for (const { paths, allowProjects } of pending) await handleDrop([...new Set(paths)], allowProjects);
+    })();
   }, [sessionReady, handleDrop]);
 
   // Finder「打开方式」/ Dock 图标打开：后端 RunEvent::Opened 转发（冷启动排队补发），
-  // 行为与拖放一致（文件开 tab / 文件夹加为项目并进入）。
+  // 与拖到编辑器不同，Finder 明确打开的文件夹仍作为项目处理。
   // 必须用 getCurrentWindow().listen（Window target）：后端 emit_to(AnyLabel)
   // 只投递给同 label 的 Window/Webview 监听器，默认 listen 的 Any target 收不到
   useEffect(() => {
     let cancelled = false;
     const un = getCurrentWindow().listen<string[]>("open://paths", (e) => {
       void logAdd("info", "ui", `open://paths 收到: ${e.payload.join(" | ")}`);
-      if (!cancelled) void handleDrop(e.payload);
+      if (!cancelled) void handleDrop(e.payload, true);
     });
     // ui_ready 会立即补发冷启动路径，必须先注册监听。
     const ready = () => { if (!cancelled) void uiReady(); };
@@ -3033,13 +3095,13 @@ export default function App() {
     window.addEventListener("mouseup", endPanelResize);
     window.addEventListener("blur", endPanelResize);
     document.body.style.userSelect = "none";
-    document.body.style.cursor = "row-resize";
+    document.body.dataset.resize = "y";
     return () => {
       window.removeEventListener("mousemove", movePanelResize);
       window.removeEventListener("mouseup", endPanelResize);
       window.removeEventListener("blur", endPanelResize);
       document.body.style.userSelect = "";
-      document.body.style.cursor = "";
+      delete document.body.dataset.resize;
     };
   }, [panelResizing, movePanelResize, endPanelResize]);
 
@@ -3073,6 +3135,7 @@ export default function App() {
   }, [termTb?.sessions]);
 
   const remoteHost = useMemo(() => hosts.find((h) => h.id === remoteHostId) ?? null, [hosts, remoteHostId]);
+  const remoteTransfers = useMemo(() => transfers.filter((item) => item.hostId === remoteHostId), [transfers, remoteHostId]);
   const showOverview = view === "projects" || (view !== "hosts" && !selected && tabs.length === 0);
   // 首次进总览不预加载 Monaco；看过编辑器后，切总览保留未保存内容、光标与撤销栈。
   const visitedEditor = useRef(false);
@@ -3183,6 +3246,7 @@ export default function App() {
               onCloseAllExternal={handleCloseAllExternal}
               onOpenFile={handleOpenFile}
               onRefresh={afterFsChange}
+              outsideDropTarget={treeDropTarget}
               onMove={handleMove}
               onMoveTo={handleMoveTo}
               onCreate={handleTreeCreate}
@@ -3270,6 +3334,7 @@ export default function App() {
           </div>
           <span
             className={`panel-resizer ${panelCollapsed ? "collapsed" : ""}`}
+            data-resize="y"
             onMouseDown={startPanelResize}
             data-dragging={panelResizing || undefined}
           />
@@ -3547,9 +3612,9 @@ export default function App() {
             syncRequest={remoteSyncRequest}
             onHomeKnown={handleHostHome}
             onRootPathChange={handleRemoteRootChange}
-            transferPane={
+            transferPane={remoteHost &&
               <RemoteTransferDock
-                items={transfers}
+                items={remoteTransfers}
                 height={remoteTransferHeightNow}
                 onHeightChange={(height) => updateSettings({ remoteTransferHeight: height })}
                 onCancel={handleCancelTransfer}
@@ -3598,10 +3663,10 @@ export default function App() {
               <path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z" />
             </svg>
             <div className="drop-overlay-title">
-              {dropTarget ? tr("drop.uploadTitle", { path: dropTarget.path }) : tr("drop.title")}
+              {dropTarget ? tr("drop.uploadTitle", { path: dropTarget.path }) : tr(dropEditor ? "drop.title" : "drop.hint")}
             </div>
             <div className="drop-overlay-sub">
-              {dropTarget ? tr("drop.uploadSub") : tr("drop.sub")}
+              {dropTarget ? tr("drop.uploadSub") : tr(dropEditor ? "drop.sub" : "drop.targets")}
             </div>
           </div>
         </div>

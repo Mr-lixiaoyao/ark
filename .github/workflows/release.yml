@@ -13,7 +13,7 @@ env:
 
 jobs:
   publish:
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -24,10 +24,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          # 与主分支 CI 的 check 作业共用缓存键。单个标签的缓存无法供下次发版复用。
+          shared-key: check
+          save-if: "false"
       - name: Install frontend dependencies
         run: npm ci
       - name: Verify tag matches app version
@@ -72,7 +75,7 @@ jobs:
               echo "$name=$value" >> "$GITHUB_ENV"
             fi
           done
-      - name: Build universal app and upload release assets
+      - name: Build Apple Silicon app and upload release assets
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -80,13 +83,14 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Ark ${{ github.ref_name }}"
           releaseBody: |
-            安装包见下方 Assets：一个同时支持 Apple Silicon 与 Intel 的 universal `.dmg`。
+            下方安装包仅适用于 Apple Silicon（ARM64）Mac。
 
             - 下载 `.dmg`，打开后把 Ark 拖进 Applications。
-            - 首次打开如被 Gatekeeper 拦截：右键 Ark.app → 打开。没有配置 Apple 签名证书的构建是 ad-hoc 签名，未经过 Apple 公证。
+            - Intel Mac 用户可按[本版源码构建说明](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#打包与安装)自行编译。
+            - 没有配置 Apple 签名证书的构建使用 ad-hoc 签名，未经 Apple 公证。首次打开时 macOS 可能提示无法验证开发者。
 
             该版本正文由 GitHub 自动生成，详见 CHANGELOG.md。
           releaseDraft: true
           prerelease: ${{ secrets.APPLE_CERTIFICATE == '' }}
           generateReleaseNotes: true
-          args: --target universal-apple-darwin --bundles app,dmg
+          args: --target aarch64-apple-darwin --bundles app,dmg

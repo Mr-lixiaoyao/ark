@@ -24,10 +24,9 @@ const item = (over: Partial<TransferItem>): TransferItem => ({
   id: 1,
   direction: "download",
   hostId: 1,
-  hostLabel: "web-01",
   name: "a.txt",
-  localPath: "/tmp/a.txt",
-  remotePath: "/home/deploy/a.txt",
+  localPath: `/tmp/${over.name}`,
+  remotePath: `/home/deploy/${over.name}`,
   done: 10,
   total: 100,
   status: "running",
@@ -56,9 +55,20 @@ function render(p: { onCancel?: (id: number) => void; onRetry?: (item: TransferI
 }
 
 describe("TransferPane", () => {
-  it("shows summary, progress, failure reason and calls cancel/retry/clear", () => {
+  it("任务只显示方向、文件名和状态，悬停可区分上传和下载的完整路径", () => {
+    render();
+    expect(container.textContent).not.toContain("进行中");
+    expect(container.textContent).not.toContain("/tmp");
+    expect(container.textContent).not.toContain("/home");
+    const done = container.querySelector(".transfer-row.done")!;
+    expect(done.textContent).toBe("↑ok.bin已完成");
+    expect(done.querySelector(".transfer-name")?.getAttribute("title")).toBe("/tmp/ok.bin → /home/deploy/ok.bin");
+    expect(container.querySelector(".running .transfer-name")?.getAttribute("title")).toBe("/home/deploy/running.bin → /tmp/running.bin");
+    expect(container.querySelector(".remote-transfer-head .transfer-clear")?.textContent).toBe("清除已完成");
+  });
+  it("保留进度、错误详情、取消、重试和清除操作", () => {
     const cbs = render();
-    expect(container.querySelector(".transfer-summary")?.textContent).toContain("进行中 1");
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("50");
     expect(container.querySelector(".transfer-progress-row")?.textContent).toContain("100 B");
     expect(container.textContent).toContain("No space left on device");
     const buttons = [...container.querySelectorAll<HTMLButtonElement>(".transfer-action")];
@@ -72,5 +82,6 @@ describe("TransferPane", () => {
   it("empty state shows when there are no items", () => {
     act(() => root.render(<LangProvider lang="zh"><TransferPane items={[]} onCancel={vi.fn()} onRetry={vi.fn()} onClearFinished={vi.fn()} /></LangProvider>));
     expect(container.textContent).toContain("还没有传输任务");
+    expect(container.querySelector(".transfer-clear")).toBeNull();
   });
 });

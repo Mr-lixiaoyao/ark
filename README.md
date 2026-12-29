@@ -85,7 +85,7 @@ Ark（方舟）是为「本机十几个仓库 + 好几台 SSH 主机」准备的
 - 目标可以直接填 `user@host`、端口和私钥，也可以用 `~/.ssh/config` 里的别名；系统 OpenSSH 的 ProxyJump、ssh-agent、FIDO、known_hosts 原样生效
 - **SSH 终端**：复用底部终端面板、多格布局、IME、主题；连接成功一次，认证交给 OpenSSH；断开后**原地重连**（回车即可），旧会话不会再多占一个标签
 - **右侧远程文件栏**：SFTP 懒加载目录树、面包屑、上一级、刷新、失败重试；和左侧本地文件树可以同时开着、互相对照
-- 新建文件 / 文件夹、重命名、删除、复制远程路径；**上传 / 下载**、进度、取消、失败重试、把本地文件拖进来上传
+- 新建文件 / 文件夹、重命名、删除、复制远程路径；**上传 / 下载**、进度、取消、失败重试、从访达或左侧文件树拖入文件和文件夹到远程栏或已连接的 SSH 终端上传。拖到中间编辑区按原路径打开文件，不导入项目
 - **远程编辑**：双击文本文件进 Monaco，⌘S 走 SFTP 写回；保存前比较版本戳，远端被改过会拒绝覆盖；标签上带主机徽标
 - **终端目录同步**：终端 `cd` 后右侧文件树跟随当前 cwd（支持 OSC 7 / OSC 9;9，带 `cd` 输入兜底）；切换 SSH 会话也会切到该会话的目录
 - WindTerm 风格语义高亮、密码输入自动填充、主机密码可选择保存在本机 0600 配置文件中
@@ -147,14 +147,22 @@ npm run check
 
 ## 打包与安装
 
-macOS 打包与安装：
+v0.2.4 之后，GitHub Releases 暂时只提供 **Apple Silicon（ARM64）** 安装包。
+
+Intel Mac 用户可下载对应版本的源码，安装上文列出的依赖、Xcode 命令行工具和 CMake，然后在项目根目录运行以下命令。安装脚本会使用本机架构，在 Intel Mac 上生成 x86_64 版本。
 
 ```bash
-npm run tauri build      # 产出 src-tauri/target/release/bundle/
-./scripts/install-app.sh # 构建 release、装到 /Applications 并重新注册 LaunchServices
+npm ci
+./scripts/install-app.sh
 ```
 
-- `macos/Ark.app` —— 应用本体；`dmg/Ark_*.dmg` —— 安装镜像（如果 `tauri build` 选择产出 dmg）
+如果只需要安装包，运行 `npm ci` 后执行以下命令即可跳过本机安装。
+
+```bash
+npm run tauri build -- --bundles app,dmg
+```
+
+产物位于 `src-tauri/target/release/bundle/` 下的 `macos/Ark.app` 和 `dmg/Ark_*.dmg`。
 
 要让 Finder 的「打开方式」认到 Ark，必须走 `scripts/install-app.sh`（它会跑 `lsregister`）；手动拷贝 `.app` 会污染 LaunchServices 记录。
 
@@ -203,7 +211,7 @@ ark/
 - 文本文件打开上限 16 MB，Office 文档 64 MB；超过 512 KB 的 Markdown 不自动进预览
 - LSP 依赖本机已安装对应语言服务器，未安装时降级为基础高亮，不影响编辑
 - AI 提交信息需要自备 OpenAI 兼容服务的 key，不配置也不影响其它功能
-- SSH / SFTP 依赖系统 OpenSSH 客户端（macOS 自带）；远端需要 sshd 与 SFTP 子系统。远程编辑只支持 UTF-8 文本（≤ 16 MB），暂不支持远程二进制预览、远端外部改动轮询、断点续传和文件夹递归上传
+- SSH / SFTP 依赖系统 OpenSSH 客户端（macOS 自带）；远端需要 sshd 与 SFTP 子系统。远程编辑只支持 UTF-8 文本（≤ 16 MB），暂不支持远程二进制预览、远端外部改动轮询和断点续传。上传文件夹保留空目录和隐藏文件，跳过符号链接；目标同名时不会合并或覆盖文件夹
 - Windows 侧未做真机验证
 
 ---

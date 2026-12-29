@@ -60,13 +60,15 @@ export const RemoteTransferDock = memo(function RemoteTransferDock({
     if (!dragging) return;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onEnd);
+    window.addEventListener("blur", onEnd);
     document.body.style.userSelect = "none";
-    document.body.style.cursor = "row-resize";
+    document.body.dataset.resize = "y";
     return () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onEnd);
+      window.removeEventListener("blur", onEnd);
       document.body.style.userSelect = "";
-      document.body.style.cursor = "";
+      delete document.body.dataset.resize;
     };
   }, [dragging, onMove, onEnd]);
 
@@ -85,6 +87,7 @@ export const RemoteTransferDock = memo(function RemoteTransferDock({
     >
       <div
         className="remote-transfer-resizer"
+        data-resize="y"
         role="separator"
         aria-orientation="horizontal"
         aria-label={t("remote.resizeTransfer")}
@@ -96,9 +99,6 @@ export const RemoteTransferDock = memo(function RemoteTransferDock({
           setDragging(true);
         }}
       />
-      <div className="remote-head remote-transfer-head">
-        <span className="remote-title">{t("panel.transfer")}</span>
-      </div>
       <TransferPane
         items={items}
         onCancel={onCancel}

@@ -2,6 +2,7 @@
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { open } from "@tauri-apps/plugin-dialog";
 import App from "./App";
 import * as api from "./api";
 import { RemoteFilesPane } from "./components/RemoteFilesPane";
@@ -26,7 +27,15 @@ vi.mock("@tauri-apps/api/window", () => ({
     onFocusChanged: async () => () => {},
   }),
 }));
-vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: async (fn: (event: { payload: unknown }) => void) => {
+      listeners.set("drag", fn);
+      return () => listeners.delete("drag");
+    },
+  }),
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (key: string, fn: (event: { payload: unknown }) => void) => {
     listeners.set(key, fn);
@@ -36,9 +45,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("./tsProject", () => ({ indexProject: vi.fn() }));
 vi.mock("./api", () => ({
   addProject: vi.fn(), listProjects: vi.fn(), getSetting: vi.fn(async () => null), secretGet: async () => null,
-  sshHostsList: async () => ({ hosts: [], groups: [] }), hotExitLoad: vi.fn(async () => []), hotExitSave: vi.fn(), uiReady: vi.fn(), logAdd: vi.fn(),
+  sshHostsList: vi.fn(async () => ({ hosts: [], groups: [] })), sftpUpload: vi.fn(), hotExitLoad: vi.fn(async () => []), hotExitSave: vi.fn(), uiReady: vi.fn(), logAdd: vi.fn(),
   setAppIcon: async () => {}, touchProject: vi.fn(), watchProject: vi.fn(), setSetting: async () => {},
-  pathType: async () => "file", allowAssetFile: vi.fn(), discoverRepos: vi.fn(), getGitInfo: vi.fn(),
+  pathType: vi.fn(async () => "file"), allowAssetFile: vi.fn(), discoverRepos: vi.fn(), getGitInfo: vi.fn(),
   fileStamp: async () => ({ exists: true, stamp: "1" }),
   readFile: vi.fn(async () => ({ content: "disk", stamp: "1", binary: false })),
   renamePath: vi.fn(), moveInto: vi.fn(), deletePath: vi.fn(), gitStatus: vi.fn(),
@@ -58,7 +67,9 @@ vi.mock("./components/CommandPalette", () => ({
 }));
 vi.mock("./components/ProjectOverview", () => ({ ProjectOverview: () => null }));
 vi.mock("./components/FileTree", () => ({ FileTree: (props: ComponentProps<typeof FileTree>) => { panels.tree = props; return null; } }));
-vi.mock("./components/RemoteFilesPane", () => ({ RemoteFilesPane: vi.fn(() => <div data-remote />) }));
+vi.mock("./components/RemoteFilesPane", () => ({
+  RemoteFilesPane: vi.fn(({ transferPane }: ComponentProps<typeof RemoteFilesPane>) => <div data-remote>{transferPane}</div>),
+}));
 vi.mock("./monaco-setup", () => ({}));
 vi.mock("./editor-links", () => ({ configureEditorLinks: vi.fn() }));
 vi.mock("./lsp-client", () => ({ registerLspClient: () => () => {} }));
@@ -404,4 +415,138 @@ it("跨窗口剪切粘贴，原窗口同步标签路径，发起窗口不重复�
   expect(tabs()[0].path).toBe("/A/foo");
   await act(async () => moved("other"));
   expect(tabs()[0].path).toBe("/B/foo");
+});
+
+const dropHost: api.SshHost = {
+  id: 17, label: "test", target: "test", port: null, identity_file: null,
+  group_name: null, last_used: null, sort_order: 0, created_at: "",
+};
+const original = "/微信/文件 (2).zip";
+
+it("传输跟随当前主机，同名主机后台完成时不刷新当前目录，清除记录也互不影响", async () => {
+  const other = { ...dropHost, id: 18, target: "other" };
+  vi.stubGlobal("innerWidth", 1512);
+  vi.mocked(api.sshHostsList).mockResolvedValueOnce({ hosts: [dropHost, other], groups: [] });
+  await render();
+  await click(".tb-side.right button:last-child");
+  const pane = () => vi.mocked(RemoteFilesPane).mock.lastCall![0];
+  const upload = async (host: api.SshHost, name: string) => {
+    vi.mocked(open).mockResolvedValueOnce(`/tmp/${name}`);
+    vi.mocked(api.sftpUpload).mockResolvedValueOnce("started");
+    await act(async () => pane().onUpload(host, "/site"));
+    expect(pane().host?.id).toBe(host.id);
+    pane().onRootPathChange!(host.id, "/site");
+  };
+  const finish = (transferId: number) => act(async () => listeners.get("sftp://done")!({ payload: { transferId, ok: true } }));
+  const names = () => [...document.querySelectorAll(".transfer-name")].map((node) => node.textContent);
+  await upload(dropHost, "first.zip");
+  await upload(other, "second.zip");
+  expect(names()).toEqual(["second.zip"]);
+  expect(document.querySelector(".transfer-pane")!.textContent).not.toContain(other.label);
+  const before = pane().refreshSignal;
+  await finish(1);
+  expect(pane().refreshSignal).toBe(before);
+  expect(document.querySelector(".transfer-clear")).toBeNull();
+  await finish(2);
+  expect(pane().refreshSignal).toBe(before + 1);
+  await click(".transfer-clear");
+  expect(names()).toEqual([]);
+  await upload(dropHost, "third.zip");
+  expect(names()).toEqual(["first.zip", "third.zip"]);
+  expect(document.querySelector(".done .transfer-name")?.textContent).toBe("first.zip");
+  await click(".transfer-clear");
+  expect(names()).toEqual(["third.zip"]);
+});
+
+async function dropOnRemote(paths: string[]) {
+  vi.stubGlobal("innerWidth", 1512);
+  vi.stubGlobal("devicePixelRatio", 2);
+  vi.mocked(api.sshHostsList).mockResolvedValueOnce({ hosts: [dropHost], groups: [] });
+  await render();
+  await click(".tb-side.right button:last-child");
+  const pane = vi.mocked(RemoteFilesPane).mock.lastCall![0];
+  pane.onRootPathChange!(dropHost.id, "/site");
+  document.body.dataset.platform = "macos";
+  const target = document.querySelector("[data-remote]")!;
+  target.classList.add("remote-sidebar");
+  document.elementFromPoint = vi.fn((x, y) => x === 1330 && y === 300 ? target : null);
+  try {
+    await act(async () => listeners.get("drag")!({ payload: { type: "drop", paths, position: { x: 1330, y: 300 } } }));
+  } finally {
+    Reflect.deleteProperty(document, "elementFromPoint");
+    delete document.body.dataset.platform;
+  }
+  expect(api.allowAssetFile).not.toHaveBeenCalled();
+}
+
+it("Retina 上拖到远程栏时只为被拒的原文件补授权，不重传同批可读文件", async () => {
+  vi.mocked(api.sftpUpload).mockResolvedValueOnce("started").mockResolvedValueOnce("permissionDenied")
+    .mockResolvedValueOnce("started");
+  vi.mocked(open).mockResolvedValueOnce(original);
+  await dropOnRemote(["/a.txt", original]);
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(open).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: original, multiple: false }));
+  expect(vi.mocked(api.sftpUpload).mock.calls).toEqual([
+    [1, 17, "/a.txt", "/site/a.txt", true],
+    [2, 17, original, "/site/文件 (2).zip", true],
+    [3, 17, original, "/site/文件 (2).zip", false],
+  ]);
+});
+
+it.each([null, "/其他/文件 (2).zip"])("取消或误选同名文件时不重试上传（%s）", async (picked) => {
+  vi.mocked(api.sftpUpload).mockResolvedValueOnce("permissionDenied");
+  vi.mocked(open).mockResolvedValueOnce(picked);
+  await dropOnRemote([original]);
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(api.sftpUpload).toHaveBeenCalledTimes(1);
+  const pane = vi.mocked(RemoteFilesPane).mock.lastCall![0];
+  expect((pane.transferPane as React.ReactElement<{ items: unknown[] }>).props.items).toEqual([]);
+});
+
+it("选择原文件后仍无权限会提示另存，不循环打开对话框", async () => {
+  vi.mocked(api.sftpUpload).mockResolvedValueOnce("permissionDenied").mockResolvedValueOnce("permissionDenied");
+  vi.mocked(open).mockResolvedValueOnce(original);
+  await dropOnRemote([original]);
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(api.sftpUpload).toHaveBeenCalledTimes(2);
+  expect(document.body.textContent).toContain("另存到下载文件夹");
+});
+
+it("外部文件拖到编辑器按原路径打开，拖入目录不注册项目，其他位置不上传", async () => {
+  await startExplorer();
+  const path = "/外部/资料.txt";
+  vi.mocked(api.readFile).mockResolvedValueOnce({ content: "text", stamp: "1", binary: false });
+  const drop = async (selector: string, file: string) => {
+    const element = document.querySelector(selector)!;
+    expect(element).not.toBeNull();
+    document.elementFromPoint = () => element;
+    try {
+      await act(async () => listeners.get("drag")!({ payload: { type: "drop", paths: [file], position: { x: 500, y: 120 } } }));
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  };
+  await drop(".main-area", path);
+  expect(tabs().map(tab => tab.path)).toContain(path);
+  expect(panels.tree.externalFiles).toEqual([{ name: "资料.txt", path }]);
+  vi.mocked(api.pathType).mockResolvedValueOnce("dir");
+  await drop(".main-area", "/外部/目录");
+  await drop(".rail", "/other.txt");
+  expect(api.addProject).not.toHaveBeenCalled();
+  expect(api.sftpUpload).not.toHaveBeenCalled();
+  expect(api.pathType).not.toHaveBeenCalledWith("/other.txt");
+});
+
+it("拖入可读文件夹无需打开授权框，拒绝后只补选原目录", async () => {
+  vi.mocked(api.sftpUpload).mockResolvedValueOnce("started").mockResolvedValueOnce("directoryDenied")
+    .mockResolvedValueOnce("started");
+  vi.mocked(open).mockResolvedValueOnce("/资料/目录");
+  await dropOnRemote(["/data/assets", "/资料/目录"]);
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(open).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "/资料/目录", directory: true }));
+  expect(vi.mocked(api.sftpUpload).mock.calls).toEqual([
+    [1, 17, "/data/assets", "/site/assets", true],
+    [2, 17, "/资料/目录", "/site/目录", true],
+    [3, 17, "/资料/目录", "/site/目录", false],
+  ]);
 });

@@ -1,6 +1,6 @@
 # 发版流程
 
-这里记录 Ark 的版本发布约定，以及 `v0.2.0` 开始的自动化流程。
+自 `v0.2.4` 之后，自动发布暂时只构建 Apple Silicon（ARM64）版本。Intel Mac 用户可按 [README](../README.md#打包与安装) 在本机编译。已发布的通用安装包保持原样。
 
 ## 正常发版步骤
 
@@ -16,15 +16,15 @@
    git push origin v0.2.0
    ```
 
-6. **等 release workflow**：`.github/workflows/release.yml` 会先跑 `npm run check` 和 tag/版本一致性校验，然后在 `macos-15-intel` runner 上构建 universal（`--target universal-apple-darwin`）的 `.app` + `.dmg`，上传到 GitHub draft release。release job 不使用 `macos-latest`（macOS runner 曾出现排不到实例、15 分钟后被取消的情况）。
-7. **检查并发布**：打开 Actions 和 draft release，确认 universal dmg 在、版本号和正文正确，然后手动 publish：
+6. **等待构建**。`.github/workflows/release.yml` 在 `macos-latest` 上校验 tag 和版本号，运行 `npm run check`，再用 `--target aarch64-apple-darwin --bundles app,dmg` 构建并上传应用压缩包和 DMG 到发布草稿。
+7. **检查并发布**。确认 Actions 成功，下载草稿中的两个文件，核对 SHA-256、版本号和签名。对解压和挂载得到的两个应用分别执行 `lipo -archs Ark.app/Contents/MacOS/ark`，结果都应只有 `arm64`。在正文注明仅支持 Apple Silicon，附上 DMG 校验值，再手动发布。
 
    ```bash
    gh release view v0.2.0
    gh release edit v0.2.0 --draft=false
    ```
 
-8. **发布后验证**：下载对应架构的 dmg，安装、启动、确认版本号和核心流程。
+8. **发布后验证**。在 Apple Silicon Mac 上下载 DMG，安装并启动，确认版本号和核心流程。
 
 ## 签名与公证（可选，但正式对外建议配置）
 
@@ -45,12 +45,12 @@
 
 ## CI
 
-- `.github/workflows/ci.yml`：`pull_request` 和 push 到 `main` 时在 `macos-latest` 上跑 `npm run check`（CI 用 macOS 26 arm64，release 用 Intel 镜像构建 universal）。
-- `.github/workflows/release.yml`：仅 `v*` tag 触发；会重复跑 `npm run check`，因为它也可能从任意 commit 打 tag。
+- `.github/workflows/ci.yml` 在拉取请求和推送到 `main` 时使用 `macos-latest` 运行 `npm run check`。
+- `.github/workflows/release.yml` 仅由 `v*` 标签触发。每个标签独立运行完整检查。发布任务用 `shared-key: check` 尝试复用主分支 `check` 作业的 Rust 缓存，跳过标签专属缓存的写入。
 - 两个 workflow 都使用 `permissions` 明确声明权限；release job 才需要 `contents: write`。
 
 ## 其它约定
 
-- 版本 tag 用 `vX.Y.Z`，必须与 `tauri.conf.json` 的 `version` 一致，否则 release 的 `check` job 直接失败。
+- 版本 tag 用 `vX.Y.Z`，必须与 `tauri.conf.json` 的 `version` 一致，否则发布任务的版本校验会失败。
 - `feat/no-ssh` 是 `64980d7` 的无 SSH 基线分支，不要在上面发版或合入。
 - 不要移动或重推已有的版本 tag；需要修复时发新版本。

@@ -168,13 +168,15 @@ export function Sidebar({
     if (!dragging) return;
     window.addEventListener("mousemove", onResizeMove);
     window.addEventListener("mouseup", onResizeEnd);
+    window.addEventListener("blur", onResizeEnd);
     document.body.style.userSelect = "none";
-    document.body.style.cursor = "col-resize";
+    document.body.dataset.resize = "x";
     return () => {
       window.removeEventListener("mousemove", onResizeMove);
       window.removeEventListener("mouseup", onResizeEnd);
+      window.removeEventListener("blur", onResizeEnd);
       document.body.style.userSelect = "";
-      document.body.style.cursor = "";
+      delete document.body.dataset.resize;
     };
   }, [dragging, onResizeMove, onResizeEnd]);
 
@@ -242,7 +244,7 @@ export function Sidebar({
             <div className="sidebar-content">{children}</div>
           </aside>
           {/* 右侧拖拽手柄：拉宽侧栏让深层目录显示完整文件名 */}
-          <span className="drag-handle" onMouseDown={onResizeStart} data-dragging={dragging || undefined} />
+          <span className="drag-handle" data-resize="x" onMouseDown={onResizeStart} data-dragging={dragging || undefined} />
         </>
       )}
     </div>

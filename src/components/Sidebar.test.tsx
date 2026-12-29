@@ -76,7 +76,10 @@ describe("Sidebar 拖拽调宽", () => {
     // 三帧 mousemove 期间一次都不该回调（否则每帧重渲染整棵树 + 写 SQLite）
     expect(onSidebarWidthChange).not.toHaveBeenCalled();
     expect(wrap.style.width).toBe("360px"); // rAF 已把最后一次 mousemove 落进 DOM
+    expect(handle().dataset.resize).toBe("x");
+    expect(document.body.dataset.resize).toBe("x");
     await mouseup();
+    expect(document.body.dataset.resize).toBeUndefined();
     expect(onSidebarWidthChange.mock.calls).toEqual([[360]]);
     expect(wrap.style.width).toBe("360px");
   });
